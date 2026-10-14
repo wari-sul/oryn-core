@@ -34,6 +34,7 @@
 - **The state machine owns commerce state;** the LLM never decides order state; stock/price/order facts may come only from tool results.
 - **Every query is tenant-scoped** (`tenant_id`, RLS enabled). No exceptions.
 - **One task = one commit**, message format `T<id>: <summary>`. No drive-by refactors. No new dependencies without listing them in the PR note.
+- **Before any `git push`**: run `git log --oneline origin/main..HEAD` and confirm every listed commit is yours and intended for origin. This working tree is shared with other agent sessions — another agent's unpushed commit will ride along with your push. If the list contains anything unexpected, **stop and ask**.
 - **When ambiguous: stop and ask.** Never invent; log the question in the PR note.
 
 ## Commands (exist after T1)
