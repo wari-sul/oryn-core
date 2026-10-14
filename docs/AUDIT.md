@@ -250,7 +250,7 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 - **A2-3 — Layout tree root mislabeled (fixed).** §5 said `orphis/`; now names the real repo root with a "= working directory" note.
 - **A2-4 — Uncommitted doc edits (fixed).** CONCEPT changes made after the initial push (frontend-deployment clarification; gateway/IE alias) are committed alongside this audit — repo/local parity restored.
 - **A2-5 — Predecessor repos (resolved).** `orhis-ai-agent` + `orhis-web` archived Oct 2026 (`isArchived: true`) — reversible anytime (Settings → Unarchive, or API `-F archived=false`). AGENTS.md additionally warns agents off them.
-- **A2-6 — `CLAUDE.md` import unverified (open — verify at first run).** Confirm the `@AGENTS.md` import resolves in the first Claude Code session; fallback: symlink `CLAUDE.md → AGENTS.md`.
+- **A2-6 — `CLAUDE.md` import (resolved).** Verified Oct 2026 in the first Claude Code session — `AGENTS.md` loaded correctly via the `@AGENTS.md` import.
 - **A2-7 — Standing pre-build gates unchanged.** Meta App Review initiation, T13 scheduling, P0-2 policy pass — calendar items, none moved (§10).
 - **A2-8 — Instance-count clarity (noted).** Sprint has three binaries: `gateway` + `core` (the two deployed instance types) and `sim` — a **dev-time tool, never deployed**. Single answer to the "how many instances" question.
 - **Version stamps:** CONCEPT → v0.4, BUILD-PLAN → v1.1, both cross-referencing this audit set.
