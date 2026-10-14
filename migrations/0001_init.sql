@@ -11,12 +11,26 @@
 
 -- +goose Up
 
--- Roles are cluster-global: create once, reuse across databases.
+-- Roles are cluster-global: create once, reuse across databases. Concurrent first
+-- migrations into different databases race on the create (advisory locks are
+-- per-database and cannot serialize it): 42710 if the role is already committed,
+-- 23505 if a competing migration commits while this one waits on pg_authid.
+--
+-- An existing role must still carry the fence attributes. ALTER only when one is
+-- wrong: an unconditional ALTER re-races ("tuple concurrently updated") and is
+-- refused for a non-superuser owner. If a wrong attribute cannot be fixed by the
+-- migrating role, the migration fails — never runs with a weakened app role.
 -- +goose StatementBegin
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_app') THEN
+    BEGIN
         CREATE ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+        NULL;
+    END;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_app'
+               AND (rolcanlogin OR rolsuper OR rolbypassrls)) THEN
+        ALTER ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
     END IF;
 END
 $$;
@@ -145,8 +159,15 @@ CREATE TABLE orders (
     order_no           text NOT NULL,
     customer_id        uuid NOT NULL,
     conversation_id    uuid,
-    fulfillment_state  text NOT NULL,
-    payment_state      text NOT NULL,
+    -- Two tracks, CONCEPT §4.3; either can end in cancelled / returned / failed.
+    fulfillment_state  text NOT NULL CHECK (fulfillment_state IN (
+        'processing', 'approved', 'packaging', 'shipped', 'delivered',
+        'cancelled', 'returned', 'failed'
+    )),
+    payment_state      text NOT NULL CHECK (payment_state IN (
+        'awaiting_payment', 'awaiting_verification', 'payment_confirmed',
+        'cancelled', 'returned', 'failed'
+    )),
     payment_method     text NOT NULL,
     totals             jsonb NOT NULL DEFAULT '{}',
     address            jsonb NOT NULL DEFAULT '{}',
@@ -237,10 +258,17 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     TO orphis_app;
 GRANT SELECT, INSERT ON stock_movements TO orphis_app;
 
--- Future tables and sequences created by the owner (e.g. 0002 jobs + its bigserial)
--- are covered automatically. New tables still need their own RLS policy.
+-- Future tables and sequences created by this owner get app grants by default.
+-- Migrations still grant explicitly (see 0002), and every new table needs its own
+-- RLS policy — the catalog test in internal/store fails until it has one.
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO orphis_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO orphis_app;
+
+-- goose_db_version is infrastructure, not tenant data: no RLS, owner-only. It gets
+-- no default grants today only because goose creates it before this migration
+-- runs; revoke explicitly so the carve-out never depends on that ordering.
+REVOKE ALL ON goose_db_version FROM orphis_app;
+REVOKE ALL ON SEQUENCE goose_db_version_id_seq FROM orphis_app;
 
 -- +goose Down
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE USAGE, SELECT ON SEQUENCES FROM orphis_app;

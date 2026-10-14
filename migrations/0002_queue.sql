@@ -2,7 +2,6 @@
 --
 -- jobs is tenant-scoped like every other table: tenant_id NOT NULL + forced RLS.
 -- Cross-tenant claiming (T3) goes only through a narrow SECURITY DEFINER function.
--- App-role grants (table + id sequence) come from 0001's ALTER DEFAULT PRIVILEGES.
 
 -- +goose Up
 CREATE TABLE jobs (
@@ -26,6 +25,11 @@ ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON jobs
     USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
     WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+-- Explicit, not inherited from 0001's default privileges (those only cover objects
+-- created by the role that ran 0001).
+GRANT SELECT, INSERT, UPDATE, DELETE ON jobs TO orphis_app;
+GRANT USAGE, SELECT ON SEQUENCE jobs_id_seq TO orphis_app;
 
 -- +goose Down
 DROP TABLE jobs;

@@ -229,7 +229,7 @@ func TestTenantIsolation(t *testing.T) {
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, conversation_id,
 			fulfillment_state, payment_state, payment_method, phone, idempotency_key)
-			VALUES ($1, 'B-0001', $2, $3, 'pending', 'pending', 'cod', '01712345678', 'idem-b-1')
+			VALUES ($1, 'B-0001', $2, $3, 'processing', 'awaiting_payment', 'cod', '01712345678', 'idem-b-1')
 			RETURNING id`, tenantB, cust, conv).Scan(&orderB); err != nil {
 			return err
 		}
@@ -424,6 +424,51 @@ func TestStateNameIsFrozen(t *testing.T) {
 		_, err := tx.Exec(ctx, `INSERT INTO conversations (tenant_id, customer_id, state_name) VALUES ($1, $2, 'shipped')`, tenantA, cust)
 		if code := pgCode(err); code != "23514" {
 			t.Errorf("unknown state accepted: err=%v (code %q), want 23514", err, code)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOrderStatesAreChecked(t *testing.T) {
+	ctx, _, pool := setup(t)
+	fulfillment := []string{"processing", "approved", "packaging", "shipped", "delivered", "cancelled", "returned", "failed"}
+	payment := []string{"awaiting_payment", "awaiting_verification", "payment_confirmed", "cancelled", "returned", "failed"}
+	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
+		var cust uuid.UUID
+		if err := tx.QueryRow(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
+			VALUES ($1, $2, 'psid-a-ord') RETURNING id`, tenantA, chanA).Scan(&cust); err != nil {
+			return err
+		}
+		insert := func(f, p string) error {
+			_, err := tx.Exec(ctx, `SAVEPOINT s`)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, fulfillment_state, payment_state,
+				payment_method, phone, idempotency_key) VALUES ($1, $2, $3, $4, $5, 'cod', '01712345678', $2)`,
+				tenantA, "A-"+uuid.NewString(), cust, f, p)
+			if err != nil {
+				_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT s`)
+			}
+			return err
+		}
+		for _, f := range fulfillment {
+			if err := insert(f, "awaiting_payment"); err != nil {
+				t.Errorf("fulfillment_state %q rejected: %v", f, err)
+			}
+		}
+		for _, p := range payment {
+			if err := insert("processing", p); err != nil {
+				t.Errorf("payment_state %q rejected: %v", p, err)
+			}
+		}
+		for _, bad := range [][2]string{{"pending", "awaiting_payment"}, {"processing", "pending"}} {
+			if code := pgCode(insert(bad[0], bad[1])); code != "23514" {
+				t.Errorf("orders state %v accepted or wrong error (code %q), want 23514", bad, code)
+			}
 		}
 		return nil
 	})
