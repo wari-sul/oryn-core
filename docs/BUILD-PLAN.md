@@ -1,0 +1,215 @@
+# BUILD-PLAN — Sprint 1: Vertical Spine + Simulator
+
+> v1.0 · Oct 2026 · Companion to `CONCEPT.md` (v0.3), `AUDIT.md` (§10 addendum, §11 plan audit).
+> **This document is written to be executed by AI coding agents under 1 human reviewer.** Task cards are independent units of work with explicit acceptance tests. Frozen interfaces may not be changed without human approval.
+> Target: **1–2 focused human-days** (agents generate; human reviews invariants + runs acceptance). Realistic elapsed: 2–3 days (see AUDIT §11).
+
+---
+
+## 1. Mission
+
+Build the **vertical spine** of Orphis, driven end-to-end by a **simulator**: a flash-sale scenario with hundreds of synthetic customers flowing through the real code path (HTTP webhook → gateway → queue → orchestrator → agent → tools → Postgres) with a **mock channel** and a **fake LLM provider** by default.
+
+**What success looks like on day 2:** `make burst && make simulate` produce a JSON report showing the §8.7 pass lines met on the skeleton, with full conversation transcripts on disk. No UI. No real Meta. No real money. Just the spine, proven.
+
+## 2. Non-goals (explicit — agents must NOT build these)
+
+- UI/dashboards of any kind (no Tabler, no HTML) — v1 later
+- Real channel integrations (Meta/WhatsApp/Telegram) — mock channel only; App Review happens in parallel off-code
+- Auth/login/sessions — a single static admin token for simulator endpoints is enough
+- Credits/billing/metering dashboards — schema hooks only (`usage_events` table may be omitted entirely in sprint)
+- ASR, voice notes (text-only sprint), vision/image SKU lookup (text SKU only)
+- Negotiation/bargaining flow (tool-level price floor placeholder only)
+- Returns flow, notifications bots (Telegram/email), receipts as PDF (structured JSON receipt only)
+- k8s, multi-region, HA, backups (separate ops track)
+
+## 3. Definition of Done (sprint acceptance)
+
+All commands run from repo root, `make test` green:
+
+1. **Burst stock test**: `make burst` → 100 parallel checkout commits vs stock 20 → **exactly 20 successes, 80 clean `sold_out` rejections, 0 errors, commit p99 < 1s**.
+2. **Full simulation**: `make simulate` → 300 concurrent synthetic customers, flash-sale scenario → 100% of conversations reach a terminal state (confirmed / sold_out+waitlist / escalated), **oversell = 0**, transcripts in `artifacts/transcripts/`, metrics in `artifacts/report.json`.
+3. **Webhook ACK**: under simulation load, webhook ACK p99 **< 500 ms** (measured at gateway HTTP layer).
+4. **Dedupe**: replayed webhook (same message id) → single processing, single reply (test asserts).
+5. **Idempotent commit**: replaying `order_commit` with the same idempotency key → exactly one order.
+6. **Crash-resume** (stretch): kill core mid-conversation, restart → conversation resumes from DB and completes.
+7. **Isolation**: cross-tenant test — tenant B's customer query can never see tenant A's products/stock/orders (RLS smoke test must fail closed).
+8. `README.md`: how to `make up`, migrate, simulate, burst, and run live-smoke; `.env.example` complete.
+
+## 4. Ground rules for agents (read before any task)
+
+1. **Frozen interfaces** (§7): event schema, tool JSON contracts, state-machine names, table/column names for `tenant_id`-scoped tables. Change requires human approval — propose, don't patch.
+2. **One task = one commit** (or one PR). No drive-by refactors. No new dependencies without listing them in the PR note.
+3. **Tests are the deliverable, not the afterthought.** Every task ships with its acceptance test; `make test` must stay green.
+4. **Dumb pipes rule**: the gateway contains NO domain logic, NO LLM calls.
+5. **State machine owns commerce state**; the LLM never decides order state. Facts (stock/price/order) may only come from tool results.
+6. **Everything tenant-scoped** (`tenant_id` in every query, RLS enabled). No exceptions.
+7. **Sequential dispatch**: agents work one task at a time (single-writer to the repo). Parallelism only via human splitting docs/tests.
+8. If ambiguous: **ask the human**, do not invent. Log the question in the PR note.
+
+## 5. Repo layout (create exactly this)
+
+```
+orphis/
+├─ cmd/
+│  ├─ gateway/main.go        # HTTP webhook in + outbound sender
+│  ├─ core/main.go           # workers + agent runtime + orchestrator
+│  └─ sim/main.go            # simulator driver (MAKE targets call this)
+├─ internal/
+│  ├─ events/                # versioned event schema + codec (FROZEN)
+│  ├─ queue/                 # jobs table: enqueue-in-tx, SKIP LOCKED consumers
+│  ├─ store/                 # sqlc output + repos + RLS session helper
+│  ├─ orchestrator/          # state machine, per-conversation serialization, debounce
+│  ├─ agent/                 # runtime loop, guardrails
+│  │  └─ providers/          # fake/ (default), deepseek/ (flag: live smoke)
+│  ├─ tools/                 # tool registry + 4 sprint tools
+│  ├─ gateway/               # channel adapters: mock/ first; hmac, dedupe, throttle
+│  ├─ sim/                   # scenarios, personas, driver, metrics, transcripts
+│  └─ obs/                   # slog setup (tenant_id, conversation_id fields), metrics registry
+├─ migrations/               # 0001_init.sql (+ RLS), 0002_queue.sql ...
+├─ fixtures/                 # scenarios/*.yaml, personas.yaml, catalog_seed.json, bangla_strings.yaml
+├─ artifacts/                # gitignored: transcripts/, report.json
+├─ docs/                     # this doc set (CONCEPT, AUDIT, BUILD-PLAN, COMPETITORS, FRONTEND)
+├─ docker-compose.yml        # postgres:16, redis:7
+├─ Makefile                  # up/down/migrate/test/run-*/simulate/burst/smoke-live
+└─ .env.example
+```
+
+## 6. Minimal schema (migrations/0001_init.sql + 0002_queue.sql)
+
+All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled** with policy against `current_setting('app.tenant_id')::uuid`. Test harness sets it per connection.
+
+| Table | Key columns (beyond tenant_id) | Constraints |
+|---|---|---|
+| tenants | id pk, name | |
+| channel_accounts | id pk, channel ('mock'), external_id, secret_ref | unique(channel, external_id) |
+| tenant_settings | tenant_id pk, config jsonb, version int | |
+| customers | id pk, channel_account_id, external_id, display_name | unique(tenant_id, channel_account_id, external_id) |
+| conversations | id pk, customer_id, state_name text, state jsonb, version int, last_msg_at | |
+| messages | id pk, conversation_id, direction(in/out), channel_msg_id, content_type, text, media_ref | unique(channel_account_id, channel_msg_id) — **dedupe** |
+| jobs | id bigserial pk, kind, payload jsonb, dedupe_key text, run_at, status, attempts, locked_by, locked_at | unique(dedupe_key); idx(status, run_at) |
+| products | id pk, title, description, specs jsonb | |
+| variants | id pk, product_id, sku, attrs jsonb, price numeric, sale_price, sale_window tstzrange | unique(tenant_id, sku) |
+| stock_levels | variant_id pk, qty int | check(qty >= 0) — **the invariant** |
+| stock_movements | id pk, variant_id, delta int, reason, ref_id | append-only |
+| orders | id pk, order_no, customer_id, conversation_id, fulfillment_state, payment_state, payment_method, totals jsonb, address jsonb, phone, idempotency_key | unique(tenant_id, idempotency_key) |
+| order_items | order_id, variant_id, qty, unit_price | |
+| payment_verifications | id pk, order_id, txn_id, amount, proof_ref, status(pending/confirmed/rejected) | |
+| pending_news | id pk, customer_id, channel_account_id, kind, payload jsonb, status(armed/delivered) | P0-2 safeguard stub |
+
+**Queue**: no external broker. `jobs` table + consumers with `SELECT … FOR UPDATE SKIP LOCKED`, `locked_by/locked_at` heartbeats, `attempts` with backoff via `run_at`, dedupe via `dedupe_key` unique index. **Enqueue happens inside the same transaction as the business write** (see T8 order_commit).
+
+## 7. Frozen interfaces
+
+### 7.1 Internal message event (v1) — `internal/events`
+
+```json
+{
+  "event_id": "uuid",
+  "schema_version": 1,
+  "type": "message.in | staff.action | delivery.update",
+  "tenant_id": "uuid",
+  "channel_account_id": "uuid",
+  "dedupe_key": "wa:msg:<channel_msg_id>",
+  "received_at": "RFC3339",
+  "payload": { "conversation_ref": "psid:<id>", "text": "...", "media_ref": null }
+}
+```
+
+### 7.2 Tool contracts (JSON; tenant-scoped server-side) — `internal/tools`
+
+| Tool | Request | Response | Invariants |
+|---|---|---|---|
+| `catalog_lookup` | `{query_type: "sku"\|"text", sku?, text?}` | `{found, product:{id,title,specs}, variants:[{id,sku,attrs,price,sale_price}]}` | read-only |
+| `stock_check` | `{variant_id}` | `{qty_available}` | read-only; returns live count |
+| `checkout_collect` | `{name, phone, address, qty, payment_method}` | `{ok, errors[]}` | validates BD phone `01[3-9]\d{8}`; qty 1–N cap |
+| `order_commit` | `{idempotency_key, conversation_id, variant_id, qty, contact, payment_method, price_snapshot}` | `{order_id, order_no, fulfillment_state, receipt_json}` | atomic decrement (§8.2 CONCEPT); price from snapshot, never from LLM text |
+| `escalate` | `{reason, summary}` | `{ok}` | stub: sets conversation state |
+
+### 7.3 Conversation state machine — `internal/orchestrator` (FROZEN names)
+
+`new → greeting → product_lookup → variant_select → availability → checkout_collect → payment_route → awaiting_verification → order_committed → confirmed`
+Branches: `sold_out → waitlist_offer → closed_soldout` · `escalated` (any state) · `closed_timeout` (TTL).
+
+Transitions are **explicit code** (table-driven), triggered by (a) tool results, (b) classified customer intents (greeting/affirm/deny/variant_answer/checkout_field/whose_status…), (c) staff actions, (d) timers. The LLM proposes phrasing and tool calls; it never moves states.
+
+### 7.4 Config hooks (used, not designed, in sprint)
+
+`tenant_settings.config`: persona tone, language, payment methods, delivery charge, required fields. Sprint ships **one seeded default config per tenant**.
+
+## 8. Task cards (dispatch in order)
+
+**T1 · Repo scaffold, git init, CI, compose** — [S]
+Deliverable: layout §5, **keeping the existing `AGENTS.md`, `CLAUDE.md`, `docs/`**; `git init` + `.gitignore` (`artifacts/`, `.env`); `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §11 with `migrate`/`simulate`/`burst`/`smoke-live` as stubs until their tasks land; `.env.example`; README stub pointing to `AGENTS.md`.
+Acceptance: `make up` works from a clean clone; `make test` passes (may be trivial); CI workflow runs `make test` on push; initial commit made.
+
+**T2 · Schema + RLS + sqlc** — [M]
+Deliverable: migrations §6; RLS policies; sqlc config + generated store; `store.WithTenant(ctx, tx, tenantID)` helper; seeds (2 tenants, catalog fixture).
+Acceptance: `make migrate` idempotent; RLS test: query without tenant set returns 0 rows / errors.
+
+**T3 · Job queue module** — [M]
+Deliverable: `internal/queue` — `Enqueue(tx, kind, payload, dedupeKey, runAt)`, `Consume(ctx, kind, handler)` with SKIP LOCKED, heartbeat, retry/backoff, dead-letter after N attempts.
+Acceptance: 1000 jobs / 8 consumers / each exactly-once; duplicate `dedupe_key` inserts one row; consumer crash without completion → retried.
+
+**T4 · Gateway: mock channel + ACK timing** — [M]
+Deliverable: `cmd/gateway` HTTP server; `POST /webhooks/mock` verifying HMAC-SHA256 header; dedupe by `dedupe_key`; normalize → `message.in` event → `queue.Enqueue` in one tx; respond 200 in minimal time. Outbound: consumer for `message.out` jobs posting to a mock sink file, per-second rate limiter per channel account.
+Acceptance: signed/unsigned tests; duplicate POST → one queued event; ACK histogram exported (`obs`); outbound rate limiter test.
+
+**T5 · Events package** — [S]
+Deliverable: `internal/events` types + JSON codec + version guard (reject unknown `schema_version`).
+Acceptance: round-trip tests; version-reject test. **Checkpoint CP1** after T5: run a 300 req/s webhook smoke → ACK p99 measured.
+
+**T6 · Orchestrator: serialization + debounce** — [M]
+Deliverable: per-conversation serialization (advisory lock `pg_try_advisory_xact_lock(hash(conversation_id))` or per-conversation partition worker); debounce timer via Redis ZSET with **injectable clock**; state-machine table (§7.3); persistence of `state_name/state/version` with optimistic version check.
+Acceptance: burst of 5 messages → single batched turn; interleaved messages across 2 conversations never cross; debounce fires on injected clock; illegal transition test.
+
+**T7 · Agent runtime + fake provider** — [M]
+Deliverable: provider interface `Complete(ctx, msgs, tools) -> (text, toolcalls)`; `providers/fake` scripted deterministically from scenario directives; `providers/deepseek` (OpenAI-compatible, env-gated); tool-call loop with max-steps; **guardrail hook**: any numeric stock/price claim must appear in the last tool result, else replace with safe fallback text.
+Acceptance: fake-provider conversation unit tests; guardrail blocks fabricated price test; max-steps cutoff test.
+
+**T8 · Core tools** — [L]
+Deliverable: registry + the five tools (§7.2). `order_commit` = **one micro-transaction**: atomic conditional decrement `UPDATE stock_levels SET qty = qty - $n WHERE variant_id=$v AND qty >= $n` (0-or-1 row) + `stock_movements` insert + `orders`/`order_items` insert + `jobs` enqueue (follow-up) + idempotency unique check. Multi-SKU: sprint supports single-variant orders only (assert).
+Acceptance: **`make burst` passes** (§3.1); idempotency replay test; sold_out path test; price-snapshot test. **Checkpoint CP2** after T8.
+
+**T9 · Minimal flows through the machine** — [M]
+Deliverable: wire tools into the state machine for Flow A (inquiry → variant → checkout → payment_route → verification stub → commit → confirmed), Flow B status inquiry (read-only), sold-out → waitlist stub.
+Acceptance: scripted end-to-end tests per flow; transcript JSONL written per conversation.
+
+**T10 · Payment verification stub + pending_news** — [S]
+Deliverable: `payment_verifications` create on prepay/COD-deposit route; `staff.action` event confirms/rejects (simulator injects); on confirm → resume conversation; if customer's window “closed” (mock flag) → arm `pending_news`, deliver on next inbound message.
+Acceptance: confirm resumes conversation; replay/reject paths; pending_news delivery-on-next-message test.
+
+**T11 · Simulator** — [L]
+Deliverable: `cmd/sim` + `internal/sim`: scenario YAML (steps: customer messages w/ delays, staff actions, expectations) + personas (`fixtures/personas.yaml`: fast buyer, haggler, confused, spammer, bulk-asker) + Bangla/Banglish fixtures + seeded RNG; driver runs N concurrent customers **against the gateway HTTP endpoint** (full path, signed requests); writes transcripts + `artifacts/report.json` (latencies: ack/first-reply; counts per terminal state; oversell violation counter that must stay 0).
+Acceptance: `make simulate` with 300 customers completes; report generated; **isolation scenario** included (tenant B cannot see tenant A data — fails closed). **Checkpoint CP3**.
+
+**T12 · Crash-resume (stretch)** — [M]
+Deliverable: kill core (subprocess/context) mid-conversation; restart; conversation resumes from persisted state and completes.
+Acceptance: scripted kill at `checkout_collect` → resume → confirmed. (Cut first if time pressure per §10.)
+
+**T13 · Live smoke (optional, env-gated)** — [S]
+Deliverable: `make smoke-live` runs 20–30 simulator conversations against `providers/deepseek` with a tiny real catalog (mix: ~25 text + **~5 image-SKU cases** from `fixtures/product_posts/*.png` — vision is on the flagship path); writes a quality snapshot (tool-call correctness count, guardrail trips, latency).
+Acceptance: runs to completion; snapshot saved. (This is the only **model validation** artifact of the sprint — see AUDIT §11.)
+
+**T14 · README + demo script** — [S]
+Deliverable: README (run book) + `make demo` = burst + simulate + print report headline. This is the **management/agent demo artifact**.
+
+## 9. Checkpoints & cut list
+
+| Checkpoint | After | Gate |
+|---|---|---|
+| CP1 | T5 | ACK p99 < 500ms at 300/s smoke |
+| CP2 | T8 | burst test passes exactly-20 |
+| CP3 | T11 | full simulation + report vs §3 |
+
+**Pre-agreed cut order if time blows out** (human decides, at checkpoints): T13 → T12 → T10 pending_news delivery (keep arming only) → T9 Flow B. Never cut: T8 burst test, T11 isolation scenario, T3 queue correctness tests.
+
+## 10. Review protocol (human)
+
+- Human reviews **in full**: migrations, `order_commit` SQL, queue locking, RLS policies, state-machine table, event schema (the invariants).
+- Human samples elsewhere; **behavioral acceptance (§3) outranks line review** — tests + simulator are the contract.
+- Every task PR note: what changed, tests added, what to look at, questions.
+
+## 11. Env
+
+`.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`.

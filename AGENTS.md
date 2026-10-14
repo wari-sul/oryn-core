@@ -1,0 +1,58 @@
+# AGENTS.md — Orphis
+
+> Canonical agent instructions for this repo (cross-tool standard). Claude Code: see `CLAUDE.md`, which imports this file.
+
+## What this repo is
+
+**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **pre-build**. The spec set in `docs/` is complete and audited; Sprint 1 (vertical spine + simulator) is planned and ready to execute.
+
+> **Predecessors (obsolete — do not use):** `wari-sul/orphis-ai-agent` and `wari-sul/orphis-web` are an abandoned, unfinished first attempt (deprecated Oct 2026). This project is a **fresh build** — never extend, import, or copy from the predecessor repos. Reference them only if the human explicitly asks for a historical comparison.
+
+## Context map (read before working)
+
+| File | Role | Authority |
+|---|---|---|
+| `docs/CONCEPT.md` | Master concept + decision ledger | **Wins on conflicts** |
+| `docs/BUILD-PLAN.md` | Sprint 1: task cards T1–T14, frozen interfaces, acceptance tests | The work spec |
+| `docs/AUDIT.md` | Audit findings; §10 resolution addendum, §11 plan audit | Review rules |
+| `docs/FRONTEND.md` | Tabler capability map (UI phase — later) | Reference |
+| `docs/COMPETITORS.md` | Competitive landscape | Reference |
+
+## How work is dispatched
+
+1. Tasks execute **in order** from `docs/BUILD-PLAN.md` §8 (T1 → T14). One task per session, one commit.
+2. **Do not start tasks out of order** or combine tasks.
+3. Before coding: re-read the task card, §4 ground rules, and §7 frozen interfaces.
+4. Done = the task's acceptance test(s) pass + `make test` green + a PR note (changed / tested / what to review / open questions).
+
+## Hard rules (do not violate)
+
+- **`docs/` is read-only for agents.** Never edit the spec set; propose changes in the PR note instead.
+- **Frozen interfaces** (`BUILD-PLAN.md` §7): event schema, tool JSON contracts, state-machine names, table/column names — changes require human approval.
+- **Non-goals** (`BUILD-PLAN.md` §2): no UI, no real channel integrations, no auth beyond a static token, no credits/billing, no ASR — do not build them.
+- **Dumb pipes:** the gateway contains no domain logic and no LLM calls.
+- **The state machine owns commerce state;** the LLM never decides order state; stock/price/order facts may come only from tool results.
+- **Every query is tenant-scoped** (`tenant_id`, RLS enabled). No exceptions.
+- **One task = one commit**, message format `T<id>: <summary>`. No drive-by refactors. No new dependencies without listing them in the PR note.
+- **When ambiguous: stop and ask.** Never invent; log the question in the PR note.
+
+## Commands (exist after T1)
+
+```
+make up          # start postgres + redis (docker compose)
+make migrate     # apply migrations
+make test        # all tests — must be green before any commit
+make simulate    # 300-customer flash-sale simulation → artifacts/report.json
+make burst       # stock-race test (must pass: exactly 20 of 100 commits)
+make smoke-live  # OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY)
+```
+
+## Evidence bar
+
+Show raw command output. "It should work" is not evidence — passing test output and report files are. For T13, include the quality-snapshot path.
+
+## When you finish a task
+
+1. Run `make test` plus the task's acceptance command.
+2. Write the PR note: changed / tested / review-focus / questions.
+3. Stop. The human reviews before the next task is dispatched.

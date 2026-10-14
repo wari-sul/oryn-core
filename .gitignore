@@ -1,0 +1,9 @@
+# env / secrets
+.env
+.env.*
+
+# build artifacts (simulator transcripts, reports)
+artifacts/
+
+# tool-local settings
+.qoder/
