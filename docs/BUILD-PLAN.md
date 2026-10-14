@@ -97,6 +97,14 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled** with polic
 | payment_verifications | id pk, order_id, txn_id, amount, proof_ref, status(pending/confirmed/rejected) | |
 | pending_news | id pk, customer_id, channel_account_id, kind, payload jsonb, status(armed/delivered) | P0-2 safeguard stub |
 
+**Access model (decided, T2):**
+- The compose DSN user is a superuser → it bypasses RLS entirely. Therefore: migration 0001 creates a **`NOLOGIN NOBYPASSRLS` role `orphis_app`** with table/sequence grants plus `ALTER DEFAULT PRIVILEGES` (so future tables/sequences are covered); the app pool does **`SET ROLE orphis_app` on connect**. `make migrate` / `make seed` (admin ops) connect as the owner without the role switch — seeding tenant bootstrap rows needs owner rights.
+- RLS policies use the **nullif form**: `tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid` — unset setting yields 0 rows (the literal cast form errors instead).
+- Parent tables expose `unique(tenant_id, id)`; children use composite FKs — cross-tenant links are impossible even for the owner.
+- **Cross-tenant system access** (queue claim, channel-account resolution; T3/T4) only via narrow **SECURITY DEFINER** functions owned by the owner role, `search_path` pinned, EXECUTE granted only to `orphis_app`; after they return a `tenant_id`, all work runs under `WithTenant`. No table is RLS-exempt.
+- Command homes (decided): `make migrate` → `go run ./cmd/core migrate`; `make seed` → `go run ./cmd/sim seed` (fixtures never ship in deployed binaries).
+- Open item: production should use a non-superuser login role — a session that authenticates as superuser can always `RESET ROLE`.
+
 **Queue**: no external broker. `jobs` table + consumers with `SELECT … FOR UPDATE SKIP LOCKED`, `locked_by/locked_at` heartbeats, `attempts` with backoff via `run_at`, dedupe via `dedupe_key` unique index. **Enqueue happens inside the same transaction as the business write** (see T8 order_commit).
 
 ## 7. Frozen interfaces
