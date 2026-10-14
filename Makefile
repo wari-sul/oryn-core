@@ -2,6 +2,7 @@
 # Stubs print "not implemented — lands in T<n>" and exit 1: a stub must never look like success.
 
 -include .env
+DATABASE_URL ?= postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
 export
 
 .DEFAULT_GOAL := help
@@ -10,7 +11,7 @@ define stub
 	@echo "$@: not implemented — lands in $(1)" >&2; exit 1
 endef
 
-.PHONY: help up down migrate test run-gateway run-core simulate burst smoke-live
+.PHONY: help up down migrate seed sqlc test run-gateway run-core simulate burst smoke-live
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -21,10 +22,16 @@ up: ## start postgres + redis (docker compose), wait until healthy
 down: ## stop postgres + redis
 	docker compose down
 
-migrate: ## apply migrations
-	$(call stub,T2)
+migrate: ## apply migrations (owner connection; idempotent)
+	go run ./cmd/core migrate
 
-test: ## all tests — must be green before any commit
+seed: ## load fixtures/catalog_seed.json — 2 tenants + catalog (owner connection; idempotent)
+	go run ./cmd/sim seed
+
+sqlc: ## regenerate internal/store/db from migrations + queries (pinned sqlc image)
+	docker run --rm -u "$$(id -u):$$(id -g)" -v "$(CURDIR):/src" -w /src sqlc/sqlc:1.31.1 generate
+
+test: ## all tests — needs Postgres (make up); must be green before any commit
 	go vet ./...
 	go test ./...
 

@@ -18,20 +18,25 @@ Multi-tenant AI sales & support agent platform for social-commerce merchants —
 **Prerequisites:** Go (version pinned in `go.mod`), Docker with the compose plugin, `make`.
 
 ```sh
-cp .env.example .env   # optional for now; the Makefile loads .env if present
+cp .env.example .env   # optional: without it the Makefile falls back to the same DSN
 make up                # start postgres:16 + redis:7, wait until healthy
-make test              # go vet + go test — must be green before any commit
+make migrate           # apply migrations (idempotent)
+make seed              # load fixtures/catalog_seed.json: 2 tenants + catalog (idempotent)
+make test              # go vet + go test — needs Postgres up; must be green before any commit
 make down              # stop the services (data persists in the pgdata volume)
 ```
+
+`make sqlc` regenerates `internal/store/db` (committed) from `migrations/` + `internal/store/queries/` using the pinned sqlc Docker image. Integration tests create and drop their own throwaway databases; an unreachable Postgres fails the tests, it never skips them.
+
+**Database access model:** app code and tests run as the `orphis_app` role (RLS enforced, set on every pool connection); `make migrate` and `make seed` are admin ops that use the DSN owner directly. Every tenant query goes through `store.WithTenant`.
 
 `make help` lists every target. Some are stubs until their Sprint 1 task lands (they exit 1 with "not implemented"):
 
 | Target | What it does | Lands in |
 |---|---|---|
-| `make migrate` | apply migrations | T2 |
 | `make run-gateway` / `make run-core` | run the two service binaries | T4 / T6 |
 | `make burst` | stock-race test: exactly 20 of 100 commits | T8 |
 | `make simulate` | 300-customer flash-sale simulation → `artifacts/report.json` | T11 |
 | `make smoke-live` | optional real-model smoke (needs `DEEPSEEK_API_KEY`) | T13 |
 
-CI (`.github/workflows/ci.yml`) runs `make test` on every push and pull request.
+CI (`.github/workflows/ci.yml`) runs `make test` against a postgres:16 service on every push and pull request, then fails if `make sqlc` changes the committed generated code.

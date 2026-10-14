@@ -2,11 +2,48 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
 )
 
+const seedFixture = "fixtures/catalog_seed.json"
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "seed" {
+		if err := seed(); err != nil {
+			fmt.Fprintln(os.Stderr, "sim seed:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	fmt.Fprintln(os.Stderr, "sim: not implemented — lands in T11")
 	os.Exit(1)
+}
+
+// seed loads the catalog fixture as the DSN owner (admin op: tenant bootstrap).
+func seed() error {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return fmt.Errorf("DATABASE_URL is not set")
+	}
+	f, err := store.LoadFixture(seedFixture)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	if err := store.Seed(ctx, conn, f); err != nil {
+		return err
+	}
+	fmt.Printf("sim seed: %d tenants from %s (idempotent)\n", len(f.Tenants), seedFixture)
+	return nil
 }

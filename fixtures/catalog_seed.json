@@ -1,0 +1,73 @@
+{
+  "tenants": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000001",
+      "name": "Dhaka Threads",
+      "settings": {
+        "persona_tone": "friendly",
+        "language": "bn-en",
+        "payment_methods": ["cod", "bkash"],
+        "delivery_charge": {"inside_dhaka": 60, "outside_dhaka": 120},
+        "required_fields": ["name", "phone", "address"]
+      },
+      "channel_accounts": [
+        {"id": "a0000000-0000-4000-8000-000000000c01", "channel": "mock", "external_id": "page-dhaka-threads", "secret_ref": "env:HMAC_MOCK_SECRET"}
+      ],
+      "products": [
+        {
+          "id": "a0000000-0000-4000-8000-000000000d01",
+          "title": "Flash Sale Panjabi",
+          "description": "Cotton panjabi, Eid flash-sale item.",
+          "specs": {"fabric": "cotton", "fit": "regular"},
+          "variants": [
+            {"id": "a0000000-0000-4000-8000-000000000e01", "sku": "PJB-BLU-M", "attrs": {"color": "blue", "size": "M"}, "price": "1850.00", "sale_price": "1290.00", "stock": 20},
+            {"id": "a0000000-0000-4000-8000-000000000e02", "sku": "PJB-BLU-L", "attrs": {"color": "blue", "size": "L"}, "price": "1850.00", "sale_price": "1290.00", "stock": 15}
+          ]
+        },
+        {
+          "id": "a0000000-0000-4000-8000-000000000d02",
+          "title": "Basic T-Shirt",
+          "description": "Everyday cotton tee.",
+          "specs": {"fabric": "cotton"},
+          "variants": [
+            {"id": "a0000000-0000-4000-8000-000000000e03", "sku": "TEE-BLK-M", "attrs": {"color": "black", "size": "M"}, "price": "450.00", "stock": 40}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "b0000000-0000-4000-8000-000000000002",
+      "name": "Chattogram Gadgets",
+      "settings": {
+        "persona_tone": "formal",
+        "language": "bn-en",
+        "payment_methods": ["cod", "bkash", "nagad"],
+        "delivery_charge": {"inside_dhaka": 80, "outside_dhaka": 150},
+        "required_fields": ["name", "phone", "address"]
+      },
+      "channel_accounts": [
+        {"id": "b0000000-0000-4000-8000-000000000c01", "channel": "mock", "external_id": "page-ctg-gadgets", "secret_ref": "env:HMAC_MOCK_SECRET"}
+      ],
+      "products": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000d01",
+          "title": "Wireless Earbuds",
+          "description": "Bluetooth 5.3 earbuds with charging case.",
+          "specs": {"bluetooth": "5.3", "battery_hours": 24},
+          "variants": [
+            {"id": "b0000000-0000-4000-8000-000000000e01", "sku": "EAR-WHT", "attrs": {"color": "white"}, "price": "2200.00", "sale_price": "1799.00", "stock": 30}
+          ]
+        },
+        {
+          "id": "b0000000-0000-4000-8000-000000000d02",
+          "title": "Logo T-Shirt",
+          "description": "Merch tee — same SKU string as tenant A on purpose (isolation tests).",
+          "specs": {"fabric": "cotton"},
+          "variants": [
+            {"id": "b0000000-0000-4000-8000-000000000e02", "sku": "TEE-BLK-M", "attrs": {"color": "black", "size": "M"}, "price": "600.00", "stock": 10}
+          ]
+        }
+      ]
+    }
+  ]
+}

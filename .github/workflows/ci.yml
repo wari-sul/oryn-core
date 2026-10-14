@@ -7,9 +7,27 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: orphis
+          POSTGRES_PASSWORD: orphis
+          POSTGRES_DB: orphis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orphis -d orphis"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - run: make test
+        env:
+          DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
+      - name: sqlc drift check
+        run: make sqlc && git diff --exit-code
