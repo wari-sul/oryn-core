@@ -256,3 +256,107 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 - **Version stamps:** CONCEPT → v0.4, BUILD-PLAN → v1.1, both cross-referencing this audit set.
 
 **Verdict:** doc set and repo are consistent after this pass. No new contradictions across CONCEPT v0.4 / BUILD-PLAN v1.1 / AUDIT / FRONTEND / AGENTS / README. Open items are external or user-call — not document defects.
+
+---
+
+## 13. Audit #3 — T2 materialization readiness & audit-trail accuracy (Oct 2026)
+
+**Scope & method.** Committed state only. The session began at `0d0c510` (spec only); mid-session the build agent committed T2 locally as **`81c1e8a`** (not pushed; `origin/main` = `0d0c510`) and the human directed the audit to cover it — so §6 was checked against CONCEPT *and* against the DDL it became. T2 touched no docs (`git diff 0d0c510 81c1e8a -- docs AGENTS.md` is empty), so BUILD-PLAN line refs below hold for both commits. **Late update:** while this section was being written, `d520257` (docs, 3 lines in place in BUILD-PLAN §6, so the line refs still hold) landed, resolving most of A3-7 and T2 Q1–Q3. Findings below are marked against it. All runtime evidence: a `git archive` of `81c1e8a` run with Go 1.27.2 against an **isolated, fresh `postgres:16` container** (own name/port; the dev compose stack was not touched). Earlier audit sections were treated as claims, not evidence.
+
+### 13.1 Verified as stated
+
+- **§7.3 state list = 15 distinct names** (10 main path + 5 branch), extracted mechanically from BUILD-PLAN:139–140. No committed file or commit message claims 14 or 15 — the "14" came from the T2 agent's plan (its PR note concedes a miscount). `0001` CHECK lists exactly these 15; `TestStateNameIsFrozen` asserts the count.
+- **T2 PR-note claims reproduced:** `go vet` + `go test` green on a fresh cluster (9 integration tests + layout test). Fault injection "no `SET ROLE`" → exactly the 4 named failures; "no RLS on `jobs`" → `TestTenantIsolation` fails. `sqlc generate` (1.31.1 image) → no drift, including no new files. `go build` under default `-mod=readonly` + `go mod verify` OK. App pool: `session_user=orphis current_user=orphis_app rolsuper=false rolbypassrls=false`.
+- **`goose_db_version`**: no RLS, ACL owner-only, `has_table_privilege('orphis_app', …, 'SELECT') = f`.
+- **§6:102 nullif rationale is correct**: literal cast with the setting never set → `unrecognized configuration parameter "app.tenant_id"`; after a tx-local set ends the raw value is `''` → `invalid input syntax for type uuid: ""`; nullif form → 0 rows.
+- **AUDIT §12**: A2-1 (`!.env.example` present, file tracked), A2-2, A2-3, A2-4, A2-6 (this session loaded AGENTS.md through the CLAUDE.md import), A2-8 hold. Repo `wari-sul/orhis-agent-v2-backend` is private, default `main`; CI green on both pushed commits (`6d85786`, `0d0c510`); Go 1.27.2 toolchain exists.
+
+### 13.2 Findings
+
+**A3-1 · P0 · Order-commit timing contradicts CONCEPT — and T2's DDL has already picked a side.**
+- *Claim:* BUILD-PLAN §7.3 (139) and T9 (183) place `order_committed` **after** `awaiting_verification` (stock committed after human payment verification). CONCEPT ledger #11 (*Locked*, §2 above) and CONCEPT §8.2 (222) commit burst-mode stock **at checkout completion** — "first commit wins", with "short payment/approval TTLs … failed or expired payments release stock". CONCEPT Flow A step 7 (171) is itself ambiguous ("on Management confirmation: `order.create` … atomic commit at completion in burst mode").
+- *Evidence:* `migrations/0001_init.sql:177` — `payment_verifications.order_id uuid NOT NULL` + FK to `orders`: a verification cannot exist without an order. T10 (187) creates `payment_verifications` "on prepay/COD-deposit route", which in §7.3 order precedes `order_committed` → impossible under the shipped schema. Not flagged in the T2 PR note.
+- *Why it matters:* the sprint is a flash-sale scenario and the BD default is COD + prepaid delivery charge, so most simulated orders pass through verification. Verify-then-commit makes FCFS depend on staff verification speed, and customers pay a delivery charge for items that may sell out before verification — the failure the wedge exists to prevent. Following "CONCEPT wins" forces the T8/T9 agent to reorder a frozen sequence; following frozen §7.3 forces a DDL change. Either way it must invent.
+- *Fix (human decision before T8 dispatch):* adopt CONCEPT #11 for burst — `… checkout_collect → order_committed → payment_route → awaiting_verification → confirmed` (names unchanged, order changed); order created awaiting payment; an expiry path that releases stock (sprint stub acceptable). Record in §7.3, fix Flow A step 7 wording. If verify-first is chosen instead: `payment_verifications` needs `conversation_id` and nullable `order_id`.
+
+**A3-2 · P1 · The "RLS fails closed" proof is vacuous on 8 of 15 tables, and future tables fail open by default.**
+- *Claim:* `TestRLSFailsClosedWithoutTenant` asserts 0 visible rows, but after seeding `customers, conversations, messages, jobs, orders, order_items, payment_verifications, pending_news` are empty — 0 holds with or without RLS. `TestTenantIsolation` adds data only to customers/conversations/orders/jobs.
+- *Evidence:* fault injection FI-3 — RLS removed from `messages, order_items, payment_verifications, pending_news` (confirmed `relrowsecurity = f`): **all 9 tests still pass**. Separately, `0001:242` grants full DML on *future* tables to `orphis_app`; a probe table created afterwards without RLS was immediately readable by `orphis_app` across both tenants with no tenant set. The table list (`store_test.go:29–33`) is hard-coded, so a T3+ migration that forgets RLS is caught by nothing.
+- *Why:* DoD §3.7 isolation is on the never-cut list; today part of it is asserted by absence of data.
+- *Fix:* (a) seed ≥1 row in every tenant table (owner connection) before asserting 0; (b) add a catalog-driven test — every relation in `public` except `goose_db_version` has `relrowsecurity AND relforcerowsecurity` and ≥1 policy, and that set equals `tenantTables` (new tables then force a test update).
+
+**A3-3 · P1 · Concurrent first migrations on a fresh cluster fail — CI breaks once a second package uses `storetest` (T3).**
+- *Claim:* the `IF NOT EXISTS … CREATE ROLE` guard (`0001:16–22`) is check-then-act inside goose's migration transaction; concurrent migrations in different databases all pass the check and the losers fail on `pg_authid`.
+- *Evidence:* role absent (CI's state — fresh service container each run), 4 concurrent test binaries × 5 rounds → **3 of 4 failed every round**: `partial migration error … duplicate key value violates unique constraint "pg_authid_rolname_index" (SQLSTATE 23505)`. Green today only because `internal/store` is the sole DB package and runs sequentially; `go test ./...` runs package binaries in parallel. Dev machines mask it (role persists in the `pgdata` volume).
+- *Fix (verified — 5 rounds × 4 concurrent → 20/20 pass; full suite green):* add `EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;` to the DO block. Land it before or with T3.
+
+**A3-4 · P1 · The SECURITY DEFINER path (T3/T4) is underspecified exactly where Postgres defaults are unsafe.**
+- *Evidence (probe):* a new function is executable by an unrelated role by default (`has_function_privilege(other_role, …) = t`, PUBLIC grant); a function created by the migration connection is owned by `orphis` with `rolsuper = t`. §6:104 says "EXECUTE granted only to orphis_app" (requires an explicit `REVOKE … FROM PUBLIC`, not stated) and "owned by the owner role" (in dev, every definer function runs as superuser).
+- *Why:* these functions are the only cross-tenant path; a defect there is cluster compromise, not a tenant leak.
+- *Fix (spec, before T3):* `REVOKE ALL ON FUNCTION … FROM PUBLIC` per function plus `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`; `SET search_path = pg_catalog, public`; prefer a dedicated `NOLOGIN NOSUPERUSER BYPASSRLS` owner (e.g. `orphis_system`) granted only on `jobs`/`channel_accounts`; return ids/`tenant_id` only. The T2 PR note already commits to REVOKE-from-PUBLIC — make it spec, not memory.
+
+**A3-5 · P1 · "Every query tenant-scoped — no exceptions" is contradicted twice; needs a ruling.**
+- *Evidence:* AGENTS.md hard rules + BUILD-PLAN §4.6 ("`tenant_id` in every query … No exceptions") vs (i) §6:104's cross-tenant SECURITY DEFINER functions — an explicit exception; (ii) T2's sqlc queries (`internal/store/queries/catalog.sql`: `SELECT * FROM products ORDER BY title`, `… WHERE sku = $1`) carry no `tenant_id` predicate and rely on RLS alone. Without the role switch (owner/admin connections, or a reset — probe: `DISCARD ALL` returns the session to `orphis`; `RESET ALL` does not), `GetVariantBySKU('TEE-BLK-M')` matches both tenants' rows and `:one` returns an arbitrary one (by construction: both tenants seed that SKU; superuser bypasses RLS).
+- *Why:* T3 agents re-read AGENTS.md; a literal agent either refuses the definer path or patches around it. The fence is self-described as "not a vault" (PR Q2), so RLS-only queries have no second layer.
+- *Fix:* amend AGENTS.md/§4.6 → "every query runs under `WithTenant` (RLS); the only cross-tenant access is the named SECURITY DEFINER functions of §6". Human to decide whether sqlc queries also take an explicit `tenant_id` (recommended for natural-key lookups and writes — free defence in depth; `(tenant_id, sku)` index exists). Add to ops notes: never front the app pool with a pooler whose reset query is `DISCARD ALL`.
+
+**A3-6 · P1 · `order_commit`'s frozen request lets the LLM supply the price and the idempotency key.**
+- *Evidence:* §7.2 (134) request `{idempotency_key, …, price_snapshot}` with invariant "price from snapshot, never from LLM text"; §7.3 (142) "The LLM proposes phrasing and tool calls". If the model proposes `order_commit`, `price_snapshot` *is* LLM text (CONCEPT §8.4 injection: "give 90% discount"), and a model-minted idempotency key changes per retry, defeating DoD §3.5.
+- *Fix (before T7/T8; frozen contract → human approval):* the orchestrator invokes `order_commit`, not the model; `price_snapshot` is read from `conversations.state` (written when the catalog/quote tool returned); `idempotency_key` is derived server-side (e.g. `conversation_id:version` at checkout completion). Strip both fields from the LLM-visible schema or validate them against server state.
+
+**A3-7 · P1 · §6 RLS prose contradicts the decided access model; T2 acceptance is ambiguous.**
+- *Evidence:* §6:80 still reads "policy against `current_setting('app.tenant_id')::uuid`" (the erroring form above) and "Test harness sets it **per connection**". Probe: a session-level `set_config(…, false)` persists into every later transaction on that connection, and a later tx-local set reverts *to it* on commit (not to empty) — per-connection setting is a cross-tenant leak on a pool. T2 acceptance (156) "returns 0 rows / errors" permits either behaviour; §6:102 decided 0 rows. Implementation is correct (`internal/store/store.go:45`, `is_local = true`); T2 PR Q1 raised the same point.
+- *Fix (doc only):* §6:80 → nullif form + "set transaction-locally via `store.WithTenant` (`set_config(…, true)`), never per connection"; T2 acceptance → "returns 0 rows".
+- *Status at `d520257`:* §6:80 **fixed** (nullif form, forced RLS, "per transaction via `WithTenant`"). **Still open:** T2 acceptance (156) still says "returns 0 rows / errors".
+
+**A3-8 · P2 · Spec gaps now decided by the agent — ratify or amend.**
+- No CHECK on `orders.fulfillment_state/payment_state/payment_method`, `jobs.status`, `channel_accounts.channel` (disclosed in the PR note). CONCEPT §4.3 does define the order-track vocabulary — add the CHECKs with T8. Note `store_test.go:232` uses `'pending'` for both, which is in neither CONCEPT track; don't let it become de facto.
+- CONCEPT §8.3 "txn-ID uniqueness per tenant" not materialized — add partial `unique(tenant_id, txn_id)` with T10.
+- Dedupe scoping: `jobs.dedupe_key` is globally unique while `messages` dedupes per `(channel_account_id, channel_msg_id)`, and the frozen §7.1 example `wa:msg:<id>` carries a WhatsApp prefix in a mock/Messenger sprint. Specify the format (e.g. `<channel>:<channel_account_id>:msg:<id>`) before T4/T5.
+- §7.1 `type` enum lacks `message.out` (consumed in T4); `staff.action` payload (T10) is undefined. Define both in T5.
+- Waitlist has no storage. `conversations.state` is fine — say so, or an agent invents a table.
+- `tenant_settings` is one mutable row and `conversations` has no config-version column, vs CONCEPT §15 "immutable version; live conversations pin to a version". Acceptable for the sprint; record as known debt on a frozen table.
+- `orders` has no customer-name column though `checkout_collect`/`order_commit.contact` collect a name — column or `address` jsonb?
+
+**A3-9 · P2 · State-machine edges for T6/T9/T11.**
+- §3.2 (31) terminal states "confirmed / sold_out+waitlist / escalated" are not frozen names and omit `closed_timeout`. Define the terminal set `{confirmed, closed_soldout, escalated, closed_timeout}` for the report.
+- Flow B (T9) has no state: after `confirmed`, does a new message open a new conversation or stay in `confirmed`? The DDL has no uniqueness on open conversations per customer, so both are possible — decide before T6. Intent `whose_status` (142) looks like a typo.
+- `checkout_collect` is both a state and a tool; T12 "kill at `checkout_collect`" should say "in state".
+
+**A3-10 · P2 · CI drift check misses new generated files.** `ci.yml:33` `make sqlc && git diff --exit-code` — `git diff` ignores untracked files (demonstrated: an untracked `new_query.sql.go` → exit 0). Fix: `make sqlc && test -z "$(git status --porcelain)"`.
+
+**A3-11 · P2 · T13 image cases contradict a non-goal and the frozen contract.** §2 (21) non-goal "vision/image SKU lookup (text SKU only)"; §7.2 `catalog_lookup.query_type` is `"sku"|"text"`; §5 fixtures have no `product_posts/`; yet T13 (199) requires ~5 image-SKU cases (AUDIT §11 A1). Fix: state that image cases go through provider vision → extracted SKU → `catalog_lookup{query_type:"sku"}` (no contract change), or amend the non-goal. Decide before T7.
+
+**A3-12 · P2 · Audit-trail and cross-doc accuracy.**
+- **A2-5 repo names are wrong.** §12 says `orhis-ai-agent` + `orhis-web` were archived; `gh repo view` → those names do not exist. The real repos are `wari-sul/orphis-ai-agent` and `wari-sul/orphis-web` — both `isArchived: true`, private (AGENTS.md has them right). Status verified; names need correcting.
+- **§11 and §12 "no contradictions" verdicts were inaccurate** — A3-1, A3-9, A3-11 and the tool drift below predate them.
+- Tool count: §5 (65) "4 sprint tools" vs §7.2/T8 (179) five; §10 "3–4 tools". Naming: CONCEPT §9 dotted (`catalog.lookup`, `order.create`, `human.escalate`) vs BUILD-PLAN snake case — snake is the right frozen choice (function-calling names disallow `.`); add a one-line mapping.
+- BUILD-PLAN changed substantively in `0d0c510` (access model) without a version bump (still v1.1).
+- AGENTS.md and README "Status: pre-build" are stale after T1/T2; AGENTS.md's command list and the §5 Makefile comment lack `make seed` / `make sqlc` (and T14's `make demo`).
+- This file's header (v1.0, "audits CONCEPT v0.3"), §8 next actions, §9 artifact map (`DATA-MODEL.md` "to create" — never created, superseded by BUILD-PLAN §6) and the sign-off checklist (all unchecked though §10 resolved P0-1) are stale — mark §1–§9 "historical (pre-§10)".
+- §10's P0-2 **SMS fallback** is not reflected in CONCEPT (no "SMS" anywhere in it), though CONCEPT wins on conflicts.
+- CONCEPT §13 risk "Overselling → Reservations + TTL" omits the burst no-hold rule (§8.2).
+- COMPETITORS §4 gap 9 ("no p95 targets, no oversell tolerance") is stale since CONCEPT §8.7.
+- FRONTEND §3 "13-screen inventory (§2)" — the §2 table has 14 rows. FRONTEND §3b "no CDN" vs CONCEPT §10 "served by nginx/CDN in front" — reconcile.
+- BUILD-PLAN §2 promises a static admin token; §11 and `.env.example` have no variable for it, while DoD §3.8 requires `.env.example` complete.
+- T2 PR note's indirect-dependency list omits `go.uber.org/multierr v1.11.0`. Every other reproducible claim checked out.
+
+### 13.3 T2 PR questions — disposition
+- **Q1** (§6:80 wording): agree → A3-7; done in `d520257` except the T2 acceptance line.
+- **Q2** (fence, not vault): agree; `d520257` adds the `GRANT orphis_app TO <owner>` note. Still add "no `DISCARD ALL` pooler" (A3-5). Production login role remains an ops item.
+- **Q3** (`goose_db_version`): verified unreachable by `orphis_app`; the `d520257` carve-out wording matches the verified state. A separate schema adds nothing.
+- Note: `d520257` leaves A3-4 untouched (§6:104 still lacks `REVOKE … FROM PUBLIC` and a non-superuser definer owner) and again changes BUILD-PLAN without a version bump (A3-12).
+- **Q4** (Docker in CI): fine; adopt the porcelain check (A3-10).
+
+### 13.4 Top 3
+1. **A3-1 (P0)** — commit-before vs after verification: CONCEPT #11 vs §7.3/T9/T10, already baked into DDL (`payment_verifications.order_id NOT NULL`). Human decision before T8.
+2. **A3-2 (P1)** — isolation proof vacuous on 8 empty tables (FI-3: RLS stripped from 4 tables, suite green) + default privileges make future RLS-less tables app-readable.
+3. **A3-3 (P1)** — `CREATE ROLE` race: deterministic CI failure once a second package uses `storetest` (T3); one-line fix verified.
+
+### 13.5 Could NOT verify
+- CI for `81c1e8a` (not pushed) — reproduced locally only (same image, same commands, fresh cluster).
+- `make up` from a clean clone, and the PR note's dev-DB results (`make migrate`/`make seed` ×2, counts on the dev volume) — the dev stack was deliberately left untouched; seed counts confirmed only via tests on the isolated cluster.
+- Production access model (non-superuser owner, `GRANT orphis_app TO <owner>`, FORCE RLS on owner-run seeds) — not exercised.
+- Origin of the "14" count beyond the PR note's statement; the earlier dpkg-conffile error (in no committed doc).
+- Human vs agent authorship of docs commits — all `wari-sul`; only T1/T2 carry a Co-Authored-By trailer.
+- External facts restated in the docs: DeepSeek V4.1 Flash / `deepseek-flash` id, capabilities, key policy; Meta window lengths and Oct 2026 WhatsApp pricing; competitor prices; Tabler stars, Email-template and ApexCharts licensing; Onidel storage terms.
