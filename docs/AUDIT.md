@@ -237,3 +237,22 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 **Cross-doc consistency**: CONCEPT v0.3 ↔ AUDIT §10 ↔ BUILD-PLAN v1.0 contain no contradictions (checked interface names, pass lines, scope boundaries, and the P0-2 safeguards which ship as `pending_news`/T10).
 
 **Updated sign-off**: BUILD-PLAN ✅ approved for execution. Remaining pre-build items: initiate Meta App Review (calendar), T13 scheduling commitment (F2), ops-track VPS re-validation (F4).
+
+---
+
+## 12. Audit #2 — repo & doc-state audit (post GitHub setup, Oct 2026)
+
+**Context.** Since §11: the project moved to GitHub (`wari-sul/orphis`, renamed → **`wari-sul/orhis-agent-v2-backend`**, first commit `97f69e4`); docs relocated to `docs/`; the agent dispatch layer was added (`AGENTS.md` canonical + `CLAUDE.md` import); predecessor repos marked obsolete in AGENTS.md; two vocabulary/architecture threads resolved in docs (frontend deployment model; gateway = "integration engine" alias).
+
+**Findings & dispositions:**
+- **A2-1 — `.gitignore` bug (fixed).** Pattern `.env.*` silently excluded `.env.example` — the exact file T1 must create. Added `!.env.example` negation.
+- **A2-2 — T1 card stale (fixed).** The card still ordered `git init` + initial commit; both already happened (repo initialized, remote `origin` configured, `97f69e4`). Card now reads "on top of the existing git repo — do NOT re-init".
+- **A2-3 — Layout tree root mislabeled (fixed).** §5 said `orphis/`; now names the real repo root with a "= working directory" note.
+- **A2-4 — Uncommitted doc edits (fixed).** CONCEPT changes made after the initial push (frontend-deployment clarification; gateway/IE alias) are committed alongside this audit — repo/local parity restored.
+- **A2-5 — Predecessor repos unarchived (open — user call).** `orhis-ai-agent` + `orhis-web` remain visible. AGENTS.md already warns agents off them; archiving is hygiene, pending decision.
+- **A2-6 — `CLAUDE.md` import unverified (open — verify at first run).** Confirm the `@AGENTS.md` import resolves in the first Claude Code session; fallback: symlink `CLAUDE.md → AGENTS.md`.
+- **A2-7 — Standing pre-build gates unchanged.** Meta App Review initiation, T13 scheduling, P0-2 policy pass — calendar items, none moved (§10).
+- **A2-8 — Instance-count clarity (noted).** Sprint has three binaries: `gateway` + `core` (the two deployed instance types) and `sim` — a **dev-time tool, never deployed**. Single answer to the "how many instances" question.
+- **Version stamps:** CONCEPT → v0.4, BUILD-PLAN → v1.1, both cross-referencing this audit set.
+
+**Verdict:** doc set and repo are consistent after this pass. No new contradictions across CONCEPT v0.4 / BUILD-PLAN v1.1 / AUDIT / FRONTEND / AGENTS / README. Open items are external or user-call — not document defects.

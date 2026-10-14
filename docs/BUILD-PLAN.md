@@ -1,6 +1,6 @@
 # BUILD-PLAN — Sprint 1: Vertical Spine + Simulator
 
-> v1.0 · Oct 2026 · Companion to `CONCEPT.md` (v0.3), `AUDIT.md` (§10 addendum, §11 plan audit).
+> v1.1 · Oct 2026 · Companion to `CONCEPT.md` (v0.4), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit).
 > **This document is written to be executed by AI coding agents under 1 human reviewer.** Task cards are independent units of work with explicit acceptance tests. Frozen interfaces may not be changed without human approval.
 > Target: **1–2 focused human-days** (agents generate; human reviews invariants + runs acceptance). Realistic elapsed: 2–3 days (see AUDIT §11).
 
@@ -50,7 +50,7 @@ All commands run from repo root, `make test` green:
 ## 5. Repo layout (create exactly this)
 
 ```
-orphis/
+orhis-agent-v2-backend/     # repo root (= working directory)
 ├─ cmd/
 │  ├─ gateway/main.go        # HTTP webhook in + outbound sender
 │  ├─ core/main.go           # workers + agent runtime + orchestrator
@@ -139,9 +139,9 @@ Transitions are **explicit code** (table-driven), triggered by (a) tool results,
 
 ## 8. Task cards (dispatch in order)
 
-**T1 · Repo scaffold, git init, CI, compose** — [S]
-Deliverable: layout §5, **keeping the existing `AGENTS.md`, `CLAUDE.md`, `docs/`**; `git init` + `.gitignore` (`artifacts/`, `.env`); `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §11 with `migrate`/`simulate`/`burst`/`smoke-live` as stubs until their tasks land; `.env.example`; README stub pointing to `AGENTS.md`.
-Acceptance: `make up` works from a clean clone; `make test` passes (may be trivial); CI workflow runs `make test` on push; initial commit made.
+**T1 · Repo scaffold, CI, compose** — [S]
+Deliverable: layout §5, **on top of the existing git repo — already initialized with remote `origin` (`wari-sul/orhis-agent-v2-backend`) and commit `97f69e4`; do NOT re-init.** Keep existing `AGENTS.md`, `CLAUDE.md`, `docs/`, `.gitignore`, `README.md`; `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §11 with `migrate`/`simulate`/`burst`/`smoke-live` as stubs until their tasks land; `.env.example`; extend README with run instructions.
+Acceptance: `make up` works from a clean clone; `make test` passes (may be trivial); CI workflow runs `make test` on push.
 
 **T2 · Schema + RLS + sqlc** — [M]
 Deliverable: migrations §6; RLS policies; sqlc config + generated store; `store.WithTenant(ctx, tx, tenantID)` helper; seeds (2 tenants, catalog fixture).

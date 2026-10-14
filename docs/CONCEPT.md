@@ -2,7 +2,7 @@
 
 **Multi-tenant AI sales & support agent platform for social-commerce merchants**
 
-> Draft v0.3 — refined from founder brief + decisions; post-audit cleanup (see `AUDIT.md`), Oct 2026.
+> Draft v0.4 — frontend-deployment clarification + gateway/IE alias (§10); full audit trail in `AUDIT.md` (§10–§12), Oct 2026.
 > **Locked decisions:** pilot market **Bangladesh** · **ICP: medium-to-large f-commerce shops** · **core wedge: flash-sale burst capacity** (100+ concurrent DMs vs a handful of staff; 24/7; first-come-first-served) · channels **Messenger → WhatsApp → others** · backend **Go** · own inventory system + CSV/Excel import from day one · catalog doubles as product **knowledge base** (custom specs/FAQ) · returns/refunds by support agent from day one · **courier & payment operations manual from day one** (staff-confirmed loop; API integrations a later release, premium tiers only) · **v1 staff confirm/approve via one-tap notification actions** (Telegram inline buttons / email signed links) · escalation: v1 staff notifications → v1.5 staff inbox → v1.6 unified inbox · ASR in v1.3 · **bargaining: tenant-configurable** (on/off, ranges, floor-refusal) · **onboard tenants only after prod deploy + 2 package tiers ship** (platform-side onboarding, platform admin dashboard) · pricing/packages owned by management.
 > Primary model candidate: DeepSeek V4.1 Flash (`deepseek-flash`) — pending validation.
 
@@ -294,9 +294,9 @@ Key choices to validate:
 
 ### Deployment topology (recommended)
 
-- **Frontend** — separate from core by nature. Recommended stack: **Tabler (Bootstrap 5, MIT, ~42k stars, actively maintained) + Go templates + HTMX**, live views (inbox, verification queue, campaign live view) over SSE — no SPA build pipeline needed at this scale. If a full SPA is chosen later, keep Tabler as the design reference (framework setup guides exist for React/Vue/Next/SvelteKit) and mind ApexCharts' dual licensing for large commercial entities.
+- **Frontend — rendered by the core service (not a third instance).** Stack: **Tabler (Bootstrap 5, MIT) + Go templates + HTMX**, live views (inbox, verification queue, campaign live view) over SSE. UI templates ship *inside* the core binary; static assets (CSS/JS/fonts) are served by nginx/CDN in front. **The two runtime instances of this system are the channel gateway and the core** — there is no separate frontend deployment in this plan. A static SPA + API frontend (separate instance/repo) only appears if a React/SPA is chosen later — Tabler would then become the design reference (mind ApexCharts' dual licensing for large commercial entities).
 - **Core service** (one deployable, Go): dashboard API + orchestrator + agent-runtime workers + domain modules + admin. Strict module boundaries inside, but **one process** — the stock commit and order insert must share a transaction (§8.2).
-- **Channel gateway** (second deployable, same repo — `cmd/gateway`): the third-party bridge.
+- **Channel gateway** (second deployable, same repo — `cmd/gateway`): the third-party bridge — the component originally sketched as the "integration engine". v1 scope: messaging channels only (Meta webhooks in, sends out, mock in the sprint). Future third-party integrations (courier, payment, v2 select-tier) get their own placement decision — they do not go inside the gateway.
   - Inbound: verify HMAC → dedupe → normalize to **versioned internal message events** → enqueue → ACK fast. Webhook ACK must **never depend on agent/LLM health**.
   - Outbound: consume send tasks, apply per-channel rate limits/throttling/backoff.
   - Holds channel secrets. Holds **no** LLM keys, **no** domain logic, **no** business rules — dumb pipes only.

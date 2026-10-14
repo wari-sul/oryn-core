@@ -1,6 +1,7 @@
 # env / secrets
 .env
 .env.*
+!.env.example
 
 # build artifacts (simulator transcripts, reports)
 artifacts/
