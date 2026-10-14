@@ -360,3 +360,48 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 - Origin of the "14" count beyond the PR note's statement; the earlier dpkg-conffile error (in no committed doc).
 - Human vs agent authorship of docs commits — all `wari-sul`; only T1/T2 carry a Co-Authored-By trailer.
 - External facts restated in the docs: DeepSeek V4.1 Flash / `deepseek-flash` id, capabilities, key policy; Meta window lengths and Oct 2026 WhatsApp pricing; competitor prices; Tabler stars, Email-template and ApexCharts licensing; Onidel storage terms.
+
+---
+
+## 14. Audit #4 — independent workflow review of T2 (reviewer-run, Oct 2026)
+
+**Method & scale.** A second, fully independent review of `81c1e8a` run as a multi-agent workflow: five dimensions (migrations, store, tests, CI/repo, spec), **every finding adversarially verified by a separate agent** before acceptance. 33 agents, 614 tool calls, ~29 min. Result: 28 findings → **26 confirmed, 2 needs-human, 0 false positives**; ~90 discrete claims verified as correct. Runtime evidence gathered against the live dev cluster and read-only catalog queries.
+
+### 14.1 Convergence with §13 (derived independently by both passes — treat as settled)
+
+| §13 finding | Workflow finding(s) | Sev |
+|---|---|---|
+| A3-1 order-commit timing vs `payment_verifications.order_id NOT NULL` | #1 (migrations), #2 (spec) | P1 |
+| A3-2 RLS proof vacuous on 8 empty tables | #3 | P1 |
+| A3-3 `CREATE ROLE` check-then-act race | #4, #16 | P1 |
+| A3-5 queries rely on RLS alone vs "no exceptions" | needs-human #2 | P2 |
+| A3-7 T2 acceptance "0 rows / errors" residue | #26 | nit |
+| A3-8 `'pending'` vocabulary + missing state CHECKs | #8, #12, #17, needs-human #1 | P2 |
+| A3-10 drift check misses untracked files | #6, #7 | P2 |
+| A3-12 `go.uber.org/multierr` omitted from PR note | #25 | nit |
+
+The workflow also independently observed the shared-worktree hazard (#21, #24): HEAD moved mid-review, and `81c1e8a` reached `origin/main` via a docs push — corroborating the reviewer's own disclosure and the `517a5c9` pre-push rule.
+
+The A3-1 verifier added a decisive note: per AGENTS.md, **CONCEPT wins on conflicts**, and CONCEPT §4.3 (payment track on an *existing* order) plus locked decision #11 mean the shipped DDL already sits on the authoritative side — §7.3/T9/T10 are the stale artifacts.
+
+### 14.2 New findings (absent from §13) — dispositions
+
+- **N1 · P2 · the suite is coupled to a superuser DSN.** Three tests hard-depend on `DATABASE_URL` being superuser/BYPASSRLS, and `seed.go`'s claimed seed-under-forced-RLS path is never exercised — with a non-superuser owner the suite fails. §13.5 listed prod role setup as "could not verify"; this identifies it as a concrete defect. → **Fix in R1.**
+- **N2 · P2 · `make test` can report green from the Go test cache** (observed: `(cached)`, 0.216 s wall). Acceptance evidence must never be a cache hit. → **Fix in R1:** `go test -count=1`.
+- **N3 · nit · role attributes are never enforced on a pre-existing role.** The guard creates `orphis_app` only if absent; an existing role with LOGIN/SUPERUSER/BYPASSRLS is silently accepted (roles are cluster-wide, migrations are per-DB). → **Fix in R1:** unconditional `ALTER ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;`.
+- **N4 · nit · `0002` grants nothing explicitly** — `jobs` / `jobs_id_seq` access depends entirely on `0001`'s `ALTER DEFAULT PRIVILEGES`, which only covers objects created afterwards *by the same role*. → **Fix in R1:** explicit grants in `0002`.
+- **N5 · nit · `sim seed` resolves the fixture relative to CWD**, so it only works from the repo root. → **Fix in R1.**
+- **N6 · nit · `TestAppPoolIsFenced` does not assert `session_user=orphis`** — it selects and logs it; the PR note claimed an assertion. → **Fix in R1.**
+- **N7 · nit · idempotency snapshot omits `pg_default_acl`, role attributes, functions/triggers.** → **Fix in R1.**
+- **N8 · nit · CI double-runs on same-repo PR branches** (`on: push` + `on: pull_request` unfiltered) — pre-existing from T1. → **Fix in R1 or accept.**
+- **N9 · nit · additive constraints beyond §6** (`orders unique(tenant_id, order_no)`, `variants price/sale_price >= 0`, `order_items qty > 0 / unit_price >= 0`, `payment_verifications amount >= 0`) — good hardening, but spec and DDL must agree. → **Back-document into §6 in R1.**
+- **N10 · nit · the `goose_db_version` carve-out works partly by ordering luck** — default privileges would otherwise grant DML on all future public tables. → **Make explicit in R1** (revoke from `orphis_app`, record why).
+- **N11 · nit · `storetest.NewDB` requires CREATEDB**, undocumented. → **Document in R1.**
+
+### 14.3 Verdict
+
+Two independent passes, zero false positives, identical top finding. **T2's core security properties hold**: RLS enabled *and* forced on all 15 tenant tables, nullif semantics verified correct against both failure modes, the app pool genuinely fenced (`current_user=orphis_app`, `rolsuper=f`, `rolbypassrls=f`), composite FKs blocking cross-tenant links even for the superuser owner, and no sqlc drift. The defects are in **proof strength** (vacuous tests, cache-green, superuser coupling) and **hardening** (role attributes, explicit grants) — not in shipped behavior. All fit inside R1's existing scope.
+
+### 14.4 Blocking
+
+A3-1 is the only item requiring a human ruling. Both passes, the shipped DDL, and the AGENTS.md conflict rule converge on **Option A**.
