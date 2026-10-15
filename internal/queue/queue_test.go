@@ -870,14 +870,13 @@ func TestCancelledQueryKeepsTheConnection(t *testing.T) {
 }
 
 // A handler that ignores its context cannot hold the consumer: the run is
-// abandoned after Timeout+Lease. Its job is dead-lettered — never re-run
-// automatically, since the stray handler may still be executing outside the
-// database (round 12) — once the server has ended the idle session.
+// abandoned after Timeout+Lease and the consumer moves on. The job stays locked
+// by the stray handler's transaction — never run again meanwhile — and when the
+// handler finally returns, its own goroutine records the outcome (round 14).
 func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
 		unblock := make(chan struct{})
-		defer close(unblock)
 		stubborn := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 			<-unblock // ignores ctx entirely
 			return nil
@@ -893,10 +892,21 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		if c.Abandoned() != 1 {
 			t.Fatalf("Abandoned() = %d, want 1", c.Abandoned())
 		}
-		waitForStatus(t, e, tenantA, id, "dead", 10*time.Second)
 		var reran atomic.Int32
-		if n, err := consumer(t, e, queue.Config{Worker: "other"}).RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil || n != 0 || reran.Load() != 0 {
-			t.Fatalf("abandoned job was run again (n=%d calls=%d err=%v)", n, reran.Load(), err)
+		other := consumer(t, e, queue.Config{Worker: "other"})
+		for range 5 {
+			if _, err := other.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if reran.Load() != 0 {
+			t.Fatalf("job ran again (%d) while its abandoned handler was alive", reran.Load())
+		}
+		close(unblock) // the stray handler returns successfully, late
+		waitForStatus(t, e, tenantA, id, "done", 10*time.Second)
+		if reran.Load() != 0 {
+			t.Fatalf("job ran again (%d)", reran.Load())
 		}
 	})
 }
@@ -1106,28 +1116,26 @@ func waitForStatus(t *testing.T, e env, tenant uuid.UUID, id int64, want string,
 	}
 }
 
-// Review round 13: the handler issued a statement, then hangs outside the
-// database ignoring its context. Its session stays non-idle longer than the
-// watchdog's deadline, so the dead-letter must wait in the lock queue — never
-// may a claim run the job while the stray handler is alive.
+// Review round 13/14: the handler issued a statement, then hangs outside the
+// database ignoring its context. Its transaction keeps the row lock however long
+// it hangs, so no claim may run the job while it is alive; when it returns with
+// an error, that is recorded as a counted failure.
 func TestAbandonedAfterAStatementIsNeverRerun(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
 		unblock := make(chan struct{})
-		defer close(unblock)
 		stray := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 			time.Sleep(400 * time.Millisecond)
-			if _, err := tx.Exec(context.Background(), `SELECT 1`); err != nil { // resets the server's idle clock
+			if _, err := tx.Exec(context.Background(), `SELECT 1`); err != nil {
 				return err
 			}
 			<-unblock // then hangs, ignoring ctx
-			return nil
+			return errors.New("upstream call failed")
 		}
-		c := consumer(t, e, queue.Config{Worker: "stray", Timeout: 200 * time.Millisecond, Lease: queue.MinLease})
+		c := consumer(t, e, queue.Config{Worker: "stray", Timeout: 200 * time.Millisecond, Lease: queue.MinLease, Backoff: func(int32) time.Duration { return time.Hour }})
 		if n, err := c.RunOnce(e.ctx, "work", stray); err != nil || n != 1 {
 			t.Fatalf("n=%d err=%v", n, err)
 		}
-		// Keep trying to claim it the whole time the stray session is alive.
 		var reran atomic.Int32
 		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
 		deadline := time.Now().Add(3 * time.Second)
@@ -1140,6 +1148,10 @@ func TestAbandonedAfterAStatementIsNeverRerun(t *testing.T) {
 		if reran.Load() != 0 {
 			t.Fatalf("job ran again (%d) while its abandoned handler was alive", reran.Load())
 		}
-		waitForStatus(t, e, tenantA, id, "dead", 10*time.Second)
+		close(unblock)
+		waitForStatus(t, e, tenantA, id, "queued", 10*time.Second)
+		if r := ownerJob(t, e, tenantA, id); r.attempts != 1 {
+			t.Fatalf("late failure: %+v, want a counted failure (1 attempt)", r)
+		}
 	})
 }

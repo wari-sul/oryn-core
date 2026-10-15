@@ -43,19 +43,14 @@ WHERE id IN (
     FOR NO KEY UPDATE SKIP LOCKED
 );
 
--- ReleaseJobs hands back claimed jobs that did not run to completion for a reason
--- that is not the job's fault (shutdown, no pool connection), refunding the
--- claim's attempt; delay postpones the next run (0 for none).
+-- ReleaseJobs hands back claimed jobs that did not run to completion because the
+-- consumer is shutting down, refunding the claim's attempt (run_at is kept, so
+-- the job keeps its place).
 -- name: ReleaseJobs :execrows
 UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL,
-    lease_until = NULL, claim_token = NULL, run_at = now() + sqlc.arg(delay)::interval
+    lease_until = NULL, claim_token = NULL
 WHERE tenant_id = sqlc.arg(tenant_id) AND status = 'running'
   AND claim_token = ANY(sqlc.arg(tokens)::uuid[]);
-
--- DeadLetterJob marks a claimed job dead outright (abandoned handler).
--- name: DeadLetterJob :execrows
-UPDATE jobs SET status = 'dead', locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
-WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running';
 
 -- name: CompleteJob :execrows
 UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL, claim_token = NULL
