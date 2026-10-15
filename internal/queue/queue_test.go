@@ -885,18 +885,18 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 			<-unblock // ignores ctx entirely
 			return nil
 		}
-		c := consumer(t, e, queue.Config{Worker: "stuck", Timeout: 200 * time.Millisecond, Lease: queue.MinLease})
+		c := consumer(t, e, queue.Config{Worker: "stuck", Timeout: 200 * time.Millisecond, Lease: queue.MinLease, Backoff: func(int32) time.Duration { return 0 }})
 		start := time.Now()
 		if n, err := c.RunOnce(e.ctx, "work", stubborn); err != nil || n != 1 {
 			t.Fatalf("n=%d err=%v", n, err)
 		}
-		if d := time.Since(start); d > 5*time.Second {
+		if d := time.Since(start); d > 8*time.Second {
 			t.Fatalf("consumer was held for %s by a handler ignoring its deadline", d)
 		}
 		if c.Abandoned() != 1 {
 			t.Fatalf("Abandoned() = %d, want 1", c.Abandoned())
 		}
-		// Reclaimable once the session is gone and the start lease has expired.
+		// Recorded as a counted failure as soon as the server ended the session.
 		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
 		deadline := time.Now().Add(10 * time.Second)
 		for {
@@ -1023,6 +1023,66 @@ func TestDefaultBackoffToleratesOddAttempts(t *testing.T) {
 		}
 		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 {
 			t.Fatalf("job: %+v, want queued after the failed attempt", r)
+		}
+	})
+}
+
+// Review round 9: a handler that swallows a failed statement and returns nil
+// leaves the transaction aborted, so completion cannot be written. That must be
+// a counted failure with backoff — never a refunded release that hot-loops.
+func TestSuccessOverAbortedTransactionIsBackedOff(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		c := consumer(t, e, queue.Config{Worker: "w", Backoff: func(int32) time.Duration { return time.Hour }})
+		var calls atomic.Int32
+		swallow := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			calls.Add(1)
+			_, _ = tx.Exec(ctx, `SELECT 1/0`) // error ignored: the transaction is now aborted
+			return nil
+		}
+		for range 3 {
+			if _, err := c.RunOnce(e.ctx, "work", swallow); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("handler ran %d times in quick succession, want 1 (backoff must apply)", calls.Load())
+		}
+		var backedOff bool
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(e.ctx, `SELECT run_at > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&backedOff)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 1 || !backedOff {
+			t.Fatalf("job: %+v backedOff=%v, want a counted, backed-off failure", r, backedOff)
+		}
+	})
+}
+
+func TestTimeoutAboveGUCLimitIsRejected(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		if _, err := queue.NewConsumer(e.pool, queue.Config{Worker: "w", Timeout: 30 * 24 * time.Hour}); err == nil {
+			t.Fatal("NewConsumer accepted a 30-day handler timeout (beyond Postgres' int32 ms settings)")
+		}
+	})
+}
+
+// The run lease covers the lock wait, the handler timeout and the bookkeeping,
+// so a fallback can still record the outcome before anyone may reclaim.
+func TestRunLeaseCoversTheWholeRun(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		enqueue(t, e, tenantA, "work", "", time.Time{})
+		var leaseSeconds float64
+		c := consumer(t, e, queue.Config{Worker: "w", Timeout: time.Minute, Lease: time.Second})
+		if _, err := c.RunOnce(e.ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			return tx.QueryRow(ctx, `SELECT extract(epoch FROM lease_until - now()) FROM jobs WHERE tenant_id = $1 AND id = $2`, j.TenantID, j.ID).Scan(&leaseSeconds)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Timeout 60s + Lease 1s + lock wait 5s + bookkeeping 30s, minus elapsed.
+		if leaseSeconds < 90 {
+			t.Fatalf("run lease is %.1fs from the handler's start, want > 90s (timeout + lease + lock wait + bookkeeping)", leaseSeconds)
 		}
 	})
 }

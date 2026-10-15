@@ -122,6 +122,9 @@ func (c Config) withDefaults() Config {
 // MinLease leaves each heartbeat (every Lease/3) a usable time budget.
 const MinLease = 300 * time.Millisecond
 
+// MaxTimeout bounds Config.Timeout+Lease.
+const MaxTimeout = 24 * time.Hour
+
 // claimTimeout bounds a claim, which runs without the caller's cancellation so
 // that a claim the server committed is normally read back (and then processed or
 // released) instead of orphaned until its lease expires. Short, so shutdown is
@@ -158,6 +161,10 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	if cfg.Lease < MinLease {
 		return nil, fmt.Errorf("queue: Config.Lease %s is below MinLease %s", cfg.Lease, MinLease)
 	}
+	// Postgres timeout settings are int32 milliseconds (~24.8 days).
+	if cfg.Timeout+cfg.Lease > MaxTimeout {
+		return nil, fmt.Errorf("queue: Config.Timeout+Lease %s exceeds MaxTimeout %s", cfg.Timeout+cfg.Lease, MaxTimeout)
+	}
 	// A running handler holds one connection; heartbeats for the rest of its
 	// batch need another.
 	if pool.Config().MaxConns < 2 {
@@ -169,23 +176,37 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 // Consume processes jobs of kind until ctx is cancelled, then returns nil.
 // Handler failures are retried/dead-lettered and logged, never returned.
 func (c *Consumer) Consume(ctx context.Context, kind string, h Handler) error {
+	failures := 0
 	for {
 		n, err := c.RunOnce(ctx, kind, h)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err != nil {
-			c.cfg.Logger.Error("queue: claim failed", "kind", kind, "worker", c.cfg.Worker, "err", err)
+		wait := time.Duration(0)
+		switch {
+		case err != nil:
+			// Claims keep failing (DB down, bad migration): back off, don't spin.
+			failures++
+			wait = min(c.cfg.Poll<<min(failures, 8), maxClaimBackoff)
+			c.cfg.Logger.Error("queue: claim failed", "kind", kind, "worker", c.cfg.Worker, "err", err, "retry_in", wait)
+		case n == 0:
+			failures = 0
+			wait = c.cfg.Poll
+		default:
+			failures = 0
 		}
-		if n == 0 || err != nil {
+		if wait > 0 {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(c.cfg.Poll):
+			case <-time.After(wait):
 			}
 		}
 	}
 }
+
+// maxClaimBackoff caps the wait between failing claims.
+const maxClaimBackoff = 30 * time.Second
 
 // RunOnce claims one batch of due jobs of kind and processes them in order. It
 // returns how many jobs were claimed.
@@ -197,7 +218,7 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 	if err != nil || len(jobs) == 0 {
 		return 0, err
 	}
-	hb := c.heartbeat(jobs)
+	hb := c.heartbeat(jobs) // a no-op for a single-job batch (the default)
 	defer hb.stop()
 	for i, j := range jobs {
 		if ctx.Err() != nil {
@@ -254,8 +275,7 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 			log.Warn("queue: claim superseded before the handler ran")
 			return
 		}
-		log.Error("queue: could not start job; releasing it", "err", err)
-		c.release([]Job{j})
+		c.settle(ctx, j, log, fmt.Errorf("start: %w", err))
 		return
 	}
 	r, err := c.run(ctx, j, h, log)
@@ -263,23 +283,36 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case err == nil:
 		return
 	case errors.Is(err, errAbandoned):
+		// The server's idle timeout ends the abandoned session at about the same
+		// moment (both fire Timeout+Lease after the handler started), releasing
+		// the row lock: record a counted failure now (waiting at most
+		// lock_timeout for that lock) instead of waiting out the run lease.
 		c.abandoned.Add(1)
-		return // logged by the watchdog; the job is reclaimed after its run lease
+		c.fail(ctx, j, log, err)
+		return
 	case errors.Is(err, ErrLeaseLost):
 		log.Warn("queue: claim superseded; nothing was committed under it", "handler_ran", r.ran)
 		return
 	}
 	log.Warn("queue: recording the outcome in a fresh transaction", "err", err, "handler_ran", r.ran)
-	switch {
-	case !r.ran, r.herr == nil:
-		// The handler never ran, or its work was rolled back with the failed
-		// transaction: not the job's fault — hand it back, attempt refunded.
-		c.release([]Job{j})
-	case ctx.Err() != nil && errors.Is(r.herr, context.Canceled):
-		c.release([]Job{j}) // interrupted by shutdown
-	default:
-		c.fail(ctx, j, log, r.herr)
+	cause := err
+	if r.herr != nil {
+		cause = r.herr
 	}
+	c.settle(ctx, j, log, cause)
+}
+
+// settle records the outcome of a run whose own transaction could not, in a
+// fresh token-fenced transaction. One rule, no guessing from error types: during
+// shutdown the job is released and the attempt refunded; otherwise it is a
+// counted failure with backoff — so a persistent error (before, in or after the
+// handler) is backed off and eventually dead-lettered, never retried in a loop.
+func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause error) {
+	if ctx.Err() != nil {
+		c.release([]Job{j})
+		return
+	}
+	c.fail(ctx, j, log, cause)
 }
 
 // runResult tells process what happened when run could not write the outcome.
@@ -288,19 +321,21 @@ type runResult struct {
 	herr error // its error (nil: it succeeded)
 }
 
-// start commits the job's run lease (handler timeout + Lease), fenced by the
-// claim token.
+// start commits the job's run lease, fenced by the claim token. It covers
+// everything until the outcome is written — the row-lock wait, the handler
+// timeout and the bookkeeping — so the job cannot be reclaimed while a fallback
+// may still need to record that outcome.
 func (c *Consumer) start(ctx context.Context, j Job) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 	defer cancel()
 	var n int64
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID); err != nil {
+		if err := c.scope(ctx, tx, j.TenantID, 0); err != nil {
 			return err
 		}
 		var err error
 		n, err = db.New(tx).StartClaimedJob(ctx, db.StartClaimedJobParams{
-			Hold: interval(c.cfg.Timeout + c.cfg.Lease), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
+			Hold: interval(c.runHold()), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
 		})
 		return err
 	})
@@ -310,13 +345,20 @@ func (c *Consumer) start(ctx context.Context, j Job) error {
 	return err
 }
 
-// scope prepares a job transaction: tenant scope, and bounded lock waits so a
-// contended row can never stall the consumer indefinitely.
-func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) error {
+// runHold is the run lease taken at start (see start).
+func (c *Consumer) runHold() time.Duration {
+	return lockTimeout + c.cfg.Timeout + c.cfg.Lease + bookkeepingTimeout
+}
+
+// scope prepares a job transaction: tenant scope, bounded lock waits so a
+// contended row can never stall the consumer, and (idle > 0) a server-side
+// idle-in-transaction limit — in one round trip after WithTenant.
+func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, idle time.Duration) error {
 	if err := store.WithTenant(ctx, tx, tenant); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%dms", lockTimeout.Milliseconds()))
+	_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true), set_config('idle_in_transaction_session_timeout', $2, true)",
+		fmt.Sprintf("%dms", lockTimeout.Milliseconds()), fmt.Sprintf("%dms", idle.Milliseconds()))
 	return err
 }
 
@@ -333,7 +375,7 @@ var errAbandoned = errors.New("queue: handler ignored its deadline; run abandone
 func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) (r runResult, err error) {
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded: the whole run, plus time to record its outcome.
-	fin, cancelFin := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.Timeout+c.cfg.Lease+bookkeepingTimeout)
+	fin, cancelFin := context.WithTimeout(context.WithoutCancel(ctx), c.runHold())
 	defer cancelFin()
 	tx, err := c.pool.Begin(fin)
 	if err != nil {
@@ -345,13 +387,9 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 			tx.Rollback(fin)
 		}
 	}()
-	if err := c.scope(fin, tx, j.TenantID); err != nil {
-		return r, err
-	}
 	// Server-side watchdog: if the handler hangs outside the database past its
 	// timeout, Postgres ends the idle session, releasing the job's row lock.
-	if _, err := tx.Exec(fin, "SELECT set_config('idle_in_transaction_session_timeout', $1, true)",
-		fmt.Sprintf("%dms", (c.cfg.Timeout+c.cfg.Lease).Milliseconds())); err != nil {
+	if err := c.scope(fin, tx, j.TenantID, c.cfg.Timeout+c.cfg.Lease); err != nil {
 		return r, err
 	}
 	q := db.New(tx)
@@ -403,24 +441,14 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	}
 	// Any other error — including the handler Timeout or a statement_timeout — is
 	// a failure that counts toward MaxAttempts.
-	status, err := q.FailJob(fin, db.FailJobParams{
-		MaxAttempts: c.cfg.MaxAttempts,
-		Backoff:     interval(c.cfg.Backoff(j.Attempts)),
-		TenantID:    j.TenantID,
-		ID:          j.ID,
-		ClaimToken:  token(j),
-	})
+	status, err := c.recordFailure(fin, q, j)
 	if err != nil {
 		return r, err
 	}
 	if err := tx.Commit(fin); err != nil {
 		return r, err
 	}
-	if status == "dead" {
-		log.Error("queue: job dead-lettered", "err", herr)
-	} else {
-		log.Warn("queue: job failed; retrying", "err", herr)
-	}
+	logFailure(log, status, herr)
 	return r, nil
 }
 
@@ -483,17 +511,11 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	defer cancel()
 	var status string
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID); err != nil {
+		if err := c.scope(ctx, tx, j.TenantID, 0); err != nil {
 			return err
 		}
 		var err error
-		status, err = db.New(tx).FailJob(ctx, db.FailJobParams{
-			MaxAttempts: c.cfg.MaxAttempts,
-			Backoff:     interval(c.cfg.Backoff(j.Attempts)),
-			TenantID:    j.TenantID,
-			ID:          j.ID,
-			ClaimToken:  token(j),
-		})
+		status, err = c.recordFailure(ctx, db.New(tx), j)
 		return err
 	})
 	switch {
@@ -501,9 +523,26 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 		log.Warn("queue: job failed after its claim was superseded", "err", cause)
 	case err != nil:
 		log.Error("queue: could not record failure; claim will expire", "err", err, "cause", cause)
-	case status == "dead":
-		log.Error("queue: job dead-lettered", "err", cause)
 	default:
+		logFailure(log, status, cause)
+	}
+}
+
+// recordFailure requeues j with backoff, or dead-letters it at MaxAttempts.
+func (c *Consumer) recordFailure(ctx context.Context, q *db.Queries, j Job) (status string, err error) {
+	return q.FailJob(ctx, db.FailJobParams{
+		MaxAttempts: c.cfg.MaxAttempts,
+		Backoff:     interval(c.cfg.Backoff(j.Attempts)),
+		TenantID:    j.TenantID,
+		ID:          j.ID,
+		ClaimToken:  token(j),
+	})
+}
+
+func logFailure(log *slog.Logger, status string, cause error) {
+	if status == "dead" {
+		log.Error("queue: job dead-lettered", "err", cause)
+	} else {
 		log.Warn("queue: job failed; retrying", "err", cause)
 	}
 }
@@ -528,7 +567,7 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 			tctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			err := pgx.BeginFunc(tctx, c.pool, func(tx pgx.Tx) error {
-				if err := c.scope(tctx, tx, tenant); err != nil {
+				if err := c.scope(tctx, tx, tenant, 0); err != nil {
 					return err
 				}
 				return fn(tctx, db.New(tx), tenant, tokens)
@@ -584,6 +623,10 @@ func interval(d time.Duration) pgtype.Interval {
 func (c *Consumer) heartbeat(jobs []Job) *beat {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &beat{pending: map[int64]Job{}, cancel: cancel, stopped: make(chan struct{})}
+	if len(jobs) < 2 { // the only job starts at once: nothing would ever be renewed
+		close(b.stopped)
+		return b
+	}
 	for _, j := range jobs {
 		b.pending[j.ID] = j
 	}
