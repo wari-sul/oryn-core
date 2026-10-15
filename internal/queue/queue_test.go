@@ -77,7 +77,7 @@ func enqueue(t *testing.T, e env, tenant uuid.UUID, kind, dedupe string, runAt t
 			return err
 		}
 		var err error
-		id, inserted, err = queue.Enqueue(e.ctx, tx, kind, json.RawMessage(`{"n":1}`), dedupe, runAt)
+		id, inserted, err = queue.Enqueue(e.ctx, tx, tenant, kind, json.RawMessage(`{"n":1}`), dedupe, runAt)
 		return err
 	})
 	if err != nil {
@@ -161,11 +161,22 @@ func TestEnqueueDedupeAndScope(t *testing.T) {
 		}
 		// Outside a tenant scope Enqueue fails instead of guessing a tenant.
 		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
-			_, _, err := queue.Enqueue(e.ctx, tx, "work", nil, "", time.Time{})
+			_, _, err := queue.Enqueue(e.ctx, tx, tenantA, "work", nil, "", time.Time{})
 			return err
 		})
 		if err == nil {
 			t.Fatal("Enqueue without WithTenant succeeded")
+		}
+		// Naming a tenant other than the transaction's scope is rejected by RLS.
+		err = pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			_, _, err := queue.Enqueue(e.ctx, tx, tenantB, "work", nil, "", time.Time{})
+			return err
+		})
+		if err == nil {
+			t.Fatal("Enqueue for tenant B inside tenant A's scope succeeded")
 		}
 	})
 }
@@ -184,7 +195,7 @@ func TestExactlyOnce(t *testing.T) {
 				if err := store.WithTenant(e.ctx, tx, tenant); err != nil {
 					return err
 				}
-				if _, _, err := queue.Enqueue(e.ctx, tx, "work", json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)), fmt.Sprintf("work:%d", i), time.Time{}); err != nil {
+				if _, _, err := queue.Enqueue(e.ctx, tx, tenant, "work", json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)), fmt.Sprintf("work:%d", i), time.Time{}); err != nil {
 					return err
 				}
 			}
@@ -206,7 +217,7 @@ func TestExactlyOnce(t *testing.T) {
 			calls[j.ID]++
 			mu.Unlock()
 			// A real DB effect, committed only together with the job's completion.
-			_, _, err := queue.Enqueue(ctx, tx, "effect", j.Payload, "", time.Time{})
+			_, _, err := queue.Enqueue(ctx, tx, j.TenantID, "effect", j.Payload, "", time.Time{})
 			return err
 		}
 
@@ -461,7 +472,7 @@ func TestEmptyPayloadIsEmptyObject(t *testing.T) {
 			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
 				return err
 			}
-			_, _, err := queue.Enqueue(e.ctx, tx, "work", json.RawMessage{}, "", time.Time{})
+			_, _, err := queue.Enqueue(e.ctx, tx, tenantA, "work", json.RawMessage{}, "", time.Time{})
 			return err
 		})
 		if err != nil {
@@ -535,7 +546,7 @@ func TestLiveHandlerIsNeverStolen(t *testing.T) {
 				var calls atomic.Int32
 				effect := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 					calls.Add(1)
-					_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
+					_, _, err := queue.Enqueue(ctx, tx, j.TenantID, "effect", nil, "", time.Time{})
 					return err
 				}
 				stalled := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
@@ -718,7 +729,7 @@ func TestInterruptedHandlerIsReleased(t *testing.T) {
 		ctx, cancel := context.WithCancel(e.ctx)
 		c := consumer(t, e, queue.Config{Worker: "w"})
 		if n, err := c.RunOnce(ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			if _, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{}); err != nil {
+			if _, _, err := queue.Enqueue(ctx, tx, j.TenantID, "effect", nil, "", time.Time{}); err != nil {
 				return err
 			}
 			cancel()
@@ -823,6 +834,83 @@ func TestLongFailureKeepsItsBackoff(t *testing.T) {
 		}
 		if r.status != "queued" || r.attempts != 1 || !backedOff {
 			t.Fatalf("job: %+v backedOff=%v, want queued, 1 attempt, run_at an hour out", r, backedOff)
+		}
+	})
+}
+
+// Review round 7: a handler cancelled while its query runs on the transaction's
+// connection (timeout or shutdown) must not break that connection — the outcome
+// (failure with backoff, or release) is still written in the same transaction.
+func TestCancelledQueryKeepsTheConnection(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		sleep := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			_, err := tx.Exec(ctx, `SELECT pg_sleep(30)`)
+			return err
+		}
+		// Timeout mid-query: a counted failure, with backoff.
+		id, _ := enqueue(t, e, tenantA, "timeout", "", time.Time{})
+		c := consumer(t, e, queue.Config{Worker: "w", Timeout: 200 * time.Millisecond, Backoff: func(int32) time.Duration { return time.Hour }})
+		start := time.Now()
+		if n, err := c.RunOnce(e.ctx, "timeout", sleep); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Fatalf("timed-out handler took %s to be cut off", d)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 1 || r.lockedBy != nil {
+			t.Fatalf("timed-out job: %+v, want queued with 1 attempt (failure recorded)", r)
+		}
+		// Shutdown mid-query: released, attempt refunded.
+		id2, _ := enqueue(t, e, tenantA, "shutdown", "", time.Time{})
+		ctx, cancel := context.WithCancel(e.ctx)
+		time.AfterFunc(200*time.Millisecond, cancel)
+		if n, err := c.RunOnce(ctx, "shutdown", sleep); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if r := ownerJob(t, e, tenantA, id2); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+			t.Fatalf("interrupted job: %+v, want released with the attempt refunded", r)
+		}
+	})
+}
+
+// Review round 7: a handler that ignores its context cannot hold the consumer or
+// the job forever — the run is abandoned after Timeout+Lease, the server ends
+// the idle session (releasing the row lock), and the job is reclaimed.
+func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+		stubborn := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			<-unblock // ignores ctx entirely
+			return nil
+		}
+		c := consumer(t, e, queue.Config{Worker: "stuck", Timeout: 200 * time.Millisecond, Lease: queue.MinLease})
+		start := time.Now()
+		if n, err := c.RunOnce(e.ctx, "work", stubborn); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("consumer was held for %s by a handler ignoring its deadline", d)
+		}
+		// Reclaimable once the session is gone and the start lease has expired.
+		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			n, err := rescuer.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("abandoned job never became reclaimable")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 2 {
+			t.Fatalf("job: %+v, want done by the rescuer on attempt 2", r)
 		}
 	})
 }

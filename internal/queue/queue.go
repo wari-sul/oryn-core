@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -40,11 +41,11 @@ type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 // its handler started); nothing was run or committed under it.
 var ErrLeaseLost = errors.New("queue: lease lost")
 
-// Enqueue inserts a job in tx, which must be a WithTenant transaction: the job
-// belongs to that tenant, and it is committed (or not) together with the caller's
-// business write. A non-empty dedupeKey this tenant already used is not inserted
+// Enqueue inserts a job for tenantID in tx, which must be a WithTenant
+// transaction for that same tenant (RLS rejects any other): the job is committed
+// (or not) together with the caller's business write. A non-empty dedupeKey this tenant already used is not inserted
 // again (inserted=false). A zero runAt means now.
-func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload json.RawMessage, dedupeKey string, runAt time.Time) (id int64, inserted bool, err error) {
+func Enqueue(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, kind string, payload json.RawMessage, dedupeKey string, runAt time.Time) (id int64, inserted bool, err error) {
 	if kind == "" {
 		return 0, false, errors.New("queue: empty kind")
 	}
@@ -52,6 +53,7 @@ func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload json.RawMessag
 		payload = json.RawMessage("{}")
 	}
 	id, err = db.New(tx).EnqueueJob(ctx, db.EnqueueJobParams{
+		TenantID:  tenantID,
 		Kind:      kind,
 		Payload:   payload,
 		DedupeKey: pgtype.Text{String: dedupeKey, Valid: dedupeKey != ""},
@@ -248,6 +250,9 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		return
 	}
 	if err := c.run(ctx, j, h, log); err != nil {
+		if errors.Is(err, errAbandoned) {
+			return // logged by the watchdog; the job is reclaimed after its lease
+		}
 		if errors.Is(err, ErrLeaseLost) {
 			log.Warn("queue: claim superseded before the handler ran")
 		} else {
@@ -261,7 +266,8 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 // start commits the job's run lease (handler timeout + Lease), fenced by the
 // claim token.
 func (c *Consumer) start(ctx context.Context, j Job) error {
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
+	defer cancel()
 	var n int64
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
 		if err := c.scope(ctx, tx, j.TenantID); err != nil {
@@ -292,15 +298,35 @@ func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) error
 // lockTimeout bounds every row-lock wait in a job transaction.
 const lockTimeout = 5 * time.Second
 
+// bookkeepingTimeout bounds the consumer's own statements (start, failure,
+// release), which ignore shutdown so outcomes get recorded, but must not hang it.
+const bookkeepingTimeout = 30 * time.Second
+
+// errAbandoned: the handler ignored its deadline and the run was abandoned.
+var errAbandoned = errors.New("queue: handler ignored its deadline; run abandoned")
+
 func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) error {
-	// Bookkeeping ignores shutdown; only the handler sees cancellation.
-	fin := context.WithoutCancel(ctx)
+	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
+	// bounded: the whole run, plus time to record its outcome.
+	fin, cancelFin := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.Timeout+c.cfg.Lease+bookkeepingTimeout)
+	defer cancelFin()
 	tx, err := c.pool.Begin(fin)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(fin)
+	owned := true // false once an abandoned handler goroutine owns the transaction
+	defer func() {
+		if owned {
+			tx.Rollback(fin)
+		}
+	}()
 	if err := c.scope(fin, tx, j.TenantID); err != nil {
+		return err
+	}
+	// Server-side watchdog: if the handler hangs outside the database past its
+	// timeout, Postgres ends the idle session, releasing the job's row lock.
+	if _, err := tx.Exec(fin, "SELECT set_config('idle_in_transaction_session_timeout', $1, true)",
+		fmt.Sprintf("%dms", (c.cfg.Timeout+c.cfg.Lease).Milliseconds())); err != nil {
 		return err
 	}
 	q := db.New(tx)
@@ -317,9 +343,11 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	if err != nil {
 		return err
 	}
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-	herr := callHandler(hctx, sp, j, h)
-	cancel()
+	herr, abandoned := c.callWithWatchdog(ctx, tx, sp, j, h)
+	if abandoned {
+		owned = false
+		return errAbandoned
+	}
 
 	if herr == nil {
 		if err := sp.Commit(fin); err != nil {
@@ -338,7 +366,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	if err := sp.Rollback(fin); err != nil {
 		return err
 	}
-	if ctx.Err() != nil && errors.Is(herr, context.Canceled) {
+	if ctx.Err() != nil && isCancellation(herr) {
 		// Interrupted by shutdown (not a failure of the job): hand it back now
 		// and refund the attempt.
 		if _, err := q.ReleaseJobs(fin, db.ReleaseJobsParams{TenantID: j.TenantID, Tokens: []uuid.UUID{j.token}}); err != nil {
@@ -369,6 +397,60 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	return nil
 }
 
+// isCancellation reports whether err is the handler giving up because of a
+// cancellation: the context error itself, or a query the server cancelled on our
+// behalf (SQLSTATE 57014). Only combined with a cancelled consumer context does it
+// mean "interrupted by shutdown"; any other error is a real failure.
+func isCancellation(err error) bool {
+	var pe *pgconn.PgError
+	return errors.Is(err, context.Canceled) || (errors.As(err, &pe) && pe.Code == "57014")
+}
+
+// callWithWatchdog runs the handler with its Timeout. A handler that ignores its
+// context is abandoned after Timeout+Lease — when its start lease also expires —
+// without this goroutine touching the transaction again (pgx connections are not
+// safe for concurrent use): the handler's goroutine rolls back and releases the
+// connection itself if it ever returns, and the server-side idle timeout releases
+// the row lock meanwhile, so the job is reclaimed.
+func (c *Consumer) callWithWatchdog(ctx context.Context, tx, sp pgx.Tx, j Job, h Handler) (err error, abandoned bool) {
+	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	var (
+		mu       sync.Mutex
+		finished bool
+		gaveUp   bool
+	)
+	done := make(chan error, 1)
+	go func() {
+		err := callHandler(hctx, sp, j, h)
+		cancel()
+		mu.Lock()
+		if gaveUp {
+			mu.Unlock()
+			tx.Rollback(context.Background()) // returns the connection to the pool
+			return
+		}
+		finished = true
+		mu.Unlock()
+		done <- err
+	}()
+	t := time.NewTimer(c.cfg.Timeout + c.cfg.Lease)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err, false
+	case <-t.C:
+		mu.Lock()
+		if finished { // returned just as the timer fired
+			mu.Unlock()
+			return <-done, false
+		}
+		gaveUp = true
+		mu.Unlock()
+		c.cfg.Logger.Error("queue: handler ignored its deadline; abandoning run", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
+		return nil, true
+	}
+}
+
 func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -379,7 +461,8 @@ func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 }
 
 func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause error) {
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
+	defer cancel()
 	var status string
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
 		if err := c.scope(ctx, tx, j.TenantID); err != nil {

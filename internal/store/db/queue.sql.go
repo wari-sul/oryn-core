@@ -33,24 +33,26 @@ func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64
 
 const enqueueJob = `-- name: EnqueueJob :one
 INSERT INTO jobs (tenant_id, kind, payload, dedupe_key, run_at)
-VALUES (nullif(current_setting('app.tenant_id', true), '')::uuid,
-        $1, $2, $3,
-        coalesce($4::timestamptz, now()))
+VALUES ($1, $2, $3, $4,
+        coalesce($5::timestamptz, now()))
 ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
 RETURNING id
 `
 
 type EnqueueJobParams struct {
+	TenantID  uuid.UUID
 	Kind      string
 	Payload   []byte
 	DedupeKey pgtype.Text
 	RunAt     pgtype.Timestamptz
 }
 
-// EnqueueJob takes the tenant from the transaction scope (RLS WITH CHECK enforces
-// it) and returns no row when this tenant already has the dedupe_key.
+// EnqueueJob names its tenant explicitly; RLS WITH CHECK additionally requires it
+// to be the transaction's tenant scope. No row when this tenant already has the
+// dedupe_key.
 func (q *Queries) EnqueueJob(ctx context.Context, arg EnqueueJobParams) (int64, error) {
 	row := q.db.QueryRow(ctx, enqueueJob,
+		arg.TenantID,
 		arg.Kind,
 		arg.Payload,
 		arg.DedupeKey,

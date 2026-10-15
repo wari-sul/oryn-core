@@ -1,9 +1,9 @@
--- EnqueueJob takes the tenant from the transaction scope (RLS WITH CHECK enforces
--- it) and returns no row when this tenant already has the dedupe_key.
+-- EnqueueJob names its tenant explicitly; RLS WITH CHECK additionally requires it
+-- to be the transaction's tenant scope. No row when this tenant already has the
+-- dedupe_key.
 -- name: EnqueueJob :one
 INSERT INTO jobs (tenant_id, kind, payload, dedupe_key, run_at)
-VALUES (nullif(current_setting('app.tenant_id', true), '')::uuid,
-        sqlc.arg(kind), sqlc.arg(payload), sqlc.narg(dedupe_key),
+VALUES (sqlc.arg(tenant_id), sqlc.arg(kind), sqlc.arg(payload), sqlc.narg(dedupe_key),
         coalesce(sqlc.narg(run_at)::timestamptz, now()))
 ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
 RETURNING id;

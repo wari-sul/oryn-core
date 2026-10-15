@@ -23,10 +23,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/pressly/goose/v3"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/migrations"
 )
 
 // DefaultURL mirrors .env.example; the Makefile applies the same fallback.
@@ -200,9 +198,9 @@ func MigrateTo(ctx context.Context, databaseURL string, version int64) error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	p, err := store.MigrationProvider(db)
 	if err != nil {
-		return fmt.Errorf("goose provider: %w", err)
+		return err
 	}
 	current, err := p.GetDBVersion(ctx)
 	if err != nil {
