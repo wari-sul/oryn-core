@@ -34,16 +34,16 @@ func TestHandlerNotStartedWithoutBudget(t *testing.T) {
 			t.Run(string(owner)+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
 				d := storetest.NewDB(t, owner)
-				owner, err := pgx.Connect(ctx, d.OwnerURL)
+				oc, err := pgx.Connect(ctx, d.OwnerURL)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer owner.Close(ctx)
+				defer oc.Close(ctx)
 				f, err := store.ParseFixture(fixtures.CatalogSeed)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := store.Seed(ctx, owner, f); err != nil {
+				if err := store.Seed(ctx, oc, f); err != nil {
 					t.Fatal(err)
 				}
 				pool, err := store.NewPool(ctx, d.OwnerURL)
@@ -90,18 +90,18 @@ func TestHandlerNotStartedWithoutBudget(t *testing.T) {
 				}
 				var status string
 				var attempts int32
-				var backoff bool
-				if err := pgx.BeginFunc(ctx, owner, func(tx pgx.Tx) error {
+				var backoff, leased bool
+				if err := pgx.BeginFunc(ctx, oc, func(tx pgx.Tx) error {
 					if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenant.String()); err != nil {
 						return err
 					}
-					return tx.QueryRow(ctx, `SELECT status, attempts, run_at > now() FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
-						Scan(&status, &attempts, &backoff)
+					return tx.QueryRow(ctx, `SELECT status, attempts, run_at > now(), lease_until IS NOT NULL OR claim_token IS NOT NULL FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
+						Scan(&status, &attempts, &backoff, &leased)
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if status != "queued" || attempts != tc.wantAttempts || backoff != tc.wantBackoff {
-					t.Fatalf("job: status=%s attempts=%d backoff=%v, want queued/%d/%v", status, attempts, backoff, tc.wantAttempts, tc.wantBackoff)
+				if status != "queued" || attempts != tc.wantAttempts || backoff != tc.wantBackoff || leased {
+					t.Fatalf("job: status=%s attempts=%d backoff=%v leased=%v, want queued/%d/%v/false", status, attempts, backoff, leased, tc.wantAttempts, tc.wantBackoff)
 				}
 			})
 		}

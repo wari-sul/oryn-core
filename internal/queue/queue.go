@@ -367,6 +367,14 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		c.settle(ctx, j, log, fmt.Errorf("start: %w", err), time.Time{})
 		return
 	}
+	if ctx.Err() != nil {
+		// Shutdown arrived after start: release under the short bookkeeping
+		// bound rather than going through run's setup, which is bounded only by
+		// the run lease. (run checks again just before the handler, for a
+		// shutdown that lands during its setup.)
+		c.release([]Job{j}, deadline)
+		return
+	}
 	herr, err := c.run(ctx, j, h, log, deadline)
 	switch {
 	case err == nil:
@@ -478,7 +486,9 @@ const (
 )
 
 // boundedCtx detaches ctx from cancellation and bounds it by d from now and,
-// when set, by deadline (a run lease) — the one rule for every step's deadline.
+// when set, by deadline (a run lease). Steps whose only bound is the lease use
+// WithDeadline directly; rollbacks are bounded by rollbackTimeout alone (see
+// closeTx).
 func boundedCtx(ctx context.Context, d time.Duration, deadline time.Time) (context.Context, context.CancelFunc) {
 	limit := time.Now().Add(d)
 	if !deadline.IsZero() && deadline.Before(limit) {
@@ -487,7 +497,8 @@ func boundedCtx(ctx context.Context, d time.Duration, deadline time.Time) (conte
 	return context.WithDeadline(context.WithoutCancel(ctx), limit)
 }
 
-// rollbackTimeout bounds a rollback on a fresh context (part of the run lease).
+// rollbackTimeout bounds a rollback on a fresh context; the run lease reserves
+// it after the run transaction's deadline.
 const rollbackTimeout = 5 * time.Second
 
 // acquireTimeout bounds the wait for the run's pool connection; it is part of
