@@ -137,11 +137,11 @@ type LoadClaimedJobParams struct {
 }
 
 // LoadClaimedJob row-locks the job for the handler's transaction. While the lock
-// is held no claim can take the job, whatever its lease says. It waits rather
-// than SKIP LOCKED: the row may be briefly locked by this consumer's own
-// heartbeat, and skipping would strand the job until its lease expires. If a new
-// claim holds it instead, the wait ends when that handler does and the token
-// recheck then matches nothing.
+// is held no claim can take the job, whatever its lease says. It waits (bounded
+// by the run's lock_timeout) rather than SKIP LOCKED: the row may be briefly
+// locked by this consumer's own heartbeat, and skipping would strand the job
+// until its lease expires. A lock held past lock_timeout (some other session) is
+// an error the caller handles under the one outcome rule.
 func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) ([]byte, error) {
 	row := q.db.QueryRow(ctx, loadClaimedJob, arg.TenantID, arg.ID, arg.ClaimToken)
 	var payload []byte

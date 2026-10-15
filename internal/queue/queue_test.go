@@ -535,7 +535,7 @@ func expireLease(t *testing.T, e env, tenant uuid.UUID, id int64) {
 	}
 }
 
-// A live handler is never run twice: its transaction holds the job's row lock,
+// A live handler is not run twice: while its session lives its transaction holds the job's row lock,
 // so even after its lease lapses no claim — by another worker or by the same
 // worker name — can take the job (review round 5).
 func TestLiveHandlerIsNeverStolen(t *testing.T) {

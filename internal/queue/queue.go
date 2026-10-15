@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -151,9 +150,10 @@ const claimTimeout = 3 * time.Second
 type Consumer struct {
 	pool                *pgxpool.Pool
 	cfg                 Config
-	abandoned           atomic.Int64 // handler ignored its deadline (a bug)
-	abandonedAtShutdown atomic.Int64 // handler slower than the shutdown grace
-	strays              strayCount   // abandoned handlers still running
+	abandoned           atomic.Int64  // handler ignored its deadline (a bug)
+	abandonedAtShutdown atomic.Int64  // handler slower than the shutdown grace
+	strays              strayCount    // abandoned handlers still running
+	bookkeeping         chan struct{} // caps concurrent heartbeat/release transactions
 }
 
 // AbandonedAtShutdown counts handlers that had not returned within the shutdown
@@ -255,7 +255,7 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	if pool.Config().MaxConns < 2 {
 		return nil, fmt.Errorf("queue: pool MaxConns %d leaves no connection for heartbeats (need >= 2)", pool.Config().MaxConns)
 	}
-	return &Consumer{pool: pool, cfg: cfg}, nil
+	return &Consumer{pool: pool, cfg: cfg, bookkeeping: make(chan struct{}, max(1, int(pool.Config().MaxConns)/2))}, nil
 }
 
 // Consume processes jobs of kind until ctx is cancelled, then returns nil.
@@ -435,8 +435,11 @@ func (c *Consumer) start(ctx context.Context, j Job) error {
 func (c *Consumer) runHold() time.Duration {
 	// Two bookkeeping windows: the run transaction's own, and the fresh-
 	// transaction fallback's that may follow it.
-	return acquireTimeout + lockTimeout + c.cfg.Timeout + c.cfg.Lease + 2*bookkeepingTimeout
+	return acquireTimeout + lockTimeout + c.cfg.Timeout + c.cfg.Lease + rollbackTimeout + 2*bookkeepingTimeout
 }
+
+// rollbackTimeout bounds a rollback on a fresh context (part of the run lease).
+const rollbackTimeout = 5 * time.Second
 
 // acquireTimeout bounds the wait for the run's pool connection; it is part of
 // the run lease, so a slow acquire can never let the lease lapse mid-run.
@@ -493,7 +496,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 		if owned {
 			// Fresh context: fin may have expired, and a rollback that cannot be
 			// sent makes pgx discard the connection.
-			rctx, cancel := context.WithTimeout(context.Background(), bookkeepingTimeout)
+			rctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
 			defer cancel()
 			tx.Rollback(rctx)
 			conn.Release()
@@ -509,12 +512,13 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	}
 	q := db.New(tx)
 	payload, err := q.LoadClaimedJob(fin, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
-	var pe *pgconn.PgError
-	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pe) && pe.Code == "55P03") {
-		// No row with our token, or the row is held beyond lockTimeout by
-		// another run (a superseding claim's handler): either way not ours.
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrLeaseLost
 	}
+	// Any other error — including a lock_timeout (55P03: right after our
+	// token-fenced start, the holder is not a superseding claim but some other
+	// session) — falls to process's fallback: counted with backoff, or released
+	// during shutdown, under the one rule.
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +540,9 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 		fctx, cancel := context.WithTimeout(context.Background(), bookkeepingTimeout)
 		defer cancel()
 		if err := c.finish(fctx, ctx, tx, sp, q, j, herr, log); err != nil {
-			tx.Rollback(fctx)
+			rbctx, rbcancel := context.WithTimeout(context.Background(), rollbackTimeout)
+			tx.Rollback(rbctx) // fresh: fctx may be spent
+			rbcancel()
 			conn.Release()
 			if errors.Is(err, ErrLeaseLost) { // same as the on-time path
 				log.Warn("queue: late outcome of an abandoned run superseded; nothing committed under it")
@@ -733,36 +739,34 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 	for _, j := range jobs {
 		byTenant[j.TenantID] = append(byTenant[j.TenantID], j.token)
 	}
-	runTenant := func(tenant uuid.UUID, tokens []uuid.UUID) error {
-		tctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		return c.tenantTx(tctx, tenant, func(q *db.Queries) error {
-			return fn(tctx, q, tenant, tokens)
-		})
-	}
+	// One deadline for the whole round, including any wait for a slot, so a
+	// round is bounded by timeout however many tenants it covers.
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var (
 		mu   sync.Mutex
 		wg   sync.WaitGroup
 		errs = map[uuid.UUID]error{}
 	)
-	if len(byTenant) == 1 { // the common case: no fan-out
-		for tenant, tokens := range byTenant {
-			if err := runTenant(tenant, tokens); err != nil {
-				errs[tenant] = err
-			}
-		}
-		return errs
-	}
-	// Bounded fan-out: renewals/releases must never take the connections the
-	// running handlers and the next jobs need.
-	sem := make(chan struct{}, max(1, int(c.pool.Config().MaxConns)/2))
 	for tenant, tokens := range byTenant {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if err := runTenant(tenant, tokens); err != nil {
+			// Consumer-wide cap (shared by every Consume goroutine): renewals and
+			// releases never take the connections running handlers need.
+			select {
+			case c.bookkeeping <- struct{}{}:
+			case <-rctx.Done():
+				mu.Lock()
+				errs[tenant] = rctx.Err()
+				mu.Unlock()
+				return
+			}
+			defer func() { <-c.bookkeeping }()
+			err := c.tenantTx(rctx, tenant, func(q *db.Queries) error {
+				return fn(rctx, q, tenant, tokens)
+			})
+			if err != nil {
 				mu.Lock()
 				errs[tenant] = err
 				mu.Unlock()
