@@ -31,6 +31,26 @@ func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64
 	return result.RowsAffected(), nil
 }
 
+const deadLetterJob = `-- name: DeadLetterJob :execrows
+UPDATE jobs SET status = 'dead', locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
+WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running'
+`
+
+type DeadLetterJobParams struct {
+	TenantID   uuid.UUID
+	ID         int64
+	ClaimToken uuid.NullUUID
+}
+
+// DeadLetterJob marks a claimed job dead outright (abandoned handler).
+func (q *Queries) DeadLetterJob(ctx context.Context, arg DeadLetterJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deadLetterJob, arg.TenantID, arg.ID, arg.ClaimToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const enqueueJob = `-- name: EnqueueJob :one
 INSERT INTO jobs (tenant_id, kind, payload, dedupe_key, run_at)
 VALUES ($1, $2, $3, $4,
@@ -151,20 +171,22 @@ func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) 
 
 const releaseJobs = `-- name: ReleaseJobs :execrows
 UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL,
-    lease_until = NULL, claim_token = NULL
-WHERE tenant_id = $1 AND status = 'running'
-  AND claim_token = ANY($2::uuid[])
+    lease_until = NULL, claim_token = NULL, run_at = now() + $1::interval
+WHERE tenant_id = $2 AND status = 'running'
+  AND claim_token = ANY($3::uuid[])
 `
 
 type ReleaseJobsParams struct {
+	Delay    pgtype.Interval
 	TenantID uuid.UUID
 	Tokens   []uuid.UUID
 }
 
-// ReleaseJobs hands back claimed jobs that did not run to completion because the
-// consumer is shutting down, refunding the claim's attempt.
+// ReleaseJobs hands back claimed jobs that did not run to completion for a reason
+// that is not the job's fault (shutdown, no pool connection), refunding the
+// claim's attempt; delay postpones the next run (0 for none).
 func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Tokens)
+	result, err := q.db.Exec(ctx, releaseJobs, arg.Delay, arg.TenantID, arg.Tokens)
 	if err != nil {
 		return 0, err
 	}

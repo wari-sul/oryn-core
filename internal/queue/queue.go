@@ -228,7 +228,7 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 		if ctx.Err() != nil {
 			// Shutting down: hand back the jobs not started yet, refunding the
 			// claim's attempt.
-			c.release(hb.take(jobs[i:]))
+			c.release(hb.take(jobs[i:]), 0)
 			break
 		}
 		// From here the run lease and the handler's row lock protect the job; it
@@ -283,7 +283,7 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		return
 	}
 	if ctx.Err() != nil { // shutdown arrived after start: don't run the handler
-		c.release([]Job{j})
+		c.release([]Job{j}, 0)
 		return
 	}
 	r, err := c.run(ctx, j, h, log)
@@ -293,13 +293,12 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case errors.Is(err, errAbandoned):
 		// The handler ignored its deadline and may still be running outside the
 		// database (e.g. mid HTTP call): requeueing could run the job a second
-		// time concurrently. Dead-letter it instead — an operator decides. This
-		// succeeds once the server has ended the abandoned session (idle for
-		// Timeout+Lease since its last statement); while the handler keeps issuing
-		// statements its session holds the row lock, the attempt times out, and
-		// the job stays held until that handler returns. Abandoned() is the alert.
+		// time concurrently. Dead-letter it instead — an operator decides. The
+		// dead-letter waits in the row's lock queue until the stray session ends
+		// (see deadLetter), so no claim can take the job first. Abandoned() is
+		// the alert.
 		c.abandoned.Add(1)
-		c.deadLetter(ctx, j, log, err)
+		c.deadLetter(j, log, err)
 		return
 	case errors.Is(err, ErrLeaseLost):
 		log.Warn("queue: claim superseded; nothing was committed under it", "handler_ran", r.ran)
@@ -320,7 +319,14 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 // handler) is backed off and eventually dead-lettered, never retried in a loop.
 func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause error) {
 	if ctx.Err() != nil {
-		c.release([]Job{j})
+		c.release([]Job{j}, 0)
+		return
+	}
+	if errors.Is(cause, errNoConnection) {
+		// Pool contention is not the job's fault: hand it back after a short
+		// delay, attempt refunded, instead of spending its retry budget.
+		log.Warn("queue: no pool connection for the run; releasing", "err", cause)
+		c.release([]Job{j}, c.cfg.Poll)
 		return
 	}
 	c.fail(ctx, j, log, cause)
@@ -340,12 +346,9 @@ func (c *Consumer) start(ctx context.Context, j Job) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 	defer cancel()
 	var n int64
-	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID, 0); err != nil {
-			return err
-		}
+	err := c.tenantTx(ctx, j.TenantID, lockTimeout, func(q *db.Queries) error {
 		var err error
-		n, err = db.New(tx).StartClaimedJob(ctx, db.StartClaimedJobParams{
+		n, err = q.StartClaimedJob(ctx, db.StartClaimedJobParams{
 			Hold: interval(c.runHold()), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
 		})
 		return err
@@ -371,17 +374,32 @@ const acquireTimeout = 5 * time.Second
 // contended row can never stall the consumer, and (idle > 0) a server-side
 // idle-in-transaction limit — in one round trip after WithTenant.
 func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, idle time.Duration) error {
+	return c.scopeLock(ctx, tx, tenant, lockTimeout, idle)
+}
+
+// scopeLock is scope with an explicit lock bound (0 = wait as long as needed).
+func (c *Consumer) scopeLock(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, lock, idle time.Duration) error {
 	if err := store.WithTenant(ctx, tx, tenant); err != nil {
 		return err
 	}
-	lock := fmt.Sprintf("%dms", lockTimeout.Milliseconds())
+	lockSetting := fmt.Sprintf("%dms", lock.Milliseconds())
 	if idle <= 0 { // leave any DBA/role-level idle timeout in force
-		_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", lock)
+		_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", lockSetting)
 		return err
 	}
 	_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true), set_config('idle_in_transaction_session_timeout', $2, true)",
-		lock, fmt.Sprintf("%dms", idle.Milliseconds()))
+		lockSetting, fmt.Sprintf("%dms", idle.Milliseconds()))
 	return err
+}
+
+// tenantTx runs fn in a fresh tenant-scoped bookkeeping transaction on the pool.
+func (c *Consumer) tenantTx(ctx context.Context, tenant uuid.UUID, lock time.Duration, fn func(q *db.Queries) error) error {
+	return pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := c.scopeLock(ctx, tx, tenant, lock, 0); err != nil {
+			return err
+		}
+		return fn(db.New(tx))
+	})
 }
 
 // lockTimeout bounds every row-lock wait in a job transaction.
@@ -390,6 +408,9 @@ const lockTimeout = 5 * time.Second
 // bookkeepingTimeout bounds the consumer's own statements (start, failure,
 // release), which ignore shutdown so outcomes get recorded, but must not hang it.
 const bookkeepingTimeout = 30 * time.Second
+
+// errNoConnection: the run could not get a pool connection in time.
+var errNoConnection = errors.New("queue: no pool connection")
 
 // errAbandoned: the handler ignored its deadline and the run was abandoned.
 var errAbandoned = errors.New("queue: handler ignored its deadline; run abandoned")
@@ -401,7 +422,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	conn, err := c.pool.Acquire(actx)
 	cancelAcquire()
 	if err != nil {
-		return r, fmt.Errorf("acquire: %w", err)
+		return r, fmt.Errorf("%w: %w", errNoConnection, err)
 	}
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded: the rest of the run, plus time to record its outcome.
@@ -478,7 +499,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 		// the attempt, whatever the handler returned (errors during shutdown
 		// cannot be told apart reliably; a persistent error recurs outside
 		// shutdown and is counted there).
-		if err := releaseIn(fin, q, j.TenantID, []uuid.UUID{j.token}); err != nil {
+		if err := releaseIn(fin, q, j.TenantID, []uuid.UUID{j.token}, 0); err != nil {
 			return r, err
 		}
 		return r, tx.Commit(fin)
@@ -556,12 +577,9 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 	defer cancel()
 	var status string
-	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID, 0); err != nil {
-			return err
-		}
+	err := c.tenantTx(ctx, j.TenantID, lockTimeout, func(q *db.Queries) error {
 		var err error
-		status, err = c.recordFailure(ctx, db.New(tx), j)
+		status, err = c.recordFailure(ctx, q, j)
 		return err
 	})
 	switch {
@@ -575,27 +593,31 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 }
 
 // deadLetter marks j dead outright (token-fenced, in a fresh transaction).
-func (c *Consumer) deadLetter(ctx context.Context, j Job, log *slog.Logger, cause error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
-	defer cancel()
-	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID, 0); err != nil {
+func (c *Consumer) deadLetter(j Job, log *slog.Logger, cause error) {
+	// In the background, with no lock bound: the UPDATE queues behind the stray
+	// session's row lock. When that session ends (server idle timeout) or the
+	// handler returns, Postgres grants the lock to this queued waiter first — a
+	// claim's SKIP LOCKED never queues — so the job is dead before any claim can
+	// see it unlocked. Holds one connection while waiting; this path only exists
+	// for handlers that ignore their context.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), MaxTimeout)
+		defer cancel()
+		var n int64
+		err := c.tenantTx(ctx, j.TenantID, 0, func(q *db.Queries) error {
+			var err error
+			n, err = q.DeadLetterJob(ctx, db.DeadLetterJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
 			return err
-		}
-		_, err := db.New(tx).FailJob(ctx, db.FailJobParams{
-			MaxAttempts: 0, // attempts >= 0 always: dead
-			Backoff:     interval(0),
-			TenantID:    j.TenantID,
-			ID:          j.ID,
-			ClaimToken:  token(j),
 		})
-		return err
-	})
-	if err != nil {
-		log.Error("queue: could not dead-letter abandoned job; it stays held until its handler returns and its run lease expires", "err", err, "cause", cause)
-		return
-	}
-	log.Error("queue: abandoned job dead-lettered", "err", cause)
+		switch {
+		case err != nil:
+			log.Error("queue: could not dead-letter abandoned job", "err", err, "cause", cause)
+		case n == 0:
+			log.Warn("queue: abandoned job was already settled", "cause", cause)
+		default:
+			log.Error("queue: abandoned job dead-lettered", "err", cause)
+		}
+	}()
 }
 
 // recordFailure requeues j with backoff, or dead-letters it at MaxAttempts.
@@ -628,11 +650,8 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 	runTenant := func(tenant uuid.UUID, tokens []uuid.UUID) error {
 		tctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return pgx.BeginFunc(tctx, c.pool, func(tx pgx.Tx) error {
-			if err := c.scope(tctx, tx, tenant, 0); err != nil {
-				return err
-			}
-			return fn(tctx, db.New(tx), tenant, tokens)
+		return c.tenantTx(tctx, tenant, lockTimeout, func(q *db.Queries) error {
+			return fn(tctx, q, tenant, tokens)
 		})
 	}
 	var (
@@ -677,12 +696,12 @@ func (c *Consumer) extend(ctx context.Context, jobs []Job) {
 }
 
 // release hands back claimed jobs that did not complete, refunding the attempt.
-func (c *Consumer) release(jobs []Job) {
+func (c *Consumer) release(jobs []Job, delay time.Duration) {
 	if len(jobs) == 0 {
 		return
 	}
 	errs := c.forEachTenant(context.Background(), jobs, bookkeepingTimeout, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
-		return releaseIn(ctx, q, tenant, tokens)
+		return releaseIn(ctx, q, tenant, tokens, delay)
 	})
 	for tenant, err := range errs {
 		c.cfg.Logger.Warn("queue: release failed; claims will expire", "tenant_id", tenant, "err", err)
@@ -691,8 +710,8 @@ func (c *Consumer) release(jobs []Job) {
 
 // releaseIn is the one release statement (shutdown / unstarted jobs): back to
 // queued, attempt refunded.
-func releaseIn(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
-	_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Tokens: tokens})
+func releaseIn(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID, delay time.Duration) error {
+	_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{Delay: interval(delay), TenantID: tenant, Tokens: tokens})
 	return err
 }
 

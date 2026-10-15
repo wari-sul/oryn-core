@@ -833,9 +833,10 @@ func TestLongFailureKeepsItsBackoff(t *testing.T) {
 	})
 }
 
-// Review round 7: a handler cancelled while its query runs on the transaction's
-// connection (timeout or shutdown) must not break that connection — the outcome
-// (failure with backoff, or release) is still written in the same transaction.
+// A handler cancelled while its query runs (timeout or shutdown) may break the
+// run transaction's connection (pgx's default context watcher); the outcome —
+// failure with backoff, or release — is then recorded by the fresh-transaction
+// fallback, still fenced by the claim token and protected by the run lease.
 func TestCancelledQueryKeepsTheConnection(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		sleep := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
@@ -892,9 +893,7 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		if c.Abandoned() != 1 {
 			t.Fatalf("Abandoned() = %d, want 1", c.Abandoned())
 		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "dead" {
-			t.Fatalf("abandoned job: %+v, want dead-lettered", r)
-		}
+		waitForStatus(t, e, tenantA, id, "dead", 10*time.Second)
 		var reran atomic.Int32
 		if n, err := consumer(t, e, queue.Config{Worker: "other"}).RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil || n != 0 || reran.Load() != 0 {
 			t.Fatalf("abandoned job was run again (n=%d calls=%d err=%v)", n, reran.Load(), err)
@@ -1089,5 +1088,58 @@ func TestHandlerSeesDefaultLockTimeout(t *testing.T) {
 		if inside != outside {
 			t.Fatalf("handler runs with lock_timeout %q, want the default %q", inside, outside)
 		}
+	})
+}
+
+func waitForStatus(t *testing.T, e env, tenant uuid.UUID, id int64, want string, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		r := ownerJob(t, e, tenant, id)
+		if r.status == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %d: %+v, want status %s within %s", id, r, want, within)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Review round 13: the handler issued a statement, then hangs outside the
+// database ignoring its context. Its session stays non-idle longer than the
+// watchdog's deadline, so the dead-letter must wait in the lock queue — never
+// may a claim run the job while the stray handler is alive.
+func TestAbandonedAfterAStatementIsNeverRerun(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+		stray := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			time.Sleep(400 * time.Millisecond)
+			if _, err := tx.Exec(context.Background(), `SELECT 1`); err != nil { // resets the server's idle clock
+				return err
+			}
+			<-unblock // then hangs, ignoring ctx
+			return nil
+		}
+		c := consumer(t, e, queue.Config{Worker: "stray", Timeout: 200 * time.Millisecond, Lease: queue.MinLease})
+		if n, err := c.RunOnce(e.ctx, "work", stray); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		// Keep trying to claim it the whole time the stray session is alive.
+		var reran atomic.Int32
+		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := rescuer.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if reran.Load() != 0 {
+			t.Fatalf("job ran again (%d) while its abandoned handler was alive", reran.Load())
+		}
+		waitForStatus(t, e, tenantA, id, "dead", 10*time.Second)
 	})
 }
