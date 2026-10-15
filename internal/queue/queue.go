@@ -538,7 +538,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	}
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded by the lease.
-	fin, cancelFin := boundedCtx(ctx, time.Until(runEnd), runEnd)
+	fin, cancelFin := context.WithDeadline(context.WithoutCancel(ctx), runEnd)
 	defer cancelFin()
 	tx, err := conn.Begin(fin)
 	if err != nil {
@@ -546,10 +546,11 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 		return nil, err
 	}
 	// closeTx rolls back (a no-op after a commit) and returns the connection.
-	// Fresh, lease-bounded context: fin may be spent, and a rollback that cannot
-	// be sent makes pgx discard the connection (which also ends the transaction).
+	// Fresh context, not lease-bounded: fin may be spent, a rollback only
+	// discards (safe at any time, also on the late path past the lease), and one
+	// that cannot be sent makes pgx discard the connection.
 	closeTx := func() {
-		rctx, cancel := boundedCtx(context.Background(), rollbackTimeout, lease)
+		rctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
 		defer cancel()
 		tx.Rollback(rctx)
 		conn.Release()
@@ -594,11 +595,15 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// The handler must end early enough to leave the finish window inside the run
 	// transaction's deadline; the watchdog gives up at that deadline at the latest.
 	handlerEnd := runEnd.Add(-finishWindow)
+	// Last check before the handler: don't start it during shutdown (which may
+	// have begun during the setup above), nor with no real time left in the
+	// lease. Like every other pre-handler problem these go through the one
+	// outcome rule (released during shutdown, otherwise a counted failure with
+	// backoff), so a job that is persistently slow here cannot loop.
+	if err := ctx.Err(); err != nil {
+		return nil, c.finish(fin, ctx, tx, sp, q, j, fmt.Errorf("shutdown before the handler ran: %w", err), log)
+	}
 	if remaining := time.Until(handlerEnd); remaining < min(c.cfg.Timeout, minHandlerBudget) {
-		// The steps before it used up the lease: don't run the handler with no
-		// real time. Like every other pre-handler problem this goes through the
-		// one outcome rule (released during shutdown, otherwise a counted failure
-		// with backoff), so a job that is persistently slow here cannot loop.
 		return nil, c.finish(fin, ctx, tx, sp, q, j, fmt.Errorf("run lease left the handler only %s", remaining), log)
 	}
 	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, handlerEnd, runEnd, func(herr error) {
