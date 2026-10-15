@@ -868,9 +868,10 @@ func TestCancelledQueryKeepsTheConnection(t *testing.T) {
 	})
 }
 
-// Review round 7: a handler that ignores its context cannot hold the consumer or
-// the job forever — the run is abandoned after Timeout+Lease, the server ends
-// the idle session (releasing the row lock), and the job is reclaimed.
+// A handler that ignores its context cannot hold the consumer: the run is
+// abandoned after Timeout+Lease. Its job is dead-lettered — never re-run
+// automatically, since the stray handler may still be executing outside the
+// database (round 12) — once the server has ended the idle session.
 func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
@@ -880,7 +881,7 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 			<-unblock // ignores ctx entirely
 			return nil
 		}
-		c := consumer(t, e, queue.Config{Worker: "stuck", Timeout: 200 * time.Millisecond, Lease: queue.MinLease, Backoff: func(int32) time.Duration { return 0 }})
+		c := consumer(t, e, queue.Config{Worker: "stuck", Timeout: 200 * time.Millisecond, Lease: queue.MinLease})
 		start := time.Now()
 		if n, err := c.RunOnce(e.ctx, "work", stubborn); err != nil || n != 1 {
 			t.Fatalf("n=%d err=%v", n, err)
@@ -891,24 +892,12 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		if c.Abandoned() != 1 {
 			t.Fatalf("Abandoned() = %d, want 1", c.Abandoned())
 		}
-		// Recorded as a counted failure as soon as the server ended the session.
-		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			n, err := rescuer.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { return nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			if n == 1 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("abandoned job never became reclaimable")
-			}
-			time.Sleep(100 * time.Millisecond)
+		if r := ownerJob(t, e, tenantA, id); r.status != "dead" {
+			t.Fatalf("abandoned job: %+v, want dead-lettered", r)
 		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 2 {
-			t.Fatalf("job: %+v, want done by the rescuer on attempt 2", r)
+		var reran atomic.Int32
+		if n, err := consumer(t, e, queue.Config{Worker: "other"}).RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil || n != 0 || reran.Load() != 0 {
+			t.Fatalf("abandoned job was run again (n=%d calls=%d err=%v)", n, reran.Load(), err)
 		}
 	})
 }
@@ -1078,6 +1067,27 @@ func TestRunLeaseCoversTheWholeRun(t *testing.T) {
 		// Timeout 60s + Lease 1s + lock wait 5s + bookkeeping 30s, minus elapsed.
 		if leaseSeconds < 90 {
 			t.Fatalf("run lease is %.1fs from the handler's start, want > 90s (timeout + lease + lock wait + bookkeeping)", leaseSeconds)
+		}
+	})
+}
+
+// Review round 12: the queue's own lock bound must not leak into handler code
+// (a handler waiting on a contended row, e.g. stock, keeps the default).
+func TestHandlerSeesDefaultLockTimeout(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		enqueue(t, e, tenantA, "work", "", time.Time{})
+		var inside, outside string
+		if err := e.pool.QueryRow(e.ctx, `SHOW lock_timeout`).Scan(&outside); err != nil {
+			t.Fatal(err)
+		}
+		c := consumer(t, e, queue.Config{Worker: "w"})
+		if _, err := c.RunOnce(e.ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			return tx.QueryRow(ctx, `SHOW lock_timeout`).Scan(&inside)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if inside != outside {
+			t.Fatalf("handler runs with lock_timeout %q, want the default %q", inside, outside)
 		}
 	})
 }
