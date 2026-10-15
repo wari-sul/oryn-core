@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,17 @@ func WithTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) error {
 	}
 	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
 		tenantID.String(), AppRole)
+	return err
+}
+
+// WithTenantLockTimeout is WithTenant plus a transaction-local lock_timeout, in
+// the same single round trip.
+func WithTenantLockTimeout(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout time.Duration) error {
+	if tenantID == uuid.Nil {
+		return errors.New("store: WithTenantLockTimeout: nil tenant id")
+	}
+	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true), set_config('lock_timeout', $3, true)",
+		tenantID.String(), AppRole, fmt.Sprintf("%dms", lockTimeout.Milliseconds()))
 	return err
 }
 

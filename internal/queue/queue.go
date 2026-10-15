@@ -271,8 +271,9 @@ func (c *Consumer) claim(ctx context.Context, kind string) ([]Job, error) {
 func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	log := c.cfg.Logger.With("job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "attempt", j.Attempts, "worker", c.cfg.Worker)
 	if j.Attempts > c.cfg.MaxAttempts {
-		// Reclaimed after crashing its consumers too often: dead-letter unrun.
-		c.fail(ctx, j, log, errors.New("attempts exhausted by crashed consumers"))
+		// Reclaimed after crashing its consumers too often: dead-letter unrun
+		// (through the one rule: released instead if we are shutting down).
+		c.settle(ctx, j, log, errors.New("attempts exhausted by crashed consumers"))
 		return
 	}
 	if err := c.start(ctx, j); err != nil {
@@ -363,11 +364,7 @@ const acquireTimeout = 5 * time.Second
 // scope prepares a job transaction: tenant scope, and a bound on the queue's own
 // row-lock waits (lockTimeout) so a contended row can never stall the consumer.
 func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) error {
-	if err := store.WithTenant(ctx, tx, tenant); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%dms", lockTimeout.Milliseconds()))
-	return err
+	return store.WithTenantLockTimeout(ctx, tx, tenant, lockTimeout)
 }
 
 // tenantTx runs fn in a fresh tenant-scoped bookkeeping transaction on the pool.
@@ -539,23 +536,42 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		mu.Unlock()
 		done <- err
 	}()
-	t := time.NewTimer(c.cfg.Timeout + c.cfg.Lease)
-	defer t.Stop()
-	select {
-	case err := <-done:
-		return err, false
-	case <-t.C:
-		mu.Lock()
-		if finished { // returned just as the timer fired
-			mu.Unlock()
-			return <-done, false
+
+	deadline := time.NewTimer(c.cfg.Timeout + c.cfg.Lease)
+	defer deadline.Stop()
+	// On shutdown a handler gets a short grace to notice its cancelled context;
+	// after that it is abandoned too, so shutdown is never held for Timeout+Lease.
+	shutdown := ctx.Done()
+	var grace <-chan time.Time
+	for abandon := false; !abandon; {
+		select {
+		case err := <-done:
+			return err, false
+		case <-shutdown:
+			shutdown = nil
+			g := time.NewTimer(min(c.cfg.Lease, shutdownGraceMax))
+			defer g.Stop()
+			grace = g.C
+		case <-grace:
+			abandon = true
+		case <-deadline.C:
+			abandon = true
 		}
-		gaveUp = true
-		mu.Unlock()
-		c.cfg.Logger.Error("queue: handler ignored its deadline; abandoning run", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
-		return nil, true
 	}
+	mu.Lock()
+	if finished { // returned just as a timer fired
+		mu.Unlock()
+		return <-done, false
+	}
+	gaveUp = true
+	mu.Unlock()
+	c.cfg.Logger.Error("queue: handler ignored its deadline; abandoning run", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
+	return nil, true
 }
+
+// shutdownGraceMax caps how long shutdown waits for a handler to return after
+// its context is cancelled before abandoning it.
+const shutdownGraceMax = 5 * time.Second
 
 func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 	defer func() {

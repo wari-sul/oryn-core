@@ -71,12 +71,13 @@ ALTER TABLE jobs ADD COLUMN claim_token uuid;
 ALTER TABLE jobs DROP CONSTRAINT jobs_dedupe_key_key;
 ALTER TABLE jobs ADD CONSTRAINT jobs_tenant_dedupe_key UNIQUE (tenant_id, dedupe_key);
 
--- The claim filters on kind first; this replaces 0002's (status, run_at) index,
--- which nothing queries without kind.
-CREATE INDEX jobs_kind_status_run_at_idx ON jobs (kind, status, run_at);
+-- The claim filters on kind first and orders by (run_at, id); id is in the index
+-- so jobs sharing a run_at (one enqueue transaction, a scheduled minute) need no
+-- sort. Replaces 0002's (status, run_at) index, which nothing queries without kind.
+CREATE INDEX jobs_kind_status_run_at_idx ON jobs (kind, status, run_at, id);
 DROP INDEX jobs_status_run_at_idx;
 -- Expired-lease lookups touch only expired rows, not every in-flight job.
-CREATE INDEX jobs_running_lease_idx ON jobs (kind, lease_until) WHERE status = 'running';
+CREATE INDEX jobs_running_lease_idx ON jobs (kind, lease_until, id) WHERE status = 'running';
 
 -- Claims up to p_max_jobs jobs of p_kind for p_worker, leased for p_lease: queued
 -- jobs that are due, plus running jobs whose stored lease has expired — a

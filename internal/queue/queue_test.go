@@ -1159,3 +1159,40 @@ func unblocker(t *testing.T) (<-chan struct{}, func()) {
 	t.Cleanup(release)
 	return ch, release
 }
+
+// Review round 16: on shutdown an uncooperative handler gets only a short grace
+// before it is abandoned — shutdown is not held for Timeout+Lease — and its late
+// outcome is still recorded (a late success is kept, like any finished work).
+func TestShutdownAbandonsUncooperativeHandlerQuickly(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		unblock, release := unblocker(t)
+		entered := make(chan struct{})
+		c := consumer(t, e, queue.Config{Worker: "w", Timeout: time.Minute, Lease: queue.MinLease})
+		ctx, cancel := context.WithCancel(e.ctx)
+		done := make(chan time.Duration, 1)
+		go func() {
+			_, _ = c.RunOnce(ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
+				close(entered)
+				<-unblock // ignores ctx
+				return nil
+			})
+		}()
+		<-entered
+		start := time.Now()
+		go func() { cancel() }()
+		deadline := time.Now().Add(5 * time.Second)
+		for c.Abandoned() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("shutdown did not abandon the uncooperative handler within 5s")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		done <- time.Since(start)
+		if d := <-done; d > 3*time.Second {
+			t.Fatalf("abandoned after %s, want about the grace (Lease %s)", d, queue.MinLease)
+		}
+		release() // the handler's work succeeded after all: it is kept, even during shutdown
+		waitForStatus(t, e, tenantA, id, "done", 10*time.Second)
+	})
+}
