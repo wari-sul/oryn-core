@@ -422,19 +422,20 @@ func releaseOnFailure(consumerCtx context.Context) bool { return consumerCtx.Err
 // timeout and the bookkeeping — so the job cannot be reclaimed while a fallback
 // may still need to record that outcome.
 func (c *Consumer) start(ctx context.Context, j Job) (deadline time.Time, err error) {
-	ctx, cancel := boundedCtx(ctx, bookkeepingTimeout, time.Time{})
-	defer cancel()
-	// The connection is acquired before t0, so a pool wait never eats into the
-	// lease: the lease is set from the server's now() at BEGIN, which comes after
-	// t0 — t0+hold (on our monotonic clock) never runs past the real lease.
-	conn, err := c.pool.Acquire(ctx)
+	// The connection is acquired (under its own bound) before t0, so a pool wait
+	// never eats into the lease: the lease is set from the server's now() at
+	// BEGIN, which comes after t0 — t0+hold (on our monotonic clock) never runs
+	// past the real lease.
+	actx, acancel := boundedCtx(ctx, acquireTimeout, time.Time{})
+	conn, err := c.pool.Acquire(actx)
+	acancel()
 	if err != nil {
 		return time.Time{}, fmt.Errorf("acquire: %w", err)
 	}
 	defer conn.Release()
 	t0 := time.Now()
 	hold := c.runHold()
-	sctx, scancel := boundedCtx(ctx, startWindow, time.Time{}) // budgeted in runHold
+	sctx, scancel := boundedCtx(ctx, startWindow, time.Time{}) // the window runHold budgets
 	defer scancel()
 	var n int64
 	err = pgx.BeginFunc(sctx, conn, func(tx pgx.Tx) error {
@@ -452,6 +453,10 @@ func (c *Consumer) start(ctx context.Context, j Job) (deadline time.Time, err er
 	}
 	return t0.Add(hold - leaseSafetyMargin), err
 }
+
+// minHandlerBudget is the least time (capped at Timeout) a handler must have
+// left in its run lease to be started at all.
+const minHandlerBudget = time.Second
 
 // leaseSafetyMargin keeps every step of a run strictly inside its lease
 // (clock drift, scheduling jitter).
@@ -533,22 +538,26 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	}
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded by the lease.
-	fin, cancelFin := context.WithDeadline(context.WithoutCancel(ctx), runEnd)
+	fin, cancelFin := boundedCtx(ctx, time.Until(runEnd), runEnd)
 	defer cancelFin()
 	tx, err := conn.Begin(fin)
 	if err != nil {
 		conn.Release()
 		return nil, err
 	}
+	// closeTx rolls back (a no-op after a commit) and returns the connection.
+	// Fresh, lease-bounded context: fin may be spent, and a rollback that cannot
+	// be sent makes pgx discard the connection (which also ends the transaction).
+	closeTx := func() {
+		rctx, cancel := boundedCtx(context.Background(), rollbackTimeout, lease)
+		defer cancel()
+		tx.Rollback(rctx)
+		conn.Release()
+	}
 	owned := true // false once an abandoned handler goroutine owns the transaction
 	defer func() {
 		if owned {
-			// Fresh context: fin may have expired, and a rollback that cannot be
-			// sent makes pgx discard the connection.
-			rctx, cancel := boundedCtx(context.Background(), rollbackTimeout, lease)
-			defer cancel()
-			tx.Rollback(rctx) // an expired lease just closes the connection instead
-			conn.Release()
+			closeTx()
 		}
 	}()
 	// The queue sets no idle-in-transaction timeout on purpose: the row lock
@@ -585,30 +594,21 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// The handler must end early enough to leave the finish window inside the run
 	// transaction's deadline; the watchdog gives up at that deadline at the latest.
 	handlerEnd := runEnd.Add(-finishWindow)
-	if !time.Now().Before(handlerEnd) {
-		// The steps before it (a slow start or connection wait) used up the lease:
-		// running it now would give it no time and count an attempt it never had.
-		// Hand the job back instead, attempt refunded, in this locked transaction.
-		if err := sp.Rollback(fin); err != nil {
-			return nil, err
-		}
-		if err := releaseIn(fin, q, j.TenantID, []int64{j.ID}, []uuid.UUID{j.token}); err != nil {
-			return nil, err
-		}
-		log.Warn("queue: no time left in the run lease for the handler; released the job")
-		return nil, tx.Commit(fin)
+	if remaining := time.Until(handlerEnd); remaining < min(c.cfg.Timeout, minHandlerBudget) {
+		// The steps before it used up the lease: don't run the handler with no
+		// real time. Like every other pre-handler problem this goes through the
+		// one outcome rule (released during shutdown, otherwise a counted failure
+		// with backoff), so a job that is persistently slow here cannot loop.
+		return nil, c.finish(fin, ctx, tx, sp, q, j, fmt.Errorf("run lease left the handler only %s", remaining), log)
 	}
 	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, handlerEnd, runEnd, func(herr error) {
 		// The abandoned handler returned at last: record its outcome now, in its
 		// own still-locked transaction, under the same rules as an on-time run
 		// (ctx tells whether the consumer is shutting down by now).
-		fctx, cancel := context.WithTimeout(context.Background(), bookkeepingTimeout)
+		fctx, cancel := boundedCtx(context.Background(), bookkeepingTimeout, time.Time{}) // not lease-bounded: token-fenced
 		defer cancel()
 		if err := c.finish(fctx, ctx, tx, sp, q, j, herr, log); err != nil {
-			rbctx, rbcancel := context.WithTimeout(context.Background(), rollbackTimeout)
-			tx.Rollback(rbctx) // fresh: fctx may be spent
-			rbcancel()
-			conn.Release()
+			closeTx()
 			if errors.Is(err, ErrLeaseLost) { // same as the on-time path
 				log.Warn("queue: late outcome of an abandoned run superseded; nothing committed under it")
 				return
@@ -624,7 +624,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 			c.settle(ctx, j, log, cause, time.Time{})
 			return
 		}
-		conn.Release()
+		closeTx() // after the commit: just returns the connection
 	})
 	if abandoned {
 		owned = false
