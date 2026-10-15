@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -15,38 +16,26 @@ import (
 )
 
 // Clock is the time source of the rate limiter (injectable for tests).
-type Clock interface {
-	Now() time.Time
-	// Sleep waits for d or until ctx is done.
-	Sleep(ctx context.Context, d time.Duration) error
-}
+type Clock interface{ Now() time.Time }
 
 type realClock struct{}
 
 func (realClock) Now() time.Time { return time.Now() }
 
-func (realClock) Sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 // RealClock is the wall clock.
 var RealClock Clock = realClock{}
 
-// RateLimiter allows at most PerSecond sends per channel account in any
-// one-second window: a sliding log of each account's last PerSecond send times.
+// RateLimiter allows at most perSecond sends per channel account in any
+// one-second window: a sliding log of each account's last perSecond send times.
+// It never blocks — a caller over budget is told how long to wait, so one busy
+// account cannot hold up the others.
 type RateLimiter struct {
 	perSecond int
 	clock     Clock
 
-	mu   sync.Mutex
-	sent map[uuid.UUID][]time.Time // per account, oldest first, at most perSecond
+	mu        sync.Mutex
+	sent      map[uuid.UUID][]time.Time // per account, oldest first, at most perSecond
+	lastSweep time.Time
 }
 
 // NewRateLimiter returns a limiter of perSecond (>= 1) sends per account.
@@ -57,30 +46,45 @@ func NewRateLimiter(perSecond int, clock Clock) *RateLimiter {
 	return &RateLimiter{perSecond: perSecond, clock: clock, sent: map[uuid.UUID][]time.Time{}}
 }
 
-// Wait blocks until account may send, then records the send. It returns
-// ctx's error if ctx ends first (and records nothing).
-func (l *RateLimiter) Wait(ctx context.Context, account uuid.UUID) error {
-	for {
-		l.mu.Lock()
-		now := l.clock.Now()
-		log := l.sent[account]
-		if len(log) < l.perSecond {
-			l.sent[account] = append(log, now)
-			l.mu.Unlock()
-			return nil
-		}
-		// Full: the oldest send must leave the window first.
-		wait := log[0].Add(time.Second).Sub(now)
-		if wait <= 0 {
-			l.sent[account] = append(log[1:], now)
-			l.mu.Unlock()
-			return nil
-		}
-		l.mu.Unlock()
-		if err := l.clock.Sleep(ctx, wait); err != nil {
-			return err
+// Reserve takes a send slot for account if one is free now (wait = 0), or
+// returns how long until one frees up, taking nothing.
+func (l *RateLimiter) Reserve(account uuid.UUID) (wait time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock.Now()
+	l.sweep(now)
+	log := l.sent[account]
+	if len(log) < l.perSecond {
+		l.sent[account] = append(log, now)
+		return 0
+	}
+	// Full: the oldest send must leave the window first.
+	if wait := log[0].Add(time.Second).Sub(now); wait > 0 {
+		return wait
+	}
+	l.sent[account] = append(log[1:], now)
+	return 0
+}
+
+// sweep forgets accounts idle for over a second, at most once a minute, so the
+// log does not grow with every account ever seen.
+func (l *RateLimiter) sweep(now time.Time) {
+	if now.Sub(l.lastSweep) < time.Minute {
+		return
+	}
+	l.lastSweep = now
+	for a, log := range l.sent {
+		if now.Sub(log[len(log)-1]) > time.Second {
+			delete(l.sent, a)
 		}
 	}
+}
+
+// accounts reports how many accounts the limiter tracks (for tests).
+func (l *RateLimiter) accounts() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.sent)
 }
 
 // SinkRecord is one line the mock channel's sink receives per sent message.
@@ -100,9 +104,11 @@ type messageOutPayload struct {
 }
 
 // Outbound sends message.out events to the mock channel — a JSON-lines sink —
-// throttled per channel account. A job may run again after a crash between the
-// send and the job's completion (at-least-once); sink records carry the event's
-// dedupe key so a receiver can tell.
+// throttled per channel account. Delivery is at-least-once: the send happens
+// before the job's completion commits, so a crash or a failed commit in between
+// sends the message again on retry. Sink records carry the event's dedupe key so
+// a receiver (the simulator) can tell; real channels offer no idempotency key,
+// so this window is inherent to any sender.
 type Outbound struct {
 	limiter *RateLimiter
 	clock   Clock
@@ -140,8 +146,13 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 	if !ok {
 		return fmt.Errorf("channel account %s is not the tenant's", ev.ChannelAccountID)
 	}
-	if err := o.limiter.Wait(ctx, ev.ChannelAccountID); err != nil {
-		return err
+	if p.ConversationRef == "" || p.Text == "" {
+		return errors.New("message.out without conversation_ref or text")
+	}
+	// Over the account's budget: run again when a slot frees up, without
+	// counting an attempt or holding up other accounts' sends.
+	if wait := o.limiter.Reserve(ev.ChannelAccountID); wait > 0 {
+		return queue.Snooze(wait)
 	}
 	line, err := json.Marshal(SinkRecord{
 		EventID:          ev.EventID,

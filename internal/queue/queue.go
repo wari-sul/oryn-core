@@ -37,6 +37,18 @@ type Job struct {
 // back tx themselves, and must return when ctx is done (shutdown or timeout).
 type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 
+// Snooze returns an error a Handler can return to run its job again after d
+// (clamped to [1ms, 1h]) instead of failing: the handler's writes are rolled
+// back, the job is requeued with the attempt refunded, so a job may snooze any
+// number of times — for waits that are not failures, such as a rate limit. (If
+// the outcome cannot be written in the run transaction, the fallback records an
+// ordinary failure.)
+func Snooze(d time.Duration) error { return &snoozeError{d: min(max(d, time.Millisecond), time.Hour)} }
+
+type snoozeError struct{ d time.Duration }
+
+func (e *snoozeError) Error() string { return fmt.Sprintf("queue: snoozed for %s", e.d) }
+
 // ErrLeaseLost means the claim was superseded (it stalled past its lease before
 // its handler started); nothing was run or committed under it.
 var ErrLeaseLost = errors.New("queue: lease lost")
@@ -681,7 +693,17 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 		}
 		return tx.Commit(fin)
 	}
-	// Any error outside shutdown — including the handler Timeout or a
+	if s, ok := errors.AsType[*snoozeError](herr); ok {
+		n, err := q.SnoozeJob(fin, db.SnoozeJobParams{Delay: interval(s.d), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+		if err != nil {
+			return err
+		}
+		if n != 1 { // cannot happen while we hold the row lock; fail safe regardless
+			return ErrLeaseLost
+		}
+		return tx.Commit(fin)
+	}
+	// Any other error outside shutdown — including the handler Timeout or a
 	// statement_timeout — is a failure that counts toward MaxAttempts.
 	status, err := c.recordFailure(fin, q, j)
 	if err != nil {

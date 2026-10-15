@@ -37,6 +37,10 @@ const SignatureHeader = "X-Hub-Signature-256"
 // MaxBodyBytes bounds a webhook body.
 const MaxBodyBytes = 64 << 10
 
+// MaxIDBytes bounds account, sender and message ids: they end up in index keys
+// (dedupe_key), which Postgres limits in size.
+const MaxIDBytes = 256
+
 // MockWebhook is the mock channel's inbound message (one message per request).
 type MockWebhook struct {
 	AccountID string  `json:"account_id"` // the channel account's external_id (a Page id)
@@ -115,7 +119,8 @@ const (
 	OutcomeError        = "error"
 )
 
-// MockHandler serves POST /webhooks/mock.
+// MockHandler serves /webhooks/mock (POST; other methods get 405 here, so the
+// metrics see every request).
 func (in *Inbound) MockHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -140,7 +145,7 @@ func (in *Inbound) serveMock(r *http.Request) (status int, outcome string) {
 	// The account must be read from the (not yet verified) body to know whose
 	// secret verifies it; nothing else is trusted until the signature checks out.
 	var msg MockWebhook
-	if err := json.Unmarshal(body, &msg); err != nil || msg.AccountID == "" {
+	if err := json.Unmarshal(body, &msg); err != nil || msg.AccountID == "" || len(msg.AccountID) > MaxIDBytes {
 		return http.StatusBadRequest, OutcomeBadRequest
 	}
 	ctx := r.Context()
@@ -161,7 +166,7 @@ func (in *Inbound) serveMock(r *http.Request) (status int, outcome string) {
 	if !validSignature(secret, body, r.Header.Get(SignatureHeader)) {
 		return http.StatusUnauthorized, OutcomeUnauthorized
 	}
-	if msg.SenderID == "" || msg.MessageID == "" {
+	if msg.SenderID == "" || msg.MessageID == "" || len(msg.SenderID) > MaxIDBytes || len(msg.MessageID) > MaxIDBytes {
 		return http.StatusBadRequest, OutcomeBadRequest
 	}
 

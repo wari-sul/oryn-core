@@ -62,9 +62,17 @@ func run(log *slog.Logger) error {
 	reg := obs.NewRegistry()
 	in := gateway.NewInbound(pool, gateway.EnvSecrets, reg, log)
 	mux := http.NewServeMux()
-	mux.Handle("POST /webhooks/mock", in.MockHandler())
+	mux.Handle("/webhooks/mock", in.MockHandler())
 	mux.Handle("GET /metrics", reg.Handler())
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if err := pool.Ping(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort("", port),
 		Handler:           mux,

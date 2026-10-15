@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -233,6 +232,7 @@ func TestUnsignedOrBadlySignedWebhookIsRejected(t *testing.T) {
 			{"unknown account", body(t, "no-such-page", "p", "m", "x"), gateway.Sign(secret, body(t, "no-such-page", "p", "m", "x")), http.StatusUnauthorized},
 			{"malformed json", []byte("{"), gateway.Sign(secret, []byte("{")), http.StatusBadRequest},
 			{"missing message id", body(t, pageA, "psid-1", "", "x"), gateway.Sign(secret, body(t, pageA, "psid-1", "", "x")), http.StatusBadRequest},
+			{"oversize message id", body(t, pageA, "psid-1", strings.Repeat("m", gateway.MaxIDBytes+1), "x"), gateway.Sign(secret, body(t, pageA, "psid-1", strings.Repeat("m", gateway.MaxIDBytes+1), "x")), http.StatusBadRequest},
 		} {
 			if code := post(t, e, tc.body, tc.sig); code != tc.want {
 				t.Errorf("%s: POST = %d, want %d", tc.name, code, tc.want)
@@ -275,6 +275,11 @@ func TestAckMetricsAreExported(t *testing.T) {
 	post(t, e, b, gateway.Sign(secret, b))
 	post(t, e, b, gateway.Sign(secret, b))
 	post(t, e, b, "")
+	if resp, err := e.srv.Client().Get(e.srv.URL + "/webhooks/mock"); err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET webhook = %v, %v; want 405", resp, err)
+	} else {
+		resp.Body.Close()
+	}
 	resp, err := e.srv.Client().Get(e.srv.URL + "/metrics")
 	if err != nil {
 		t.Fatal(err)
@@ -284,76 +289,15 @@ func TestAckMetricsAreExported(t *testing.T) {
 	for _, want := range []string{
 		"# TYPE gateway_webhook_ack_seconds histogram",
 		`gateway_webhook_ack_seconds_bucket{le="0.5"}`,
-		"gateway_webhook_ack_seconds_count 3",
+		"gateway_webhook_ack_seconds_count 4",
 		`gateway_webhooks_total{outcome="queued"} 1`,
 		`gateway_webhooks_total{outcome="duplicate"} 1`,
 		`gateway_webhooks_total{outcome="unauthorized"} 1`,
+		`gateway_webhooks_total{outcome="bad_request"} 1`,
 	} {
 		if !strings.Contains(string(text), want) {
 			t.Errorf("metrics missing %q:\n%s", want, text)
 		}
-	}
-}
-
-// fakeClock advances only when a waiter sleeps, so limiter tests are instant
-// and exact.
-type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-	return nil
-}
-
-func TestRateLimiterPerAccountPerSecond(t *testing.T) {
-	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
-	l := gateway.NewRateLimiter(3, clock)
-	ctx := context.Background()
-	var times []time.Time
-	for range 10 {
-		if err := l.Wait(ctx, chanA); err != nil {
-			t.Fatal(err)
-		}
-		times = append(times, clock.Now())
-	}
-	// No one-second window holds more than 3 sends …
-	for i := 3; i < len(times); i++ {
-		if d := times[i].Sub(times[i-3]); d < time.Second {
-			t.Errorf("sends %d and %d are %s apart: 4 sends within a second", i-3, i, d)
-		}
-	}
-	// … and the limiter waits no longer than it must: 10 sends at 3/s end at 3s.
-	if got := times[9].Sub(times[0]); got != 3*time.Second {
-		t.Errorf("10 sends took %s, want 3s", got)
-	}
-	// Another account has its own budget.
-	before := clock.Now()
-	for range 3 {
-		if err := l.Wait(ctx, chanB); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if clock.Now() != before {
-		t.Errorf("account B waited on account A's budget")
-	}
-	// A cancelled wait returns the context's error and takes no budget.
-	cctx, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := l.Wait(cctx, chanB); !errors.Is(err, context.Canceled) {
-		t.Errorf("cancelled Wait = %v, want context.Canceled", err)
 	}
 }
 
@@ -421,7 +365,7 @@ func (s *syncBuffer) records(t *testing.T) []gateway.SinkRecord {
 func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 	e := newEnv(t, storetest.Owners()[0])
 	enqueueOut(t, e, tenantA, chanA, 6)
-	enqueueOut(t, e, tenantB, chanB, 2)
+	enqueueOut(t, e, tenantB, chanB, 2) // queued behind all of A's
 	sink := &syncBuffer{}
 	out := gateway.NewOutbound(sink, gateway.NewRateLimiter(3, gateway.RealClock), gateway.RealClock)
 	c, err := queue.NewConsumer(e.pool, queue.Config{Worker: "gw-test", Poll: 20 * time.Millisecond, Logger: quiet})
@@ -458,8 +402,10 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 			t.Errorf("account A sends %d and %d are %s apart: over 3/s", i-3, i, d)
 		}
 	}
-	// Account B has its own budget: with A's 6 at 3/s, all 8 sends fit in about
-	// one second (a shared budget would need over two).
+	// Account B has its own budget and is not held up behind A's throttled
+	// backlog: both B sends go out before A's last (a shared budget, or a
+	// consumer blocked on A, would put them after), and all 8 fit in about one
+	// second.
 	first, last := recs[0].SentAt, recs[0].SentAt
 	for _, r := range recs {
 		if r.SentAt.Before(first) {
@@ -467,6 +413,11 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 		}
 		if r.SentAt.After(last) {
 			last = r.SentAt
+		}
+	}
+	for _, b := range byAccount[chanB] {
+		if !b.Before(a[len(a)-1]) {
+			t.Errorf("account B sent at %s, after A's last send %s: held up behind A", b, a[len(a)-1])
 		}
 	}
 	if span := last.Sub(first); span >= 1800*time.Millisecond {
