@@ -926,7 +926,10 @@ func TestMigration0003BackfillsRunningJobs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close(ctx)
-			f, _ := store.ParseFixture(fixtures.CatalogSeed)
+			f, err := store.ParseFixture(fixtures.CatalogSeed)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Seed(ctx, conn, f); err != nil {
 				t.Fatal(err)
 			}
@@ -935,7 +938,8 @@ func TestMigration0003BackfillsRunningJobs(t *testing.T) {
 					return err
 				}
 				_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts)
-					VALUES ($1, 'work', 'running', 'old-worker', now() - interval '1 minute', 1)`, tenantA)
+					VALUES ($1, 'work', 'running', 'old-worker', now() - interval '10 minutes', 1),
+					       ($1, 'work', 'running', 'busy-worker', now() - interval '1 minute', 1)`, tenantA)
 				return err
 			}); err != nil {
 				t.Fatal(err)
@@ -950,7 +954,7 @@ func TestMigration0003BackfillsRunningJobs(t *testing.T) {
 			}
 			defer pool.Close()
 			if err := pool.QueryRow(ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'new-worker', 10, '1 minute')`).Scan(&claimed); err != nil || claimed != 1 {
-				t.Fatalf("backfilled running job not reclaimable: claimed=%d err=%v", claimed, err)
+				t.Fatalf("backfill: claimed=%d err=%v, want exactly the 10-minute-old job (the 1-minute-old one is within its 5-minute grace)", claimed, err)
 			}
 		})
 	}

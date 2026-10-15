@@ -49,13 +49,14 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_status_check
 -- expiry is judged by the lease the holder took — never by a reclaimer's own,
 -- possibly shorter, lease.
 ALTER TABLE jobs ADD COLUMN lease_until timestamptz;
--- Backfill: a job already running (claimed under 0002 semantics) gets a lease
--- that has expired, so the next claim reclaims it. A data migration run by a
+-- Backfill: a job already running (claimed under 0002 semantics) gets a lease of
+-- five minutes past its lock, so a consumer still working on it during a rolling
+-- deploy is not raced; after that, the next claim reclaims it. A data migration run by a
 -- non-superuser owner is bound by FORCE RLS (and has no tenant set), so it would
 -- silently update nothing: lift FORCE for this transaction only — the migration
 -- is atomic, so FORCE is never off outside it.
 ALTER TABLE jobs NO FORCE ROW LEVEL SECURITY;
-UPDATE jobs SET lease_until = coalesce(locked_at, now()) WHERE status = 'running';
+UPDATE jobs SET lease_until = coalesce(locked_at, now()) + interval '5 minutes' WHERE status = 'running';
 ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
 ALTER TABLE jobs ADD CONSTRAINT jobs_running_has_lease
     CHECK (status <> 'running' OR lease_until IS NOT NULL);
