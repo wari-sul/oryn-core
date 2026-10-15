@@ -2,7 +2,7 @@
 
 Multi-tenant AI sales & support agent platform for social-commerce merchants — Bangladesh pilot, Facebook Messenger first.
 
-**Status: pre-build.** The spec set is complete and audited; Sprint 1 (vertical spine + simulator) is planned and ready to execute.
+**Status: Sprint 1 in progress (T1–T2 landed).** The spec set is complete and audited.
 
 ## Start here
 
@@ -15,14 +15,14 @@ Multi-tenant AI sales & support agent platform for social-commerce merchants —
 
 ## Run locally
 
-**Prerequisites:** Go (version pinned in `go.mod`), Docker with the compose plugin, `make`.
+**Prerequisites:** Go (version pinned in `go.mod`), Docker with the compose plugin, `make`. The `DATABASE_URL` user must be able to **create databases and roles** (`CREATEDB` + `CREATEROLE`; the compose superuser is): integration tests create a throwaway database per test, and also provision a non-superuser owner role to prove the production access model.
 
 ```sh
 cp .env.example .env   # optional: without it the Makefile falls back to the same DSN
 make up                # start postgres:16 + redis:7, wait until healthy
 make migrate           # apply migrations (idempotent)
 make seed              # load fixtures/catalog_seed.json: 2 tenants + catalog (idempotent)
-make test              # go vet + go test — needs Postgres up; must be green before any commit
+make test              # go vet + go test -count=1 — needs Postgres up; must be green before any commit
 make down              # stop the services (data persists in the pgdata volume)
 ```
 

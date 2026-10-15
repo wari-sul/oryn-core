@@ -4,7 +4,7 @@
 
 ## What this repo is
 
-**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **pre-build**. The spec set in `docs/` is complete and audited; Sprint 1 (vertical spine + simulator) is planned and ready to execute. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
+**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 in progress (T1–T2 landed)**. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
 
 > **Predecessors (obsolete — do not use):** `wari-sul/orphis-ai-agent` and `wari-sul/orphis-web` are an abandoned, unfinished first attempt (deprecated Oct 2026). This project is a **fresh build** — never extend, import, or copy from the predecessor repos. Reference them only if the human explicitly asks for a historical comparison.
 
@@ -32,7 +32,7 @@
 - **Non-goals** (`BUILD-PLAN.md` §2): no UI, no real channel integrations, no auth beyond a static token, no credits/billing, no ASR — do not build them.
 - **Dumb pipes:** the gateway contains no domain logic and no LLM calls.
 - **The state machine owns commerce state;** the LLM never decides order state; stock/price/order facts may come only from tool results.
-- **Every query is tenant-scoped** (`tenant_id`, RLS enabled). No exceptions.
+- **Every query is tenant-scoped:** it runs under `store.WithTenant` (RLS) and names its `tenant_id` explicitly. The only cross-tenant path is the named SECURITY DEFINER functions of `BUILD-PLAN.md` §6.
 - **One task = one commit**, message format `T<id>: <summary>`. No drive-by refactors. No new dependencies without listing them in the PR note.
 - **Before any `git push`**: run `git log --oneline origin/main..HEAD` and confirm every listed commit is yours and intended for origin. This working tree is shared with other agent sessions — another agent's unpushed commit will ride along with your push. If the list contains anything unexpected, **stop and ask**.
 - **When ambiguous: stop and ask.** Never invent; log the question in the PR note.
@@ -42,6 +42,8 @@
 ```
 make up          # start postgres + redis (docker compose)
 make migrate     # apply migrations
+make seed        # load the 2-tenant catalog fixture (idempotent)
+make sqlc        # regenerate internal/store/db (committed; CI checks drift)
 make test        # all tests — must be green before any commit
 make simulate    # 300-customer flash-sale simulation → artifacts/report.json
 make burst       # stock-race test (must pass: exactly 20 of 100 commits)

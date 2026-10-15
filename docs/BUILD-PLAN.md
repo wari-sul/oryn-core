@@ -1,6 +1,7 @@
 # BUILD-PLAN — Sprint 1: Vertical Spine + Simulator
 
-> v1.1 · Oct 2026 · Companion to `CONCEPT.md` (v0.4), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit).
+> v1.2 · Oct 2026 · Companion to `CONCEPT.md` (v0.4), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit, §13–§14 T2 audits).
+> Changelog: **v1.2** — retro-bump for the unversioned access-model edits in `0d0c510` and `d520257`, plus R1 (AUDIT §13/§14): §4.6 rule wording, §5 tool count + Makefile targets, §6 constraints back-documented and access model updated, T2 acceptance "0 rows", §7.2 tool-name mapping, §11 `ADMIN_TOKEN`.
 > **This document is written to be executed by AI coding agents under 1 human reviewer.** Task cards are independent units of work with explicit acceptance tests. Frozen interfaces may not be changed without human approval.
 > Target: **1–2 focused human-days** (agents generate; human reviews invariants + runs acceptance). Realistic elapsed: 2–3 days (see AUDIT §11).
 
@@ -43,7 +44,7 @@ All commands run from repo root, `make test` green:
 3. **Tests are the deliverable, not the afterthought.** Every task ships with its acceptance test; `make test` must stay green.
 4. **Dumb pipes rule**: the gateway contains NO domain logic, NO LLM calls.
 5. **State machine owns commerce state**; the LLM never decides order state. Facts (stock/price/order) may only come from tool results.
-6. **Everything tenant-scoped** (`tenant_id` in every query, RLS enabled). No exceptions.
+6. **Everything tenant-scoped**: every query runs under `store.WithTenant` (RLS), and queries also name their `tenant_id` explicitly; the only cross-tenant path is the named SECURITY DEFINER functions of §6.
 7. **Sequential dispatch**: agents work one task at a time (single-writer to the repo). Parallelism only via human splitting docs/tests.
 8. If ambiguous: **ask the human**, do not invent. Log the question in the PR note.
 
@@ -62,7 +63,7 @@ orhis-agent-v2-backend/     # repo root (= working directory)
 │  ├─ orchestrator/          # state machine, per-conversation serialization, debounce
 │  ├─ agent/                 # runtime loop, guardrails
 │  │  └─ providers/          # fake/ (default), deepseek/ (flag: live smoke)
-│  ├─ tools/                 # tool registry + 4 sprint tools
+│  ├─ tools/                 # tool registry + 5 sprint tools (§7.2)
 │  ├─ gateway/               # channel adapters: mock/ first; hmac, dedupe, throttle
 │  ├─ sim/                   # scenarios, personas, driver, metrics, transcripts
 │  └─ obs/                   # slog setup (tenant_id, conversation_id fields), metrics registry
@@ -71,7 +72,7 @@ orhis-agent-v2-backend/     # repo root (= working directory)
 ├─ artifacts/                # gitignored: transcripts/, report.json
 ├─ docs/                     # this doc set (CONCEPT, AUDIT, BUILD-PLAN, COMPETITORS, FRONTEND)
 ├─ docker-compose.yml        # postgres:16, redis:7
-├─ Makefile                  # up/down/migrate/test/run-*/simulate/burst/smoke-live
+├─ Makefile                  # up/down/migrate/seed/sqlc/test/run-*/simulate/burst/smoke-live
 └─ .env.example
 ```
 
@@ -85,23 +86,25 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 | channel_accounts | id pk, channel ('mock'), external_id, secret_ref | unique(channel, external_id) |
 | tenant_settings | tenant_id pk, config jsonb, version int | |
 | customers | id pk, channel_account_id, external_id, display_name | unique(tenant_id, channel_account_id, external_id) |
-| conversations | id pk, customer_id, state_name text, state jsonb, version int, last_msg_at | |
+| conversations | id pk, customer_id, state_name text, state jsonb, version int, last_msg_at | state_name CHECK (the 15 §7.3 names) |
 | messages | id pk, conversation_id, direction(in/out), channel_msg_id, content_type, text, media_ref | unique(channel_account_id, channel_msg_id) — **dedupe** |
 | jobs | id bigserial pk, kind, payload jsonb, dedupe_key text, run_at, status, attempts, locked_by, locked_at | unique(dedupe_key); idx(status, run_at) |
 | products | id pk, title, description, specs jsonb | |
-| variants | id pk, product_id, sku, attrs jsonb, price numeric, sale_price, sale_window tstzrange | unique(tenant_id, sku) |
+| variants | id pk, product_id, sku, attrs jsonb, price numeric, sale_price, sale_window tstzrange | unique(tenant_id, sku); price >= 0, sale_price >= 0 |
 | stock_levels | variant_id pk, qty int | check(qty >= 0) — **the invariant** |
 | stock_movements | id pk, variant_id, delta int, reason, ref_id | append-only |
-| orders | id pk, order_no, customer_id, conversation_id, fulfillment_state, payment_state, payment_method, totals jsonb, address jsonb, phone, idempotency_key | unique(tenant_id, idempotency_key) |
-| order_items | order_id, variant_id, qty, unit_price | |
-| payment_verifications | id pk, order_id, txn_id, amount, proof_ref, status(pending/confirmed/rejected) | |
+| orders | id pk, order_no, customer_id, conversation_id, fulfillment_state, payment_state, payment_method, totals jsonb, address jsonb, phone, idempotency_key | unique(tenant_id, idempotency_key); unique(tenant_id, order_no); fulfillment_state / payment_state CHECK (CONCEPT §4.3 tracks) |
+| order_items | order_id, variant_id, qty, unit_price | pk(order_id, variant_id); qty > 0; unit_price >= 0 |
+| payment_verifications | id pk, order_id, txn_id, amount, proof_ref, status(pending/confirmed/rejected) | amount >= 0 |
 | pending_news | id pk, customer_id, channel_account_id, kind, payload jsonb, status(armed/delivered) | P0-2 safeguard stub |
 
 **Access model (decided, T2):**
 - The compose DSN user is a superuser → it bypasses RLS entirely. Therefore: migration 0001 creates a **`NOLOGIN NOBYPASSRLS` role `orphis_app`** with table/sequence grants plus `ALTER DEFAULT PRIVILEGES` (so future tables/sequences are covered); the app pool does **`SET ROLE orphis_app` on connect**. `make migrate` / `make seed` (admin ops) connect as the owner without the role switch — seeding tenant bootstrap rows needs owner rights.
+- `orphis_app` creation is race-safe (concurrent first migrations on a fresh cluster) and its attributes are enforced on a pre-existing role (`NOLOGIN NOSUPERUSER NOBYPASSRLS`, altered only when wrong). In the production model a DBA pre-creates `orphis_app`; the non-superuser owner needs no CREATEROLE.
+- `store.WithTenant` sets `app.tenant_id` **and** re-asserts `role = orphis_app` transaction-locally (one round trip) — a second layer on top of the connect-time `SET ROLE`. sqlc queries also carry an explicit `tenant_id` predicate (defence in depth on connections that bypass RLS). Ops: never front the app pool with a pooler whose reset query is `DISCARD ALL` (it resets the session role; only the per-transaction re-assertion would remain).
 - RLS policies use the **nullif form**: `tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid` — unset setting yields 0 rows (the literal cast form errors instead).
 - Parent tables expose `unique(tenant_id, id)`; children use composite FKs — cross-tenant links are impossible even for the owner.
-- **Cross-tenant system access** (queue claim, channel-account resolution; T3/T4) only via narrow **SECURITY DEFINER** functions owned by the owner role, `search_path` pinned, EXECUTE granted only to `orphis_app`; after they return a `tenant_id`, all work runs under `WithTenant`. No **tenant** table is RLS-exempt; infrastructure metadata (`goose_db_version`) is owner-only with no grants to `orphis_app` — a documented carve-out, not tenant data.
+- **Cross-tenant system access** (queue claim, channel-account resolution; T3/T4) only via narrow **SECURITY DEFINER** functions owned by the owner role, `search_path` pinned, EXECUTE granted only to `orphis_app`; after they return a `tenant_id`, all work runs under `WithTenant`. No **tenant** table is RLS-exempt; infrastructure metadata (`goose_db_version`) is owner-only — a documented carve-out, not tenant data. 0001 **explicitly revokes** it (and its sequence) from `orphis_app`: goose creates that table before 0001's `ALTER DEFAULT PRIVILEGES`, so today it gets no grants only by ordering; the revoke makes the carve-out independent of that.
 - Command homes (decided): `make migrate` → `go run ./cmd/core migrate`; `make seed` → `go run ./cmd/sim seed` (fixtures never ship in deployed binaries).
 - Open item: production should use a non-superuser login role — a session that authenticates as superuser can always `RESET ROLE`. If the prod owner is itself non-superuser, it also needs `GRANT orphis_app TO <owner>` so the pool can `SET ROLE`.
 
@@ -134,6 +137,8 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 | `order_commit` | `{idempotency_key, conversation_id, variant_id, qty, contact, payment_method, price_snapshot}` | `{order_id, order_no, fulfillment_state, receipt_json}` | atomic decrement (§8.2 CONCEPT); price from snapshot, never from LLM text |
 | `escalate` | `{reason, summary}` | `{ok}` | stub: sets conversation state |
 
+Naming: tool names are snake_case because function-calling APIs do not allow `.` in names. Mapping from CONCEPT §9: `catalog.lookup` → `catalog_lookup` · `stock.check` → `stock_check` · `checkout.collect` → `checkout_collect` · `order.create` → `order_commit` · `human.escalate` → `escalate`. The other CONCEPT §9 tools are not in the sprint.
+
 ### 7.3 Conversation state machine — `internal/orchestrator` (FROZEN names)
 
 `new → greeting → product_lookup → variant_select → availability → checkout_collect → payment_route → awaiting_verification → order_committed → confirmed`
@@ -153,7 +158,7 @@ Acceptance: `make up` works from a clean clone; `make test` passes (may be trivi
 
 **T2 · Schema + RLS + sqlc** — [M]
 Deliverable: migrations §6; RLS policies; sqlc config + generated store; `store.WithTenant(ctx, tx, tenantID)` helper; seeds (2 tenants, catalog fixture).
-Acceptance: `make migrate` idempotent; RLS test: query without tenant set returns 0 rows / errors.
+Acceptance: `make migrate` idempotent; RLS test: query without tenant set returns 0 rows.
 
 **T3 · Job queue module** — [M]
 Deliverable: `internal/queue` — `Enqueue(tx, kind, payload, dedupeKey, runAt)`, `Consume(ctx, kind, handler)` with SKIP LOCKED, heartbeat, retry/backoff, dead-letter after N attempts.
@@ -220,4 +225,4 @@ Deliverable: README (run book) + `make demo` = burst + simulate + print report h
 
 ## 11. Env
 
-`.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`.
+`.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`, `ADMIN_TOKEN` (the single static admin token for simulator endpoints, §2).
