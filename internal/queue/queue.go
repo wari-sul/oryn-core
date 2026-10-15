@@ -69,7 +69,9 @@ func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload json.RawMessag
 type Config struct {
 	Worker string // identifies the consumer in locked_by (required)
 	// BatchSize is jobs claimed per round trip; default 1. Claimed jobs run one
-	// after another, so larger batches only pay off for fast handlers.
+	// after another and stay leased (heartbeated) until their turn, so a slow
+	// handler delays the rest of its batch — use larger batches only for fast,
+	// bounded handlers.
 	BatchSize int
 	Lease     time.Duration // claim validity without a heartbeat; default 30s, minimum MinLease
 	Poll      time.Duration // idle wait between empty claims; default 200ms
@@ -174,6 +176,9 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 			// Shutting down: hand back the jobs not started yet, without burning
 			// an attempt on them. (A job interrupted mid-handler keeps its claim
 			// and is reclaimed after the lease.)
+			for _, r := range jobs[i:] {
+				hb.done(r.ID)
+			}
 			c.release(jobs[i:])
 			break
 		}
@@ -218,7 +223,9 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case errors.Is(err, ErrLeaseLost):
 		log.Warn("queue: lease lost; effects rolled back")
 	case ctx.Err() != nil:
-		// Shutting down mid-job: leave the claim to expire and be reclaimed.
+		// Shutting down mid-job: the handler's transaction rolled back, so the job
+		// is untouched — hand it back now instead of waiting out the lease.
+		c.release([]Job{j})
 	default:
 		c.fail(ctx, j, log, err)
 	}
@@ -300,8 +307,9 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	}
 }
 
-// forEachTenant runs fn once per tenant of jobs, each in its own WithTenant
-// transaction with its own timeout, so one slow tenant cannot starve the rest.
+// forEachTenant runs fn once per tenant of jobs, concurrently, each in its own
+// WithTenant transaction with its own timeout, so one slow tenant cannot delay
+// the rest.
 func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.Duration, fn func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, attempts []int32) error) map[uuid.UUID]error {
 	type claims struct {
 		ids      []int64
@@ -317,20 +325,31 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 		cl.ids = append(cl.ids, j.ID)
 		cl.attempts = append(cl.attempts, j.Attempts)
 	}
-	errs := map[uuid.UUID]error{}
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		errs = map[uuid.UUID]error{}
+	)
 	for tenant, cl := range byTenant {
-		tctx, cancel := context.WithTimeout(ctx, timeout)
-		err := pgx.BeginFunc(tctx, c.pool, func(tx pgx.Tx) error {
-			if err := store.WithTenant(tctx, tx, tenant); err != nil {
-				return err
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			err := pgx.BeginFunc(tctx, c.pool, func(tx pgx.Tx) error {
+				if err := store.WithTenant(tctx, tx, tenant); err != nil {
+					return err
+				}
+				return fn(tctx, db.New(tx), tenant, cl.ids, cl.attempts)
+			})
+			if err != nil {
+				mu.Lock()
+				errs[tenant] = err
+				mu.Unlock()
 			}
-			return fn(tctx, db.New(tx), tenant, cl.ids, cl.attempts)
-		})
-		cancel()
-		if err != nil {
-			errs[tenant] = err
-		}
+		}()
 	}
+	wg.Wait()
 	return errs
 }
 

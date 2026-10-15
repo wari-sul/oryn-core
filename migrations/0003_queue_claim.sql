@@ -90,15 +90,29 @@ BEGIN
         RAISE EXCEPTION 'orphis_claim_jobs: worker is required' USING ERRCODE = '22023';
     END IF;
     RETURN QUERY
-    WITH picked AS (
-        SELECT j.id
-        FROM public.jobs j
-        WHERE j.kind = p_kind
-          AND ((j.status = 'queued' AND j.run_at <= now())
-               OR (j.status = 'running' AND j.lease_until < now()))
-        ORDER BY j.run_at, j.id
+    -- Two locking branches, each an ordered index range on (kind, status,
+    -- run_at), so the cost does not grow with the backlog. (FOR UPDATE is not
+    -- allowed under UNION, hence separate CTEs.) A branch may lock up to n rows
+    -- the final LIMIT does not use; those locks end with this transaction.
+    WITH due_queued AS (
+        SELECT q.id, q.run_at
+        FROM public.jobs q
+        WHERE q.kind = p_kind AND q.status = 'queued' AND q.run_at <= now()
+        ORDER BY q.run_at, q.id
         LIMIT least(greatest(p_max_jobs, 1), 1000)
-        FOR UPDATE OF j SKIP LOCKED
+        FOR UPDATE SKIP LOCKED
+    ), due_expired AS (
+        SELECT r.id, r.run_at
+        FROM public.jobs r
+        WHERE r.kind = p_kind AND r.status = 'running' AND r.lease_until < now()
+        ORDER BY r.run_at, r.id
+        LIMIT least(greatest(p_max_jobs, 1), 1000)
+        FOR UPDATE SKIP LOCKED
+    ), picked AS (
+        SELECT d.id
+        FROM (SELECT * FROM due_queued UNION ALL SELECT * FROM due_expired) d
+        ORDER BY d.run_at, d.id
+        LIMIT least(greatest(p_max_jobs, 1), 1000)
     )
     UPDATE public.jobs j
     SET status = 'running', locked_by = p_worker, locked_at = now(),

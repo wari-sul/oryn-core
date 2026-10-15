@@ -990,3 +990,16 @@ func TestMigration0003Down(t *testing.T) {
 		}
 	})
 }
+
+func TestMigrateToIsANoOpAtTheCurrentVersion(t *testing.T) {
+	d := storetest.NewDBAt(t, storetest.SuperuserOwner, 0) // empty: MigrateTo(0) on a fresh database
+	if err := store.MigrateTo(context.Background(), d.OwnerURL, 0); err != nil {
+		t.Fatalf("MigrateTo(0) on an empty database: %v", err)
+	}
+	if err := store.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+		t.Fatalf("MigrateTo(current): %v", err)
+	}
+}

@@ -92,9 +92,12 @@ func MigrateTo(ctx context.Context, databaseURL string, version int64) error {
 	if err != nil {
 		return err
 	}
-	if version >= current {
+	switch {
+	case version == current:
+		return nil
+	case version > current:
 		_, err = p.UpTo(ctx, version)
-	} else {
+	default:
 		_, err = p.DownTo(ctx, version)
 	}
 	return err

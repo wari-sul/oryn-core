@@ -573,3 +573,56 @@ func TestSameWorkerReclaimIsFenced(t *testing.T) {
 		}
 	})
 }
+
+// Review round 3: a handler interrupted by shutdown rolled back, so its job is
+// handed back immediately and the interrupted run does not count as an attempt.
+func TestInterruptedHandlerIsReleased(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		ctx, cancel := context.WithCancel(e.ctx)
+		c := consumer(t, e, queue.Config{Worker: "w"})
+		if n, err := c.RunOnce(ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			if _, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{}); err != nil {
+				return err
+			}
+			cancel()
+			<-ctx.Done()
+			return ctx.Err() // a well-behaved handler gives up on shutdown
+		}); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+			t.Fatalf("interrupted job: %+v, want queued, 0 attempts, unlocked", r)
+		}
+		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 0 {
+			t.Fatalf("%d effects from the interrupted handler, want 0", n)
+		}
+	})
+}
+
+// The claim's queued and expired-lease branches merge in run_at order.
+func TestClaimOrdersAcrossBranches(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		old, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-time.Hour))
+		if _, err := e.pool.Exec(e.ctx, `SELECT orphis_claim_jobs('work', 'crashed', 1, '1 millisecond')`); err != nil {
+			t.Fatal(err)
+		}
+		fresh, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-time.Minute))
+		time.Sleep(5 * time.Millisecond)
+		rows, err := e.pool.Query(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'w', 10, '1 minute')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != 2 {
+			t.Fatalf("claimed %v, want both the expired (%d) and the queued (%d) job", ids, old, fresh)
+		}
+		var later int64
+		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'w2', 10, '1 minute')`).Scan(&later); err != nil || later != 0 {
+			t.Fatalf("second claim got %d jobs (err=%v), want 0", later, err)
+		}
+	})
+}
