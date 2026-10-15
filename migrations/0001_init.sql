@@ -16,6 +16,10 @@
 -- per-database and cannot serialize it): 42710 if the role is already committed,
 -- 23505 if a competing migration commits while this one waits on pg_authid.
 --
+-- The existence check comes first because CREATE ROLE checks the CREATEROLE
+-- privilege before existence: in the production model a DBA pre-creates the role
+-- and the (non-superuser) owner has no CREATEROLE.
+--
 -- An existing role must still carry the fence attributes. ALTER only when one is
 -- wrong: an unconditional ALTER re-races ("tuple concurrently updated") and is
 -- refused for a non-superuser owner. If a wrong attribute cannot be fixed by the
@@ -23,11 +27,13 @@
 -- +goose StatementBegin
 DO $$
 BEGIN
-    BEGIN
-        CREATE ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    EXCEPTION WHEN duplicate_object OR unique_violation THEN
-        NULL;
-    END;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_app') THEN
+        BEGIN
+            CREATE ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            NULL;
+        END;
+    END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_app'
                AND (rolcanlogin OR rolsuper OR rolbypassrls)) THEN
         ALTER ROLE orphis_app NOLOGIN NOSUPERUSER NOBYPASSRLS;

@@ -2,7 +2,12 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -10,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
@@ -23,9 +29,12 @@ var (
 	prodA   = uuid.MustParse("a0000000-0000-4000-8000-000000000d01")
 	prodB   = uuid.MustParse("b0000000-0000-4000-8000-000000000d01")
 	varA    = uuid.MustParse("a0000000-0000-4000-8000-000000000e01")
+	varB    = uuid.MustParse("b0000000-0000-4000-8000-000000000e01")
 )
 
-// tenantTables is every tenant-scoped table (§6). All must fail closed.
+// tenantTables is every tenant-scoped table (§6). TestEveryTableIsUnderRLS
+// requires the catalog to match this list exactly, and populate must give every
+// entry rows for both tenants — a new table forces both to be updated.
 var tenantTables = []string{
 	"tenants", "channel_accounts", "tenant_settings", "customers", "conversations",
 	"messages", "jobs", "products", "variants", "stock_levels", "stock_movements",
@@ -39,512 +48,772 @@ var frozenStates = []string{
 	"sold_out", "waitlist_offer", "closed_soldout", "escalated", "closed_timeout",
 }
 
-// setup returns a fresh migrated + seeded database: owner conn and app pool.
-func setup(t *testing.T) (context.Context, *pgx.Conn, *pgxpool.Pool) {
+// tenantCol is the column a table's policy compares with app.tenant_id.
+func tenantCol(table string) string {
+	if table == "tenants" {
+		return "id"
+	}
+	return "tenant_id"
+}
+
+// policyExpr is the exact policy expression Postgres stores for the nullif form.
+func policyExpr(col string) string {
+	return "(" + col + " = (NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::uuid)"
+}
+
+type env struct {
+	ctx   context.Context
+	db    storetest.DB
+	owner *pgx.Conn     // database owner, no role switch (migrate/seed identity)
+	admin *pgx.Conn     // DATABASE_URL user on the same database (superuser: bypasses RLS)
+	pool  *pgxpool.Pool // app pool: SET ROLE orphis_app on connect
+}
+
+// newEnv returns a fresh migrated + seeded database for one owner model.
+func newEnv(t *testing.T, owner storetest.Owner) env {
 	t.Helper()
 	ctx := context.Background()
-	dsn := storetest.NewDB(t)
-
-	owner, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { owner.Close(context.Background()) })
-	f, err := store.LoadFixture("../../fixtures/catalog_seed.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Seed(ctx, owner, f); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	pool, err := store.NewPool(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return ctx, owner, pool
-}
-
-// inTenant runs fn in an app-role transaction scoped to tenant, then rolls back.
-func inTenant(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, fn func(pgx.Tx) error) error {
-	t.Helper()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if err := store.WithTenant(ctx, tx, tenant); err != nil {
-		t.Fatal(err)
-	}
-	return fn(tx)
-}
-
-func count(t *testing.T, ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, table string) int {
-	t.Helper()
-	var n int
-	if err := q.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil {
-		t.Fatalf("count %s: %v", table, err)
-	}
-	return n
-}
-
-func pgCode(err error) string {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
-		return pe.Code
-	}
-	return ""
-}
-
-// schemaSnapshot captures columns, constraints, indexes, policies, RLS flags and grants.
-func schemaSnapshot(t *testing.T, ctx context.Context, conn *pgx.Conn) string {
-	t.Helper()
-	var s string
-	err := conn.QueryRow(ctx, `
-		SELECT concat_ws(E'\n',
-		  (SELECT string_agg(table_name||'.'||column_name||':'||data_type||':'||is_nullable||':'||coalesce(column_default,''), ',' ORDER BY table_name, column_name)
-		     FROM information_schema.columns WHERE table_schema = 'public'),
-		  (SELECT string_agg(conrelid::regclass||'.'||conname||':'||pg_get_constraintdef(oid), ',' ORDER BY 1)
-		     FROM pg_constraint WHERE connamespace = 'public'::regnamespace),
-		  (SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname = 'public'),
-		  (SELECT string_agg(tablename||'.'||policyname||':'||coalesce(qual,'')||':'||coalesce(with_check,''), ',' ORDER BY 1)
-		     FROM pg_policies WHERE schemaname = 'public'),
-		  (SELECT string_agg(relname||':'||relrowsecurity||relforcerowsecurity||':'||coalesce(relacl::text,''), ',' ORDER BY relname)
-		     FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','S')),
-		  (SELECT count(*)::text FROM goose_db_version))`).Scan(&s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func TestMigrateIsIdempotent(t *testing.T) {
-	ctx := context.Background()
-	dsn := storetest.NewDB(t) // first run
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
-
-	before := schemaSnapshot(t, ctx, conn)
-	results, err := store.Migrate(ctx, dsn) // second run
-	if err != nil {
-		t.Fatalf("second migrate: %v", err)
-	}
-	if len(results) != 0 {
-		t.Fatalf("second migrate applied %d migrations, want 0", len(results))
-	}
-	if after := schemaSnapshot(t, ctx, conn); after != before {
-		t.Fatalf("schema changed on re-run:\nbefore: %s\nafter:  %s", before, after)
-	}
-}
-
-func TestAppPoolIsFenced(t *testing.T) {
-	ctx, _, pool := setup(t)
-	var current, session string
-	var super, bypass bool
-	err := pool.QueryRow(ctx, `
-		SELECT current_user, session_user, r.rolsuper, r.rolbypassrls
-		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&current, &session, &super, &bypass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current != store.AppRole || super || bypass {
-		t.Fatalf("app pool runs as %q (super=%v bypassrls=%v), want %s/false/false", current, super, bypass, store.AppRole)
-	}
-	t.Logf("session_user=%s current_user=%s rolsuper=%v rolbypassrls=%v", session, current, super, bypass)
-}
-
-func TestRLSFailsClosedWithoutTenant(t *testing.T) {
-	ctx, owner, pool := setup(t)
-
-	// Sanity: the seed is really there (owner is a superuser here and bypasses RLS).
-	if n := count(t, ctx, owner, "products"); n != 4 {
-		t.Fatalf("owner sees %d products, want 4", n)
-	}
-	for _, table := range tenantTables {
-		if n := count(t, ctx, pool, table); n != 0 {
-			t.Errorf("%s: %d rows visible with no tenant set, want 0", table, n)
-		}
-	}
-	_, err := pool.Exec(ctx, `INSERT INTO products (tenant_id, title) VALUES ($1, 'x')`, tenantA)
-	if code := pgCode(err); code != "42501" { // insufficient_privilege: RLS WITH CHECK
-		t.Errorf("insert without tenant: err=%v (code %q), want RLS violation 42501", err, code)
-	}
-
-	// The setting is transaction-local: after commit, the same connection is closed again.
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Release()
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.WithTenant(ctx, tx, tenantA); err != nil {
-		t.Fatal(err)
-	}
-	if n := count(t, ctx, tx, "products"); n != 2 {
-		t.Fatalf("tenant A sees %d products in tx, want 2", n)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if n := count(t, ctx, conn, "products"); n != 0 {
-		t.Fatalf("after commit the same connection sees %d products, want 0", n)
-	}
-}
-
-func TestWithTenantRejectsNilTenant(t *testing.T) {
-	ctx, _, pool := setup(t)
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if err := store.WithTenant(ctx, tx, uuid.Nil); err == nil {
-		t.Fatal("WithTenant(uuid.Nil) succeeded, want error")
-	}
-}
-
-func TestTenantIsolation(t *testing.T) {
-	ctx, _, pool := setup(t)
-
-	// Tenant B writes a customer, conversation, order and job through the app role.
-	var orderB uuid.UUID
-	if err := inTenantCommit(t, ctx, pool, tenantB, func(tx pgx.Tx) error {
-		var cust, conv uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
-			VALUES ($1, $2, 'psid-b-1') RETURNING id`, tenantB, chanB).Scan(&cust); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO conversations (tenant_id, customer_id)
-			VALUES ($1, $2) RETURNING id`, tenantB, cust).Scan(&conv); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, conversation_id,
-			fulfillment_state, payment_state, payment_method, phone, idempotency_key)
-			VALUES ($1, 'B-0001', $2, $3, 'processing', 'awaiting_payment', 'cod', '01712345678', 'idem-b-1')
-			RETURNING id`, tenantB, cust, conv).Scan(&orderB); err != nil {
-			return err
-		}
-		// jobs.id is bigserial: this also proves default sequence privileges for the app role.
-		_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'test', 'iso:b:1')`, tenantB)
-		return err
-	}); err != nil {
-		t.Fatalf("tenant B writes: %v", err)
-	}
-
-	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		q := db.New(tx)
-		products, err := q.ListProducts(ctx, tenantA)
+	d := storetest.NewDB(t, owner)
+	connect := func(url string) *pgx.Conn {
+		c, err := pgx.Connect(ctx, url)
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		for _, p := range products {
-			if p.TenantID != tenantA {
-				t.Errorf("tenant A sees product %s of tenant %s", p.Title, p.TenantID)
-			}
-		}
-		if len(products) != 2 {
-			t.Errorf("tenant A sees %d products, want 2", len(products))
-		}
-		// Same SKU string exists in both tenants: A must get its own row.
-		v, err := q.GetVariantBySKU(ctx, db.GetVariantBySKUParams{TenantID: tenantA, Sku: "TEE-BLK-M"})
-		if err != nil {
-			return err
-		}
-		if v.TenantID != tenantA {
-			t.Errorf("GetVariantBySKU returned tenant %s's variant", v.TenantID)
-		}
-		if _, err := q.GetTenant(ctx, tenantB); !errors.Is(err, pgx.ErrNoRows) {
-			t.Errorf("tenant A reading tenant B: err=%v, want no rows", err)
-		}
-		for _, table := range []string{"orders", "customers", "conversations", "jobs"} {
-			if n := count(t, ctx, tx, table); n != 0 {
-				t.Errorf("tenant A sees %d of tenant B's %s", n, table)
-			}
-		}
-		var stockB int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM stock_levels WHERE tenant_id = $1`, tenantB).Scan(&stockB); err != nil {
-			return err
-		}
-		if stockB != 0 {
-			t.Errorf("tenant A sees %d of tenant B's stock rows", stockB)
-		}
-		tag, err := tx.Exec(ctx, `UPDATE orders SET payment_state = 'hijacked' WHERE id = $1`, orderB)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 0 {
-			t.Errorf("tenant A updated tenant B's order")
-		}
-		return nil
-	})
+		t.Cleanup(func() { c.Close(context.Background()) })
+		return c
+	}
+	e := env{ctx: ctx, db: d, owner: connect(d.OwnerURL), admin: connect(d.AdminURL)}
+	f, err := store.ParseFixture(fixtures.CatalogSeed)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Writing a row stamped with another tenant's id is rejected by WITH CHECK.
-	err = inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO products (tenant_id, title) VALUES ($1, 'smuggled')`, tenantB)
-		return err
-	})
-	if pgCode(err) != "42501" {
-		t.Errorf("tenant A inserting tenant B row: err=%v, want RLS violation 42501", err)
+	if err := store.Seed(ctx, e.owner, f); err != nil {
+		t.Fatalf("seed as %s: %v", d.OwnerUser, err)
 	}
-	err = inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE products SET tenant_id = $1 WHERE id = $2`, tenantB, prodA)
-		return err
-	})
-	if pgCode(err) != "42501" {
-		t.Errorf("tenant A moving its row to tenant B: err=%v, want RLS violation 42501", err)
+	e.pool, err = store.NewPool(ctx, d.OwnerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.pool.Close)
+	return e
+}
+
+// eachOwner runs fn once per owner model (superuser dev/CI, non-superuser prod).
+func eachOwner(t *testing.T, fn func(t *testing.T, e env)) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) { fn(t, newEnv(t, o)) })
 	}
 }
 
-func inTenantCommit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, fn func(pgx.Tx) error) error {
-	t.Helper()
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if err := store.WithTenant(ctx, tx, tenant); err != nil {
+// ownerScoped runs fn in an owner transaction with only app.tenant_id set (the
+// owner keeps its role), committing on success.
+func ownerScoped(e env, tenant uuid.UUID, fn func(pgx.Tx) error) error {
+	return pgx.BeginFunc(e.ctx, e.owner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(e.ctx, "SELECT set_config('app.tenant_id', $1, true)", tenant.String()); err != nil {
 			return err
 		}
 		return fn(tx)
 	})
 }
 
-func TestCompositeFKBlocksCrossTenantLinks(t *testing.T) {
-	ctx, owner, _ := setup(t)
-	// The owner bypasses RLS (superuser in dev), yet still cannot link A's variant to B's product.
-	_, err := owner.Exec(ctx, `INSERT INTO variants (tenant_id, product_id, sku, price) VALUES ($1, $2, 'X-1', 1)`, tenantA, prodB)
-	if code := pgCode(err); code != "23503" { // foreign_key_violation
-		t.Fatalf("cross-tenant variant→product link: err=%v (code %q), want 23503", err, code)
-	}
-	_, err = owner.Exec(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id) VALUES ($1, $2, 'x')`, tenantA, chanB)
-	if code := pgCode(err); code != "23503" {
-		t.Fatalf("cross-tenant customer→channel link: err=%v (code %q), want 23503", err, code)
-	}
-	_, err = owner.Exec(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id) VALUES ($1, $2, 'x')`, tenantA, chanA)
+// appScoped runs fn in an app transaction under WithTenant, then rolls back.
+func appScoped(t *testing.T, e env, tenant uuid.UUID, fn func(pgx.Tx) error) error {
+	t.Helper()
+	tx, err := e.pool.Begin(e.ctx)
 	if err != nil {
-		t.Fatalf("same-tenant link rejected: %v", err)
+		t.Fatal(err)
 	}
+	defer tx.Rollback(e.ctx)
+	if err := store.WithTenant(e.ctx, tx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	return fn(tx)
+}
+
+type querier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func count(t *testing.T, ctx context.Context, q querier, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := q.QueryRow(ctx, query, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+// ownerCount is the owner's count of tenant's rows in table — valid in both
+// owner models (the superuser bypasses RLS, the non-superuser is scoped).
+func ownerCount(t *testing.T, e env, table string, tenant uuid.UUID) int {
+	t.Helper()
+	var n int
+	err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(e.ctx, fmt.Sprintf("SELECT count(*) FROM %s WHERE %s = $1", table, tenantCol(table)), tenant).Scan(&n)
+	})
+	if err != nil {
+		t.Fatalf("owner count %s: %v", table, err)
+	}
+	return n
+}
+
+// populate gives every tenant table rows for BOTH tenants, so "0 rows visible"
+// assertions cannot pass vacuously. Kept out of catalog_seed.json on purpose.
+func populate(t *testing.T, e env) {
+	t.Helper()
+	for _, s := range []struct{ tenant, channel, variant uuid.UUID }{
+		{tenantA, chanA, varA}, {tenantB, chanB, varB},
+	} {
+		err := ownerScoped(e, s.tenant, func(tx pgx.Tx) error {
+			var cust, conv, order uuid.UUID
+			tag := s.tenant.String()[:8]
+			if err := tx.QueryRow(e.ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
+				VALUES ($1, $2, 'psid-'||$3) RETURNING id`, s.tenant, s.channel, tag).Scan(&cust); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(e.ctx, `INSERT INTO conversations (tenant_id, customer_id)
+				VALUES ($1, $2) RETURNING id`, s.tenant, cust).Scan(&conv); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO messages (tenant_id, conversation_id, channel_account_id, direction, channel_msg_id, text)
+				VALUES ($1, $2, $3, 'in', 'mid-'||$4, 'hi')`, s.tenant, conv, s.channel, tag); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(e.ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, conversation_id,
+				fulfillment_state, payment_state, payment_method, phone, idempotency_key)
+				VALUES ($1, 'ORD-'||$4, $2, $3, 'processing', 'awaiting_payment', 'cod', '01712345678', 'idem-'||$4)
+				RETURNING id`, s.tenant, cust, conv, tag).Scan(&order); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO order_items (tenant_id, order_id, variant_id, qty, unit_price)
+				VALUES ($1, $2, $3, 1, 100)`, s.tenant, order, s.variant); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO payment_verifications (tenant_id, order_id, txn_id, amount)
+				VALUES ($1, $2, 'TXN-'||$3, 60)`, s.tenant, order, tag); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO pending_news (tenant_id, customer_id, channel_account_id, kind)
+				VALUES ($1, $2, $3, 'payment_confirmed')`, s.tenant, cust, s.channel); err != nil {
+				return err
+			}
+			_, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'test', 'populate:'||$2)`, s.tenant, tag)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("populate tenant %s: %v", s.tenant, err)
+		}
+	}
+	// Self-check the starting point: every table has rows for both tenants.
+	for _, table := range tenantTables {
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			if n := ownerCount(t, e, table, tenant); n == 0 {
+				t.Fatalf("populate: %s has no rows for tenant %s — isolation assertions would be vacuous", table, tenant)
+			}
+		}
+	}
+}
+
+func pgErr(err error) (code, msg string) {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code, pe.Message
+	}
+	return "", ""
+}
+
+func pgCode(err error) string {
+	code, _ := pgErr(err)
+	return code
+}
+
+// schemaSnapshot captures everything a re-run of the migrations could change.
+func schemaSnapshot(t *testing.T, ctx context.Context, conn *pgx.Conn) string {
+	t.Helper()
+	parts := []string{
+		`SELECT string_agg(table_name||'.'||column_name||':'||data_type||':'||is_nullable||':'||coalesce(column_default,''), ',' ORDER BY table_name, column_name)
+		   FROM information_schema.columns WHERE table_schema = 'public'`,
+		`SELECT string_agg(conrelid::regclass||'.'||conname||':'||pg_get_constraintdef(oid), ',' ORDER BY 1)
+		   FROM pg_constraint WHERE connamespace = 'public'::regnamespace`,
+		`SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname = 'public'`,
+		`SELECT string_agg(tablename||'.'||policyname||':'||permissive||':'||roles::text||':'||cmd||':'||coalesce(qual,'')||':'||coalesce(with_check,''), ',' ORDER BY 1)
+		   FROM pg_policies WHERE schemaname = 'public'`,
+		`SELECT string_agg(relname||':'||relkind::text||':'||relrowsecurity||relforcerowsecurity||':'||coalesce(relacl::text,''), ',' ORDER BY relname)
+		   FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p','S','v','m')`,
+		`SELECT coalesce(string_agg(defaclrole::regrole||':'||defaclnamespace::regnamespace||':'||defaclobjtype::text||':'||defaclacl::text, ',' ORDER BY 1), '')
+		   FROM pg_default_acl`,
+		`SELECT string_agg(rolname||':'||rolsuper||rolinherit||rolcreaterole||rolcreatedb||rolcanlogin||rolreplication||rolbypassrls, ',' ORDER BY rolname)
+		   FROM pg_roles WHERE rolname = 'orphis_app'`,
+		`SELECT coalesce(string_agg(p.oid::regprocedure||':'||p.prosecdef||':'||coalesce(p.proconfig::text,'')||':'||coalesce(p.proacl::text,'')||':'||md5(p.prosrc), ',' ORDER BY 1), '')
+		   FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace`,
+		`SELECT coalesce(string_agg(tgrelid::regclass||':'||pg_get_triggerdef(oid), ',' ORDER BY 1), '')
+		   FROM pg_trigger WHERE NOT tgisinternal`,
+		`SELECT coalesce(nspacl::text, '') FROM pg_namespace WHERE nspname = 'public'`,
+		`SELECT count(*)::text FROM goose_db_version`,
+	}
+	var out []string
+	for _, q := range parts {
+		var s string
+		if err := conn.QueryRow(ctx, q).Scan(&s); err != nil {
+			t.Fatalf("snapshot %q: %v", q, err)
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			ctx := context.Background()
+			d := storetest.NewDB(t, o) // first run
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+
+			before := schemaSnapshot(t, ctx, conn)
+			results, err := store.Migrate(ctx, d.OwnerURL) // second run
+			if err != nil {
+				t.Fatalf("second migrate: %v", err)
+			}
+			if len(results) != 0 {
+				t.Fatalf("second migrate applied %d migrations, want 0", len(results))
+			}
+			if after := schemaSnapshot(t, ctx, conn); after != before {
+				t.Fatalf("schema changed on re-run:\nbefore: %s\nafter:  %s", before, after)
+			}
+		})
+	}
+}
+
+// TestConcurrentFirstMigrations migrates several databases at once. It is a real
+// race only on a cluster where orphis_app does not exist yet (CI's fresh service
+// container); the R1 M6 harness proves the race on an isolated cluster.
+func TestConcurrentFirstMigrations(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		for i := range 4 {
+			t.Run(fmt.Sprintf("%s/%d", o, i), func(t *testing.T) {
+				t.Parallel()
+				storetest.NewDB(t, o)
+			})
+		}
+	}
+}
+
+func TestAppPoolIsFenced(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		var current, session string
+		var super, bypass, login bool
+		err := e.pool.QueryRow(e.ctx, `
+			SELECT current_user, session_user, r.rolsuper, r.rolbypassrls, r.rolcanlogin
+			FROM pg_roles r WHERE r.rolname = current_user`).Scan(&current, &session, &super, &bypass, &login)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current != store.AppRole || super || bypass || login {
+			t.Fatalf("app pool runs as %q (super=%v bypassrls=%v login=%v), want %s/false/false/false",
+				current, super, bypass, login, store.AppRole)
+		}
+		if session != e.db.OwnerUser {
+			t.Fatalf("app pool session_user = %q, want the DSN owner %q", session, e.db.OwnerUser)
+		}
+	})
+}
+
+// TestEveryTableIsUnderRLS is driven by the catalog, not by tenantTables: it is
+// the only check that can see a missing FORCE under a superuser owner (FORCE
+// binds the table owner; orphis_app is not the owner) and the only one that sees
+// a table nobody listed.
+func TestEveryTableIsUnderRLS(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		rows, err := e.owner.Query(e.ctx, `
+			SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+			FROM pg_class c
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+			  AND c.relname <> 'goose_db_version'
+			ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for rows.Next() {
+			var name string
+			var rls, force bool
+			if err := rows.Scan(&name, &rls, &force); err != nil {
+				t.Fatal(err)
+			}
+			found = append(found, name)
+			if !rls || !force {
+				t.Errorf("%s: relrowsecurity=%v relforcerowsecurity=%v, want both true", name, rls, force)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Sorted(slices.Values(tenantTables))
+		if !slices.Equal(found, want) {
+			t.Fatalf("tables in public = %v\nwant (tenantTables) = %v\nnew table? give it RLS + a policy, add it to tenantTables and populate", found, want)
+		}
+
+		for _, table := range tenantTables {
+			type policy struct{ name, permissive, roles, cmd, qual, check string }
+			var ps []policy
+			rows, err := e.owner.Query(e.ctx, `
+				SELECT policyname, permissive, roles::text, cmd, coalesce(qual, ''), coalesce(with_check, '')
+				FROM pg_policies WHERE schemaname = 'public' AND tablename = $1`, table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var p policy
+				if err := rows.Scan(&p.name, &p.permissive, &p.roles, &p.cmd, &p.qual, &p.check); err != nil {
+					t.Fatal(err)
+				}
+				ps = append(ps, p)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			// Exactly one: permissive policies are OR-ed, so any extra one widens access.
+			if len(ps) != 1 {
+				t.Errorf("%s: %d policies %v, want exactly 1", table, len(ps), ps)
+				continue
+			}
+			want := policy{"tenant_isolation", "PERMISSIVE", "{public}", "ALL", policyExpr(tenantCol(table)), policyExpr(tenantCol(table))}
+			if ps[0] != want {
+				t.Errorf("%s: policy %+v\nwant %+v", table, ps[0], want)
+			}
+
+			var typ, nullable string
+			if err := e.owner.QueryRow(e.ctx, `
+				SELECT data_type, is_nullable FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+				table, tenantCol(table)).Scan(&typ, &nullable); err != nil {
+				t.Errorf("%s: no %s column: %v", table, tenantCol(table), err)
+			} else if typ != "uuid" || nullable != "NO" {
+				t.Errorf("%s.%s is %s nullable=%s, want uuid NOT NULL", table, tenantCol(table), typ, nullable)
+			}
+		}
+
+		// Every relation the app role can touch must be one of the RLS'd tables;
+		// every sequence it can use must belong to one of them.
+		var exposed []string
+		rows, err = e.owner.Query(e.ctx, `
+			SELECT c.relname FROM pg_class c
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind NOT IN ('i', 'I', 'S', 't', 'c')
+			  AND has_table_privilege('orphis_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+			  AND NOT c.relname = ANY($1)
+			UNION ALL
+			SELECT s.relname FROM pg_class s
+			WHERE s.relnamespace = 'public'::regnamespace AND s.relkind = 'S'
+			  AND CASE WHEN s.relkind = 'S' THEN has_sequence_privilege('orphis_app', s.oid, 'USAGE,SELECT,UPDATE') END
+			  AND NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_class tb ON tb.oid = d.refobjid
+			                  WHERE d.objid = s.oid AND d.deptype IN ('a', 'i') AND tb.relname = ANY($1))`,
+			tenantTables)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			exposed = append(exposed, name)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(exposed) != 0 {
+			t.Errorf("orphis_app has privileges on relations outside the RLS'd set: %v", exposed)
+		}
+	})
+}
+
+func TestRLSFailsClosedWithoutTenant(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		populate(t, e)
+		for _, table := range tenantTables {
+			if n := count(t, e.ctx, e.pool, "SELECT count(*) FROM "+table); n != 0 {
+				t.Errorf("%s: app sees %d rows with no tenant set, want 0", table, n)
+			}
+			// The non-superuser owner is bound by FORCE as well.
+			if e.db.Owner == storetest.NonSuperuserOwner {
+				if n := count(t, e.ctx, e.owner, "SELECT count(*) FROM "+table); n != 0 {
+					t.Errorf("%s: non-superuser owner sees %d rows with no tenant set, want 0 (FORCE)", table, n)
+				}
+			}
+		}
+		_, err := e.pool.Exec(e.ctx, `INSERT INTO products (tenant_id, title) VALUES ($1, 'x')`, tenantA)
+		if code, msg := pgErr(err); code != "42501" || !strings.Contains(msg, "row-level security") {
+			t.Errorf("insert without tenant: err=%v, want RLS violation", err)
+		}
+
+		// The setting is transaction-local: after commit, the same connection is closed again.
+		conn, err := e.pool.Acquire(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		tx, err := conn.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, e.ctx, tx, "SELECT count(*) FROM products"); n != 2 {
+			t.Fatalf("tenant A sees %d products in tx, want 2", n)
+		}
+		if err := tx.Commit(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, e.ctx, conn, "SELECT count(*) FROM products"); n != 0 {
+			t.Fatalf("after commit the same connection sees %d products, want 0", n)
+		}
+	})
+}
+
+func TestTenantIsolationPerTable(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		populate(t, e)
+		for _, table := range tenantTables {
+			col := tenantCol(table)
+			wantA := ownerCount(t, e, table, tenantA)
+
+			err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+				if n := count(t, e.ctx, tx, "SELECT count(*) FROM "+table); n != wantA {
+					t.Errorf("%s: tenant A sees %d rows, owner counts %d of A's", table, n, wantA)
+				}
+				if n := count(t, e.ctx, tx, fmt.Sprintf("SELECT count(*) FROM %s WHERE %s <> $1", table, col), tenantA); n != 0 {
+					t.Errorf("%s: tenant A sees %d rows of other tenants", table, n)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Re-insert one of B's real rows while scoped to A: RLS must reject it
+			// before any unique/FK check could.
+			var rowB []byte
+			if err := ownerScoped(e, tenantB, func(tx pgx.Tx) error {
+				return tx.QueryRow(e.ctx, fmt.Sprintf("SELECT to_jsonb(x) FROM %s x WHERE %s = $1 LIMIT 1", table, col), tenantB).Scan(&rowB)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+				_, err := tx.Exec(e.ctx, fmt.Sprintf("INSERT INTO %[1]s SELECT * FROM jsonb_populate_record(NULL::%[1]s, $1)", table), json.RawMessage(rowB))
+				return err
+			})
+			code, msg := pgErr(err)
+			switch {
+			case table == "tenants": // the app role has no INSERT on tenants at all
+				if code != "42501" || !strings.Contains(msg, "permission denied") {
+					t.Errorf("%s: app inserting tenant B: err=%v, want permission denied", table, err)
+				}
+			case code != "42501" || !strings.Contains(msg, "row-level security"):
+				t.Errorf("%s: tenant A inserting tenant B's row: err=%v, want RLS violation", table, err)
+			}
+
+			if table == "tenants" || table == "stock_movements" { // no UPDATE grant
+				continue
+			}
+			err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+				tag, err := tx.Exec(e.ctx, fmt.Sprintf("UPDATE %s SET %s = %s", table, col, col))
+				if err == nil && tag.RowsAffected() != int64(wantA) {
+					t.Errorf("%s: unscoped UPDATE as tenant A touched %d rows, want %d (A's only)", table, tag.RowsAffected(), wantA)
+				}
+				return err
+			})
+			if err != nil {
+				t.Errorf("%s: update: %v", table, err)
+			}
+		}
+
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			q := db.New(tx)
+			if _, err := q.GetTenant(e.ctx, tenantB); !errors.Is(err, pgx.ErrNoRows) {
+				t.Errorf("tenant A reading tenant B: err=%v, want no rows", err)
+			}
+			// Even asking for B explicitly, RLS returns nothing.
+			if products, err := q.ListProducts(e.ctx, tenantB); err != nil || len(products) != 0 {
+				t.Errorf("tenant A listing tenant B's products: %d rows, err=%v", len(products), err)
+			}
+			_, err := tx.Exec(e.ctx, `UPDATE products SET tenant_id = $1 WHERE id = $2`, tenantB, prodA)
+			if code := pgCode(err); code != "42501" {
+				t.Errorf("tenant A moving its row to tenant B: err=%v, want RLS violation 42501", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWithTenantRejectsNilTenant(t *testing.T) {
+	e := newEnv(t, storetest.SuperuserOwner)
+	tx, err := e.pool.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(e.ctx)
+	if err := store.WithTenant(e.ctx, tx, uuid.Nil); err == nil {
+		t.Fatal("WithTenant(uuid.Nil) succeeded, want error")
+	}
+}
+
+func TestCompositeFKBlocksCrossTenantLinks(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		// Scoped to A, RLS lets the row through; only the composite FK stops it.
+		for _, c := range []struct{ name, sql string }{
+			{"variant→product", `INSERT INTO variants (tenant_id, product_id, sku, price) VALUES ($1, '` + prodB.String() + `', 'X-1', 1)`},
+			{"customer→channel", `INSERT INTO customers (tenant_id, channel_account_id, external_id) VALUES ($1, '` + chanB.String() + `', 'x')`},
+		} {
+			err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+				_, err := tx.Exec(e.ctx, c.sql, tenantA)
+				return err
+			})
+			if code := pgCode(err); code != "23503" {
+				t.Errorf("cross-tenant %s link: err=%v (code %q), want foreign_key_violation 23503", c.name, err, code)
+			}
+		}
+		err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id) VALUES ($1, $2, 'x')`, tenantA, chanA)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("same-tenant link rejected: %v", err)
+		}
+	})
 }
 
 func TestStockInvariants(t *testing.T) {
-	ctx, _, pool := setup(t)
-
-	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE stock_levels SET qty = qty - 1000 WHERE variant_id = $1`, varA)
-		return err
-	})
-	if code := pgCode(err); code != "23514" { // check_violation
-		t.Errorf("negative stock: err=%v (code %q), want check violation 23514", err, code)
-	}
-
-	for _, stmt := range []string{
-		`UPDATE stock_movements SET delta = 0`,
-		`DELETE FROM stock_movements`,
-	} {
-		err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, stmt)
+	eachOwner(t, func(t *testing.T, e env) {
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `UPDATE stock_levels SET qty = qty - 1000 WHERE variant_id = $1`, varA)
 			return err
 		})
-		if code := pgCode(err); code != "42501" {
-			t.Errorf("%q on append-only ledger: err=%v (code %q), want permission denied 42501", stmt, err, code)
+		if code := pgCode(err); code != "23514" {
+			t.Errorf("negative stock: err=%v (code %q), want check violation 23514", err, code)
 		}
-	}
-	err = inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO stock_movements (tenant_id, variant_id, delta, reason) VALUES ($1, $2, -1, 'test')`, tenantA, varA)
-		return err
+		for _, stmt := range []string{`UPDATE stock_movements SET delta = 0`, `DELETE FROM stock_movements`} {
+			err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+				_, err := tx.Exec(e.ctx, stmt)
+				return err
+			})
+			if code := pgCode(err); code != "42501" {
+				t.Errorf("%q on append-only ledger: err=%v (code %q), want permission denied 42501", stmt, err, code)
+			}
+		}
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `INSERT INTO stock_movements (tenant_id, variant_id, delta, reason) VALUES ($1, $2, -1, 'test')`, tenantA, varA)
+			return err
+		})
+		if err != nil {
+			t.Errorf("append to ledger: %v", err)
+		}
+		_, err = e.pool.Exec(e.ctx, `INSERT INTO tenants (name) VALUES ('rogue')`)
+		if code := pgCode(err); code != "42501" {
+			t.Errorf("app role creating tenant: err=%v (code %q), want 42501", err, code)
+		}
 	})
-	if err != nil {
-		t.Errorf("append to ledger: %v", err)
-	}
-	// The app role cannot create tenants (admin op).
-	_, err = pool.Exec(ctx, `INSERT INTO tenants (name) VALUES ('rogue')`)
-	if code := pgCode(err); code != "42501" {
-		t.Errorf("app role creating tenant: err=%v (code %q), want 42501", err, code)
-	}
 }
 
+// TestSeedIsIdempotent also proves seeding under forced RLS: in the
+// non-superuser model the owner is bound by FORCE and must scope each tenant.
 func TestSeedIsIdempotent(t *testing.T) {
-	ctx, owner, _ := setup(t) // seeded once
-	tables := []string{"tenants", "tenant_settings", "channel_accounts", "products", "variants", "stock_levels", "stock_movements"}
-	before := map[string]int{}
-	for _, table := range tables {
-		before[table] = count(t, ctx, owner, table)
-	}
-	f, err := store.LoadFixture("../../fixtures/catalog_seed.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Seed(ctx, owner, f); err != nil {
-		t.Fatalf("second seed: %v", err)
-	}
-	for _, table := range tables {
-		if n := count(t, ctx, owner, table); n != before[table] {
-			t.Errorf("%s: %d rows after re-seed, want %d", table, n, before[table])
+	eachOwner(t, func(t *testing.T, e env) { // seeded once by newEnv
+		tables := []string{"tenants", "tenant_settings", "channel_accounts", "products", "variants", "stock_levels", "stock_movements"}
+		snapshot := func() map[string]int {
+			m := map[string]int{}
+			for _, table := range tables {
+				for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+					m[table+"/"+tenant.String()[:1]] = ownerCount(t, e, table, tenant)
+				}
+			}
+			return m
 		}
-	}
-	if before["tenants"] != 2 || before["stock_movements"] != before["stock_levels"] {
-		t.Errorf("seed shape: %v", before)
-	}
-	// Ledger matches stock: one opening movement per stock row.
-	var mismatched int
-	if err := owner.QueryRow(ctx, `
-		SELECT count(*) FROM stock_levels s
-		WHERE s.qty <> (SELECT coalesce(sum(delta), 0) FROM stock_movements m WHERE m.variant_id = s.variant_id)`).Scan(&mismatched); err != nil {
-		t.Fatal(err)
-	}
-	if mismatched != 0 {
-		t.Errorf("%d stock rows disagree with the ledger", mismatched)
-	}
+		before := snapshot()
+		if before["tenants/a"] != 1 || before["tenants/b"] != 1 || before["products/a"] != 2 || before["products/b"] != 2 {
+			t.Fatalf("seed shape as %s: %v", e.db.OwnerUser, before)
+		}
+		f, err := store.ParseFixture(fixtures.CatalogSeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Seed(e.ctx, e.owner, f); err != nil {
+			t.Fatalf("second seed: %v", err)
+		}
+		if after := snapshot(); !maps.Equal(before, after) {
+			t.Errorf("re-seed changed counts:\nbefore %v\nafter  %v", before, after)
+		}
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			k := tenant.String()[:1]
+			if before["stock_movements/"+k] != before["stock_levels/"+k] {
+				t.Errorf("tenant %s: want one opening movement per stock row: %v", tenant, before)
+			}
+			var mismatched int
+			err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
+				return tx.QueryRow(e.ctx, `
+					SELECT count(*) FROM stock_levels s WHERE s.tenant_id = $1
+					AND s.qty <> (SELECT coalesce(sum(delta), 0) FROM stock_movements m WHERE m.variant_id = s.variant_id)`, tenant).Scan(&mismatched)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mismatched != 0 {
+				t.Errorf("tenant %s: %d stock rows disagree with the ledger", tenant, mismatched)
+			}
+		}
+	})
 }
 
 func TestStateNameIsFrozen(t *testing.T) {
-	ctx, _, pool := setup(t)
-	if len(frozenStates) != 15 {
-		t.Fatalf("frozen state list has %d names, §7.3 has 15", len(frozenStates))
-	}
-	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		var cust uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
-			VALUES ($1, $2, 'psid-a-1') RETURNING id`, tenantA, chanA).Scan(&cust); err != nil {
-			return err
+	eachOwner(t, func(t *testing.T, e env) {
+		if len(frozenStates) != 15 {
+			t.Fatalf("frozen state list has %d names, §7.3 has 15", len(frozenStates))
 		}
-		for _, s := range frozenStates {
-			if _, err := tx.Exec(ctx, `INSERT INTO conversations (tenant_id, customer_id, state_name) VALUES ($1, $2, $3)`, tenantA, cust, s); err != nil {
-				t.Errorf("state %q rejected: %v", s, err)
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			var cust uuid.UUID
+			if err := tx.QueryRow(e.ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
+				VALUES ($1, $2, 'psid-a-1') RETURNING id`, tenantA, chanA).Scan(&cust); err != nil {
+				return err
 			}
+			for _, s := range frozenStates {
+				if _, err := tx.Exec(e.ctx, `INSERT INTO conversations (tenant_id, customer_id, state_name) VALUES ($1, $2, $3)`, tenantA, cust, s); err != nil {
+					t.Errorf("state %q rejected: %v", s, err)
+				}
+			}
+			_, err := tx.Exec(e.ctx, `INSERT INTO conversations (tenant_id, customer_id, state_name) VALUES ($1, $2, 'shipped')`, tenantA, cust)
+			if code := pgCode(err); code != "23514" {
+				t.Errorf("unknown state accepted: err=%v (code %q), want 23514", err, code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO conversations (tenant_id, customer_id, state_name) VALUES ($1, $2, 'shipped')`, tenantA, cust)
-		if code := pgCode(err); code != "23514" {
-			t.Errorf("unknown state accepted: err=%v (code %q), want 23514", err, code)
-		}
-		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestOrderStatesAreChecked(t *testing.T) {
-	ctx, _, pool := setup(t)
-	fulfillment := []string{"processing", "approved", "packaging", "shipped", "delivered", "cancelled", "returned", "failed"}
-	payment := []string{"awaiting_payment", "awaiting_verification", "payment_confirmed", "cancelled", "returned", "failed"}
-	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
-		var cust uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
-			VALUES ($1, $2, 'psid-a-ord') RETURNING id`, tenantA, chanA).Scan(&cust); err != nil {
-			return err
-		}
-		insert := func(f, p string) error {
-			_, err := tx.Exec(ctx, `SAVEPOINT s`)
-			if err != nil {
+	eachOwner(t, func(t *testing.T, e env) {
+		fulfillment := []string{"processing", "approved", "packaging", "shipped", "delivered", "cancelled", "returned", "failed"}
+		payment := []string{"awaiting_payment", "awaiting_verification", "payment_confirmed", "cancelled", "returned", "failed"}
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			var cust uuid.UUID
+			if err := tx.QueryRow(e.ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
+				VALUES ($1, $2, 'psid-a-ord') RETURNING id`, tenantA, chanA).Scan(&cust); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, fulfillment_state, payment_state,
-				payment_method, phone, idempotency_key) VALUES ($1, $2, $3, $4, $5, 'cod', '01712345678', $2)`,
-				tenantA, "A-"+uuid.NewString(), cust, f, p)
-			if err != nil {
-				_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT s`)
+			insert := func(f, p string) error {
+				if _, err := tx.Exec(e.ctx, `SAVEPOINT s`); err != nil {
+					return err
+				}
+				_, err := tx.Exec(e.ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, fulfillment_state, payment_state,
+					payment_method, phone, idempotency_key) VALUES ($1, $2, $3, $4, $5, 'cod', '01712345678', $2)`,
+					tenantA, "A-"+uuid.NewString(), cust, f, p)
+				if err != nil {
+					_, _ = tx.Exec(e.ctx, `ROLLBACK TO SAVEPOINT s`)
+				}
+				return err
 			}
-			return err
-		}
-		for _, f := range fulfillment {
-			if err := insert(f, "awaiting_payment"); err != nil {
-				t.Errorf("fulfillment_state %q rejected: %v", f, err)
+			for _, f := range fulfillment {
+				if err := insert(f, "awaiting_payment"); err != nil {
+					t.Errorf("fulfillment_state %q rejected: %v", f, err)
+				}
 			}
-		}
-		for _, p := range payment {
-			if err := insert("processing", p); err != nil {
-				t.Errorf("payment_state %q rejected: %v", p, err)
+			for _, p := range payment {
+				if err := insert("processing", p); err != nil {
+					t.Errorf("payment_state %q rejected: %v", p, err)
+				}
 			}
-		}
-		for _, bad := range [][2]string{{"pending", "awaiting_payment"}, {"processing", "pending"}} {
-			if code := pgCode(insert(bad[0], bad[1])); code != "23514" {
-				t.Errorf("orders state %v accepted or wrong error (code %q), want 23514", bad, code)
+			for _, bad := range [][2]string{{"pending", "awaiting_payment"}, {"processing", "pending"}} {
+				if code := pgCode(insert(bad[0], bad[1])); code != "23514" {
+					t.Errorf("orders state %v accepted or wrong error (code %q), want 23514", bad, code)
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
-// A3-5: queries name their tenant even where RLS does not apply (the superuser
-// owner bypasses it), so a natural-key lookup can never return another tenant's row.
+// A3-5: queries name their tenant even where RLS does not apply (the admin
+// connection is a superuser and bypasses it), so a natural-key lookup can never
+// return another tenant's row.
 func TestQueriesAreTenantExplicit(t *testing.T) {
-	ctx, owner, _ := setup(t)
-	q := db.New(owner)
-	for _, tenant := range []uuid.UUID{tenantA, tenantB} {
-		v, err := q.GetVariantBySKU(ctx, db.GetVariantBySKUParams{TenantID: tenant, Sku: "TEE-BLK-M"})
-		if err != nil {
-			t.Fatal(err)
+	eachOwner(t, func(t *testing.T, e env) {
+		q := db.New(e.admin)
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			v, err := q.GetVariantBySKU(e.ctx, db.GetVariantBySKUParams{TenantID: tenant, Sku: "TEE-BLK-M"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.TenantID != tenant {
+				t.Errorf("GetVariantBySKU(%s) returned tenant %s's row", tenant, v.TenantID)
+			}
+			products, err := q.ListProducts(e.ctx, tenant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(products) != 2 {
+				t.Errorf("ListProducts(%s) = %d rows, want 2", tenant, len(products))
+			}
+			s, err := q.GetStockLevel(e.ctx, db.GetStockLevelParams{TenantID: tenant, VariantID: v.ID})
+			if err != nil || s.TenantID != tenant {
+				t.Errorf("GetStockLevel(%s): %+v, %v", tenant, s, err)
+			}
 		}
-		if v.TenantID != tenant {
-			t.Errorf("GetVariantBySKU(%s) returned tenant %s's row", tenant, v.TenantID)
+		if _, err := q.GetStockLevel(e.ctx, db.GetStockLevelParams{TenantID: tenantB, VariantID: varA}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("GetStockLevel(tenant B, A's variant): err=%v, want no rows", err)
 		}
-		products, err := q.ListProducts(ctx, tenant)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(products) != 2 {
-			t.Errorf("ListProducts(%s) = %d rows, want 2", tenant, len(products))
-		}
-		s, err := q.GetStockLevel(ctx, db.GetStockLevelParams{TenantID: tenant, VariantID: v.ID})
-		if err != nil || s.TenantID != tenant {
-			t.Errorf("GetStockLevel(%s): %+v, %v", tenant, s, err)
-		}
-	}
-	if _, err := q.GetStockLevel(ctx, db.GetStockLevelParams{TenantID: tenantB, VariantID: varA}); !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("GetStockLevel(tenant B, A's variant): err=%v, want no rows", err)
-	}
+	})
 }
 
 // A3-5: WithTenant re-asserts the app role per transaction, so a session whose
 // role was reset (DISCARD ALL from a pooler) is still fenced inside tenant work.
 func TestWithTenantSurvivesDiscardAll(t *testing.T) {
-	ctx, _, pool := setup(t)
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Release()
-	if _, err := conn.Exec(ctx, "DISCARD ALL"); err != nil {
-		t.Fatal(err)
-	}
-	var role string
-	if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&role); err != nil {
-		t.Fatal(err)
-	}
-	if role == store.AppRole {
-		t.Fatalf("DISCARD ALL did not reset the session role; test premise broken")
-	}
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if err := store.WithTenant(ctx, tx, tenantA); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.QueryRow(ctx, "SELECT current_user").Scan(&role); err != nil {
-		t.Fatal(err)
-	}
-	if role != store.AppRole {
-		t.Fatalf("inside WithTenant current_user = %q, want %s", role, store.AppRole)
-	}
-	var foreign int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM products WHERE tenant_id <> $1", tenantA).Scan(&foreign); err != nil {
-		t.Fatal(err)
-	}
-	if foreign != 0 {
-		t.Fatalf("after DISCARD ALL, tenant A tx sees %d foreign products", foreign)
-	}
+	eachOwner(t, func(t *testing.T, e env) {
+		populate(t, e)
+		conn, err := e.pool.Acquire(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+		if _, err := conn.Exec(e.ctx, "DISCARD ALL"); err != nil {
+			t.Fatal(err)
+		}
+		var role string
+		if err := conn.QueryRow(e.ctx, "SELECT current_user").Scan(&role); err != nil {
+			t.Fatal(err)
+		}
+		if role != e.db.OwnerUser {
+			t.Fatalf("after DISCARD ALL current_user = %q, want the session owner %q; test premise broken", role, e.db.OwnerUser)
+		}
+		tx, err := conn.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(e.ctx)
+		if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(e.ctx, "SELECT current_user").Scan(&role); err != nil {
+			t.Fatal(err)
+		}
+		if role != store.AppRole {
+			t.Fatalf("inside WithTenant current_user = %q, want %s", role, store.AppRole)
+		}
+		for _, table := range tenantTables {
+			if n := count(t, e.ctx, tx, fmt.Sprintf("SELECT count(*) FROM %s WHERE %s <> $1", table, tenantCol(table)), tenantA); n != 0 {
+				t.Errorf("after DISCARD ALL, tenant A tx sees %d foreign rows in %s", n, table)
+			}
+		}
+	})
 }

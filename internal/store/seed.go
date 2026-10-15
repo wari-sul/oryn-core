@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,15 +49,11 @@ type FixtureVariant struct {
 	Stock     int32           `json:"stock"`
 }
 
-// LoadFixture reads a seed fixture file.
-func LoadFixture(path string) (Fixture, error) {
+// ParseFixture decodes a seed fixture (e.g. fixtures.CatalogSeed).
+func ParseFixture(b []byte) (Fixture, error) {
 	var f Fixture
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return f, err
-	}
 	if err := json.Unmarshal(b, &f); err != nil {
-		return f, fmt.Errorf("parse %s: %w", path, err)
+		return f, fmt.Errorf("parse fixture: %w", err)
 	}
 	return f, nil
 }

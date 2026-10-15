@@ -8,10 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
 )
-
-const seedFixture = "fixtures/catalog_seed.json"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "seed" {
@@ -31,7 +30,7 @@ func seed() error {
 	if url == "" {
 		return fmt.Errorf("DATABASE_URL is not set")
 	}
-	f, err := store.LoadFixture(seedFixture)
+	f, err := store.ParseFixture(fixtures.CatalogSeed)
 	if err != nil {
 		return err
 	}
@@ -44,6 +43,6 @@ func seed() error {
 	if err := store.Seed(ctx, conn, f); err != nil {
 		return err
 	}
-	fmt.Printf("sim seed: %d tenants from %s (idempotent)\n", len(f.Tenants), seedFixture)
+	fmt.Printf("sim seed: %d tenants from embedded fixtures/catalog_seed.json (idempotent)\n", len(f.Tenants))
 	return nil
 }
