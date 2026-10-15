@@ -47,7 +47,7 @@ func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload json.RawMessag
 	if kind == "" {
 		return 0, false, errors.New("queue: empty kind")
 	}
-	if payload == nil {
+	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
 	id, err = db.New(tx).EnqueueJob(ctx, db.EnqueueJobParams{
@@ -119,7 +119,9 @@ const claimTimeout = 10 * time.Second
 
 // Consumer claims and processes jobs. It needs an app pool (store.NewPool). One
 // Consumer may run Consume on several goroutines: claims are fenced per claim,
-// not per worker name.
+// not per worker name. Size the pool for the concurrent handlers plus heartbeat
+// headroom (one connection per tenant of an in-flight batch): if heartbeats
+// cannot get a connection within Lease/3, leases lapse under live handlers.
 type Consumer struct {
 	pool   *pgxpool.Pool
 	cfg    Config
@@ -134,6 +136,11 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	cfg = cfg.withDefaults()
 	if cfg.Lease < MinLease {
 		return nil, fmt.Errorf("queue: Config.Lease %s is below MinLease %s", cfg.Lease, MinLease)
+	}
+	// A running handler holds one connection for its transaction; heartbeats need
+	// another, or leases expire under live handlers.
+	if pool.Config().MaxConns < 2 {
+		return nil, fmt.Errorf("queue: pool MaxConns %d leaves no connection for heartbeats (need >= 2)", pool.Config().MaxConns)
 	}
 	return &Consumer{pool: pool, cfg: cfg, worker: pgtype.Text{String: cfg.Worker, Valid: true}}, nil
 }
@@ -173,9 +180,9 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 	defer hb.stop()
 	for i, j := range jobs {
 		if ctx.Err() != nil {
-			// Shutting down: hand back the jobs not started yet, without burning
-			// an attempt on them. (A job interrupted mid-handler keeps its claim
-			// and is reclaimed after the lease.)
+			// Shutting down: hand back the jobs not started yet, without counting
+			// an attempt. (A job interrupted mid-handler is requeued by process,
+			// and that attempt does count.)
 			for _, r := range jobs[i:] {
 				hb.done(r.ID)
 			}
@@ -223,9 +230,10 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case errors.Is(err, ErrLeaseLost):
 		log.Warn("queue: lease lost; effects rolled back")
 	case ctx.Err() != nil:
-		// Shutting down mid-job: the handler's transaction rolled back, so the job
-		// is untouched — hand it back now instead of waiting out the lease.
-		c.release([]Job{j})
+		// Shutting down mid-job: the handler's transaction rolled back. Requeue now
+		// (no backoff) instead of waiting out the lease — but the attempt counts,
+		// so a job that hangs until it is killed still reaches the dead-letter limit.
+		c.failAfter(ctx, j, log, fmt.Errorf("interrupted by shutdown: %w", err), 0)
 	default:
 		c.fail(ctx, j, log, err)
 	}
@@ -278,6 +286,11 @@ func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 }
 
 func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause error) {
+	c.failAfter(ctx, j, log, cause, c.cfg.Backoff(j.Attempts))
+}
+
+// failAfter requeues j after backoff, or dead-letters it at MaxAttempts.
+func (c *Consumer) failAfter(ctx context.Context, j Job, log *slog.Logger, cause error, backoff time.Duration) {
 	ctx = context.WithoutCancel(ctx)
 	var status string
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
@@ -287,7 +300,7 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 		var err error
 		status, err = db.New(tx).FailJob(ctx, db.FailJobParams{
 			MaxAttempts:     c.cfg.MaxAttempts,
-			Backoff:         interval(c.cfg.Backoff(j.Attempts)),
+			Backoff:         interval(backoff),
 			TenantID:        j.TenantID,
 			ID:              j.ID,
 			Worker:          c.worker,

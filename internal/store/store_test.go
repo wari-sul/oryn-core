@@ -968,7 +968,7 @@ func TestMigration0003Down(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err := store.MigrateTo(e.ctx, e.db.OwnerURL, 2)
+		err := storetest.MigrateTo(e.ctx, e.db.OwnerURL, 2)
 		if err == nil || !strings.Contains(err.Error(), "tenants share dedupe keys") {
 			t.Fatalf("down to 2 with a shared dedupe key: err=%v, want the guard's error", err)
 		}
@@ -982,7 +982,7 @@ func TestMigration0003Down(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.MigrateTo(e.ctx, e.db.OwnerURL, 2); err != nil {
+		if err := storetest.MigrateTo(e.ctx, e.db.OwnerURL, 2); err != nil {
 			t.Fatalf("down to 2: %v", err)
 		}
 		if _, err := store.Migrate(e.ctx, e.db.OwnerURL); err != nil {
@@ -993,13 +993,13 @@ func TestMigration0003Down(t *testing.T) {
 
 func TestMigrateToIsANoOpAtTheCurrentVersion(t *testing.T) {
 	d := storetest.NewDBAt(t, storetest.SuperuserOwner, 0) // empty: MigrateTo(0) on a fresh database
-	if err := store.MigrateTo(context.Background(), d.OwnerURL, 0); err != nil {
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 0); err != nil {
 		t.Fatalf("MigrateTo(0) on an empty database: %v", err)
 	}
-	if err := store.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
 		t.Fatalf("MigrateTo(current): %v", err)
 	}
 }

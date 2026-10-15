@@ -68,6 +68,8 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_tenant_dedupe_key UNIQUE (tenant_id, dedupe
 -- which nothing queries without kind.
 CREATE INDEX jobs_kind_status_run_at_idx ON jobs (kind, status, run_at);
 DROP INDEX jobs_status_run_at_idx;
+-- Expired-lease lookups touch only expired rows, not every in-flight job.
+CREATE INDEX jobs_running_lease_idx ON jobs (kind, lease_until) WHERE status = 'running';
 
 -- Claims up to p_max_jobs jobs of p_kind for p_worker, leased for p_lease: queued
 -- jobs that are due, plus running jobs whose stored lease has expired — a
@@ -90,8 +92,9 @@ BEGIN
         RAISE EXCEPTION 'orphis_claim_jobs: worker is required' USING ERRCODE = '22023';
     END IF;
     RETURN QUERY
-    -- Two locking branches, each an ordered index range on (kind, status,
-    -- run_at), so the cost does not grow with the backlog. (FOR UPDATE is not
+    -- Two locking branches, each an ordered index range — queued on (kind,
+    -- status, run_at), expired leases on the partial (kind, lease_until) index —
+    -- so the cost grows with neither the backlog nor the in-flight jobs. (FOR UPDATE is not
     -- allowed under UNION, hence separate CTEs.) A branch may lock up to n rows
     -- the final LIMIT does not use; those locks end with this transaction.
     WITH due_queued AS (
@@ -105,7 +108,7 @@ BEGIN
         SELECT r.id, r.run_at
         FROM public.jobs r
         WHERE r.kind = p_kind AND r.status = 'running' AND r.lease_until < now()
-        ORDER BY r.run_at, r.id
+        ORDER BY r.lease_until, r.id
         LIMIT least(greatest(p_max_jobs, 1), 1000)
         FOR UPDATE SKIP LOCKED
     ), picked AS (
@@ -148,6 +151,7 @@ $$;
 ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
 DROP FUNCTION public.orphis_claim_jobs(text, text, integer, interval);
 CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
+DROP INDEX jobs_running_lease_idx;
 DROP INDEX jobs_kind_status_run_at_idx;
 ALTER TABLE jobs DROP CONSTRAINT jobs_tenant_dedupe_key;
 ALTER TABLE jobs ADD CONSTRAINT jobs_dedupe_key_key UNIQUE (dedupe_key);

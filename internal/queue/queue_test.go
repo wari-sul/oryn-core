@@ -574,28 +574,68 @@ func TestSameWorkerReclaimIsFenced(t *testing.T) {
 	})
 }
 
-// Review round 3: a handler interrupted by shutdown rolled back, so its job is
-// handed back immediately and the interrupted run does not count as an attempt.
-func TestInterruptedHandlerIsReleased(t *testing.T) {
+// A handler interrupted by shutdown rolled back: its job is requeued at once
+// (no lease wait, no backoff), and the attempt counts — so a job that hangs until
+// it is killed on every run still reaches the dead-letter limit (round 3 + 4).
+func TestInterruptedHandlerIsRequeuedAndCounted(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		ctx, cancel := context.WithCancel(e.ctx)
-		c := consumer(t, e, queue.Config{Worker: "w"})
-		if n, err := c.RunOnce(ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+		hang := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 			if _, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{}); err != nil {
 				return err
 			}
-			cancel()
-			<-ctx.Done()
-			return ctx.Err() // a well-behaved handler gives up on shutdown
-		}); err != nil || n != 1 {
-			t.Fatalf("n=%d err=%v", n, err)
+			<-ctx.Done() // hangs until the process shuts down
+			return ctx.Err()
 		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
-			t.Fatalf("interrupted job: %+v, want queued, 0 attempts, unlocked", r)
+		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 2})
+		for run := 1; run <= 2; run++ {
+			ctx, cancel := context.WithCancel(e.ctx)
+			time.AfterFunc(100*time.Millisecond, cancel) // "SIGTERM"
+			if n, err := c.RunOnce(ctx, "work", hang); err != nil || n != 1 {
+				t.Fatalf("run %d: n=%d err=%v", run, n, err)
+			}
+			cancel()
+			r := ownerJob(t, e, tenantA, id)
+			want := "queued"
+			if run == 2 {
+				want = "dead"
+			}
+			if r.status != want || r.attempts != int32(run) || r.lockedBy != nil {
+				t.Fatalf("after interrupted run %d: %+v, want %s with %d attempts, unlocked", run, r, want, run)
+			}
 		}
 		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 0 {
-			t.Fatalf("%d effects from the interrupted handler, want 0", n)
+			t.Fatalf("%d effects from interrupted handlers, want 0", n)
+		}
+	})
+}
+
+func TestEmptyPayloadIsEmptyObject(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			_, _, err := queue.Enqueue(e.ctx, tx, "work", json.RawMessage{}, "", time.Time{})
+			return err
+		})
+		if err != nil {
+			t.Fatalf("empty non-nil payload: %v", err)
+		}
+	})
+}
+
+func TestPoolNeedsHeartbeatHeadroom(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		cfg := e.pool.Config()
+		cfg.MaxConns = 1
+		small, err := pgxpool.NewWithConfig(e.ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer small.Close()
+		if _, err := queue.NewConsumer(small, queue.Config{Worker: "w"}); err == nil {
+			t.Fatal("NewConsumer accepted a 1-connection pool")
 		}
 	})
 }

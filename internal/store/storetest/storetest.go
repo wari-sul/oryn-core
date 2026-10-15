@@ -14,15 +14,19 @@ package storetest
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pressly/goose/v3"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orhis-agent-v2-backend/migrations"
 )
 
 // DefaultURL mirrors .env.example; the Makefile applies the same fallback.
@@ -132,7 +136,7 @@ func newDB(t testing.TB, owner Owner, version int64) DB {
 	if version < 0 {
 		_, err = store.Migrate(ctx, db.OwnerURL)
 	} else {
-		err = store.MigrateTo(ctx, db.OwnerURL, version)
+		err = MigrateTo(ctx, db.OwnerURL, version)
 	}
 	if err != nil {
 		t.Fatalf("storetest: migrate as %s: %v", ownerUser, err)
@@ -186,4 +190,31 @@ $$`)
 	if err != nil {
 		t.Fatalf("storetest: provision non-superuser owner (DATABASE_URL user needs CREATEROLE): %v", err)
 	}
+}
+
+// MigrateTo moves the schema of databaseURL up or down to version (0 = empty),
+// as the owner. Test-only: production only ever runs store.Migrate.
+func MigrateTo(ctx context.Context, databaseURL string, version int64) error {
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	if err != nil {
+		return fmt.Errorf("goose provider: %w", err)
+	}
+	current, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case version == current:
+		return nil
+	case version > current:
+		_, err = p.UpTo(ctx, version)
+	default:
+		_, err = p.DownTo(ctx, version)
+	}
+	return err
 }
