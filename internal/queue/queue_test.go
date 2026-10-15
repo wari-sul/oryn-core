@@ -543,18 +543,18 @@ func TestLiveHandlerIsNeverStolen(t *testing.T) {
 					<-release
 					return effect(ctx, tx, j)
 				}
-				// A running job is not heartbeated (its row lock protects it), so a
-				// handler that outlives the lease leaves an expired lease behind.
-				a := consumer(t, e, queue.Config{Worker: "same-name", Lease: queue.MinLease})
+				// The handler outlives the claim lease; the run lease committed at
+				// start covers it, and the row lock backs that up.
+				a := consumer(t, e, queue.Config{Worker: "same-name", Lease: queue.MinLease, Timeout: time.Minute})
 				done := make(chan error, 1)
 				go func() { _, err := a.RunOnce(e.ctx, "work", stalled); done <- err }()
 				<-entered
 				time.Sleep(queue.MinLease + 200*time.Millisecond)
-				var expired bool
+				var live bool
 				if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error { // plain SELECT: not blocked by the row lock
-					return tx.QueryRow(e.ctx, `SELECT lease_until < now() FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&expired)
-				}); err != nil || !expired {
-					t.Fatalf("test premise: lease should have lapsed (expired=%v err=%v)", expired, err)
+					return tx.QueryRow(e.ctx, `SELECT lease_until > now() + interval '30 seconds' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&live)
+				}); err != nil || !live {
+					t.Fatalf("running job's lease does not cover its handler run (live=%v err=%v)", live, err)
 				}
 				thief := consumer(t, e, queue.Config{Worker: thiefName})
 				if n, err := thief.RunOnce(e.ctx, "work", effect); err != nil || n != 0 {
@@ -775,6 +775,54 @@ func TestErrorDuringShutdownIsAFailure(t *testing.T) {
 			return tx.QueryRow(e.ctx, `SELECT run_at > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&backedOff)
 		}); err != nil || !backedOff {
 			t.Fatalf("failure during shutdown skipped the backoff (err=%v)", err)
+		}
+	})
+}
+
+// Review round 6: a handler that runs past the claim lease and then fails gets
+// its failure (and backoff) recorded in its own row-locked transaction — no
+// claim can slip in between the rollback and the failure being written.
+func TestLongFailureKeepsItsBackoff(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		a := consumer(t, e, queue.Config{Worker: "a", Lease: queue.MinLease, Timeout: time.Minute, Backoff: func(int32) time.Duration { return time.Hour }})
+		done := make(chan error, 1)
+		entered := make(chan struct{})
+		go func() {
+			_, err := a.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
+				close(entered)
+				time.Sleep(3 * queue.MinLease)
+				return errors.New("upstream timeout")
+			})
+			done <- err
+		}()
+		<-entered // A holds the job; only a race at failure time could free it
+		thief := consumer(t, e, queue.Config{Worker: "thief"})
+		var stolen atomic.Int32
+		stop := time.Now().Add(4 * queue.MinLease)
+		for time.Now().Before(stop) {
+			n, err := thief.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { stolen.Add(1); return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = n
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if stolen.Load() != 0 {
+			t.Fatalf("job ran %d more times during/after a long failing run — backoff skipped", stolen.Load())
+		}
+		r := ownerJob(t, e, tenantA, id)
+		var backedOff bool
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(e.ctx, `SELECT run_at > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&backedOff)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if r.status != "queued" || r.attempts != 1 || !backedOff {
+			t.Fatalf("job: %+v backedOff=%v, want queued, 1 attempt, run_at an hour out", r, backedOff)
 		}
 	})
 }

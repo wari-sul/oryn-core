@@ -131,7 +131,6 @@ func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) ([
 }
 
 const loadClaimedJob = `-- name: LoadClaimedJob :one
-
 SELECT payload FROM jobs
 WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running'
 FOR NO KEY UPDATE
@@ -143,9 +142,6 @@ type LoadClaimedJobParams struct {
 	ClaimToken uuid.NullUUID
 }
 
-// Every statement on a claimed job is fenced by its claim_token, which the
-// claim function sets fresh on every claim: a superseded claim — even under the
-// same worker name, even after an attempt was refunded — matches nothing.
 // LoadClaimedJob row-locks the job for the handler's transaction. While the lock
 // is held no claim can take the job, whatever its lease says. It waits rather
 // than SKIP LOCKED: the row may be briefly locked by this consumer's own
@@ -175,6 +171,39 @@ type ReleaseJobsParams struct {
 // consumer is shutting down, refunding the claim's attempt.
 func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Tokens)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const startClaimedJob = `-- name: StartClaimedJob :execrows
+
+UPDATE jobs SET lease_until = now() + $1::interval
+WHERE tenant_id = $2 AND id = $3
+  AND claim_token = $4 AND status = 'running'
+`
+
+type StartClaimedJobParams struct {
+	Hold       pgtype.Interval
+	TenantID   uuid.UUID
+	ID         int64
+	ClaimToken uuid.NullUUID
+}
+
+// Every statement on a claimed job is fenced by its claim_token, which the
+// claim function sets fresh on every claim: a superseded claim — even under the
+// same worker name, even after an attempt was refunded — matches nothing.
+// StartClaimedJob marks the job live for the whole handler run (committed before
+// the handler starts): its lease covers the handler timeout, so claims never see
+// a running handler's job as expired and lease_until stays truthful.
+func (q *Queries) StartClaimedJob(ctx context.Context, arg StartClaimedJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, startClaimedJob,
+		arg.Hold,
+		arg.TenantID,
+		arg.ID,
+		arg.ClaimToken,
+	)
 	if err != nil {
 		return 0, err
 	}

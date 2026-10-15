@@ -12,6 +12,14 @@ RETURNING id;
 -- claim function sets fresh on every claim: a superseded claim — even under the
 -- same worker name, even after an attempt was refunded — matches nothing.
 
+-- StartClaimedJob marks the job live for the whole handler run (committed before
+-- the handler starts): its lease covers the handler timeout, so claims never see
+-- a running handler's job as expired and lease_until stays truthful.
+-- name: StartClaimedJob :execrows
+UPDATE jobs SET lease_until = now() + sqlc.arg(hold)::interval
+WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id)
+  AND claim_token = sqlc.arg(claim_token) AND status = 'running';
+
 -- LoadClaimedJob row-locks the job for the handler's transaction. While the lock
 -- is held no claim can take the job, whatever its lease says. It waits rather
 -- than SKIP LOCKED: the row may be briefly locked by this consumer's own

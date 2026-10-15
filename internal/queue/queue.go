@@ -28,10 +28,11 @@ type Job struct {
 	token    uuid.UUID
 }
 
-// Handler processes one job inside tx, which is already scoped to the job's
-// tenant (WithTenant) and holds the job's row lock. Everything it writes through
-// tx commits together with the job's completion, or not at all: a returned
-// error rolls tx back and schedules a retry. Handlers must not commit or roll
+// Handler processes one job inside tx — a savepoint of a transaction that is
+// scoped to the job's tenant (WithTenant) and holds the job's row lock.
+// Everything it writes through tx commits together with the job's completion, or
+// not at all: a returned error rolls the savepoint back and the failure is
+// recorded in the same transaction. Handlers must not commit or roll
 // back tx themselves, and must return when ctx is done (shutdown or timeout).
 type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 
@@ -120,9 +121,10 @@ func (c Config) withDefaults() Config {
 const MinLease = 300 * time.Millisecond
 
 // claimTimeout bounds a claim, which runs without the caller's cancellation so
-// that a claim the server committed is always read back (and then processed or
-// released) instead of being orphaned with an attempt burned.
-const claimTimeout = 10 * time.Second
+// that a claim the server committed is normally read back (and then processed or
+// released) instead of orphaned until its lease expires. Short, so shutdown is
+// not held up for long.
+const claimTimeout = 3 * time.Second
 
 // Consumer claims and processes jobs. It needs an app pool (store.NewPool). One
 // Consumer may run Consume on several goroutines.
@@ -225,8 +227,11 @@ func (c *Consumer) claim(ctx context.Context, kind string) ([]Job, error) {
 	return jobs, nil
 }
 
-// process runs one claimed job: handler + completion in one tenant-scoped,
-// row-locked transaction, or the failure/release path afterwards.
+// process runs one claimed job. The job is first marked live for the whole run
+// (lease covers the handler timeout); then the handler runs inside a savepoint of
+// a row-locked, tenant-scoped transaction, and its outcome — completion, failure
+// or release — is recorded in that same transaction, so no claim can slip in
+// between the handler finishing and the outcome being written.
 func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	log := c.cfg.Logger.With("job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "attempt", j.Attempts, "worker", c.cfg.Worker)
 	if j.Attempts > c.cfg.MaxAttempts {
@@ -234,34 +239,72 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		c.fail(ctx, j, log, errors.New("attempts exhausted by crashed consumers"))
 		return
 	}
-	err := c.runHandler(ctx, j, h)
-	switch {
-	case err == nil:
+	if err := c.start(ctx, j); err != nil {
+		if errors.Is(err, ErrLeaseLost) {
+			log.Warn("queue: claim superseded before the handler ran")
+		} else {
+			log.Error("queue: could not start job; claim will expire", "err", err)
+		}
 		return
-	case errors.Is(err, ErrLeaseLost):
-		log.Warn("queue: claim superseded before the handler ran")
-	case ctx.Err() != nil && errors.Is(err, context.Canceled):
-		// Interrupted by shutdown (not a failure of the job): the handler's
-		// transaction rolled back, so hand the job back now and refund the attempt.
-		c.release([]Job{j})
-	default:
-		// Any other error — including the handler Timeout — is a failure that
-		// counts toward MaxAttempts.
-		c.fail(ctx, j, log, err)
+	}
+	if err := c.run(ctx, j, h, log); err != nil {
+		if errors.Is(err, ErrLeaseLost) {
+			log.Warn("queue: claim superseded before the handler ran")
+		} else {
+			// The transaction rolled back; the job keeps its (long) start lease
+			// and is reclaimed when that expires.
+			log.Error("queue: job transaction failed", "err", err)
+		}
 	}
 }
 
-func (c *Consumer) runHandler(ctx context.Context, j Job, h Handler) (err error) {
-	tx, err := c.pool.Begin(ctx)
+// start commits the job's run lease (handler timeout + Lease), fenced by the
+// claim token.
+func (c *Consumer) start(ctx context.Context, j Job) error {
+	ctx = context.WithoutCancel(ctx)
+	var n int64
+	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := c.scope(ctx, tx, j.TenantID); err != nil {
+			return err
+		}
+		var err error
+		n, err = db.New(tx).StartClaimedJob(ctx, db.StartClaimedJobParams{
+			Hold: interval(c.cfg.Timeout + c.cfg.Lease), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
+		})
+		return err
+	})
+	if err == nil && n != 1 {
+		return ErrLeaseLost
+	}
+	return err
+}
+
+// scope prepares a job transaction: tenant scope, and bounded lock waits so a
+// contended row can never stall the consumer indefinitely.
+func (c *Consumer) scope(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) error {
+	if err := store.WithTenant(ctx, tx, tenant); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)", fmt.Sprintf("%dms", lockTimeout.Milliseconds()))
+	return err
+}
+
+// lockTimeout bounds every row-lock wait in a job transaction.
+const lockTimeout = 5 * time.Second
+
+func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) error {
+	// Bookkeeping ignores shutdown; only the handler sees cancellation.
+	fin := context.WithoutCancel(ctx)
+	tx, err := c.pool.Begin(fin)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err := store.WithTenant(ctx, tx, j.TenantID); err != nil {
+	defer tx.Rollback(fin)
+	if err := c.scope(fin, tx, j.TenantID); err != nil {
 		return err
 	}
 	q := db.New(tx)
-	payload, err := q.LoadClaimedJob(ctx, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+	payload, err := q.LoadClaimedJob(fin, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrLeaseLost
 	}
@@ -270,22 +313,60 @@ func (c *Consumer) runHandler(ctx context.Context, j Job, h Handler) (err error)
 	}
 	j.Payload = payload
 
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-	defer cancel()
-	if err := callHandler(hctx, tx, j, h); err != nil {
-		return err
-	}
-	// The handler succeeded: finish even if shutdown began meanwhile, rather than
-	// throwing the work away.
-	fin := context.WithoutCancel(ctx)
-	n, err := q.CompleteJob(fin, db.CompleteJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+	sp, err := tx.Begin(fin) // savepoint: the handler's writes, and only them
 	if err != nil {
 		return err
 	}
-	if n != 1 { // cannot happen while we hold the row lock; fail safe regardless
-		return ErrLeaseLost
+	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	herr := callHandler(hctx, sp, j, h)
+	cancel()
+
+	if herr == nil {
+		if err := sp.Commit(fin); err != nil {
+			return err
+		}
+		n, err := q.CompleteJob(fin, db.CompleteJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+		if err != nil {
+			return err
+		}
+		if n != 1 { // cannot happen while we hold the row lock; fail safe regardless
+			return ErrLeaseLost
+		}
+		return tx.Commit(fin)
 	}
-	return tx.Commit(fin)
+
+	if err := sp.Rollback(fin); err != nil {
+		return err
+	}
+	if ctx.Err() != nil && errors.Is(herr, context.Canceled) {
+		// Interrupted by shutdown (not a failure of the job): hand it back now
+		// and refund the attempt.
+		if _, err := q.ReleaseJobs(fin, db.ReleaseJobsParams{TenantID: j.TenantID, Tokens: []uuid.UUID{j.token}}); err != nil {
+			return err
+		}
+		return tx.Commit(fin)
+	}
+	// Any other error — including the handler Timeout — is a failure that counts
+	// toward MaxAttempts.
+	status, err := q.FailJob(fin, db.FailJobParams{
+		MaxAttempts: c.cfg.MaxAttempts,
+		Backoff:     interval(c.cfg.Backoff(j.Attempts)),
+		TenantID:    j.TenantID,
+		ID:          j.ID,
+		ClaimToken:  token(j),
+	})
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(fin); err != nil {
+		return err
+	}
+	if status == "dead" {
+		log.Error("queue: job dead-lettered", "err", herr)
+	} else {
+		log.Warn("queue: job failed; retrying", "err", herr)
+	}
+	return nil
 }
 
 func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
@@ -301,7 +382,7 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	ctx = context.WithoutCancel(ctx)
 	var status string
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
-		if err := store.WithTenant(ctx, tx, j.TenantID); err != nil {
+		if err := c.scope(ctx, tx, j.TenantID); err != nil {
 			return err
 		}
 		var err error
@@ -346,7 +427,7 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 			tctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			err := pgx.BeginFunc(tctx, c.pool, func(tx pgx.Tx) error {
-				if err := store.WithTenant(tctx, tx, tenant); err != nil {
+				if err := c.scope(tctx, tx, tenant); err != nil {
 					return err
 				}
 				return fn(tctx, db.New(tx), tenant, tokens)
