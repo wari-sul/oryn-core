@@ -13,7 +13,7 @@ import (
 )
 
 const completeJob = `-- name: CompleteJob :execrows
-UPDATE jobs SET status = 'done', locked_at = now()
+UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL
 WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND status = 'running'
 `
 
@@ -36,7 +36,7 @@ INSERT INTO jobs (tenant_id, kind, payload, dedupe_key, run_at)
 VALUES (nullif(current_setting('app.tenant_id', true), '')::uuid,
         $1, $2, $3,
         coalesce($4::timestamptz, now()))
-ON CONFLICT (dedupe_key) DO NOTHING
+ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
 RETURNING id
 `
 
@@ -48,7 +48,7 @@ type EnqueueJobParams struct {
 }
 
 // EnqueueJob takes the tenant from the transaction scope (RLS WITH CHECK enforces
-// it) and returns no row when dedupe_key already exists.
+// it) and returns no row when this tenant already has the dedupe_key.
 func (q *Queries) EnqueueJob(ctx context.Context, arg EnqueueJobParams) (int64, error) {
 	row := q.db.QueryRow(ctx, enqueueJob,
 		arg.Kind,
@@ -66,7 +66,8 @@ UPDATE jobs
 SET status = CASE WHEN attempts >= $1::integer THEN 'dead' ELSE 'queued' END,
     run_at = CASE WHEN attempts >= $1::integer THEN run_at ELSE now() + $2::interval END,
     locked_by = NULL,
-    locked_at = NULL
+    locked_at = NULL,
+    lease_until = NULL
 WHERE tenant_id = $3 AND id = $4 AND locked_by = $5 AND status = 'running'
 RETURNING status
 `
@@ -93,19 +94,27 @@ func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (string, error
 	return status, err
 }
 
-const heartbeatJob = `-- name: HeartbeatJob :execrows
-UPDATE jobs SET locked_at = now()
-WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND status = 'running'
+const heartbeatJobs = `-- name: HeartbeatJobs :execrows
+UPDATE jobs SET locked_at = now(), lease_until = now() + $1::interval
+WHERE tenant_id = $2 AND id = ANY($3::bigint[])
+  AND locked_by = $4 AND status = 'running'
 `
 
-type HeartbeatJobParams struct {
+type HeartbeatJobsParams struct {
+	Lease    pgtype.Interval
 	TenantID uuid.UUID
-	ID       int64
-	LockedBy pgtype.Text
+	Ids      []int64
+	Worker   pgtype.Text
 }
 
-func (q *Queries) HeartbeatJob(ctx context.Context, arg HeartbeatJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, heartbeatJob, arg.TenantID, arg.ID, arg.LockedBy)
+// HeartbeatJobs extends the lease of this worker's running jobs of one tenant.
+func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatJobs,
+		arg.Lease,
+		arg.TenantID,
+		arg.Ids,
+		arg.Worker,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -113,7 +122,7 @@ func (q *Queries) HeartbeatJob(ctx context.Context, arg HeartbeatJobParams) (int
 }
 
 const loadClaimedJob = `-- name: LoadClaimedJob :one
-SELECT kind, payload FROM jobs
+SELECT payload FROM jobs
 WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND status = 'running'
 `
 
@@ -123,14 +132,31 @@ type LoadClaimedJobParams struct {
 	LockedBy pgtype.Text
 }
 
-type LoadClaimedJobRow struct {
-	Kind    string
-	Payload []byte
+func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, loadClaimedJob, arg.TenantID, arg.ID, arg.LockedBy)
+	var payload []byte
+	err := row.Scan(&payload)
+	return payload, err
 }
 
-func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) (LoadClaimedJobRow, error) {
-	row := q.db.QueryRow(ctx, loadClaimedJob, arg.TenantID, arg.ID, arg.LockedBy)
-	var i LoadClaimedJobRow
-	err := row.Scan(&i.Kind, &i.Payload)
-	return i, err
+const releaseJobs = `-- name: ReleaseJobs :execrows
+UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL, lease_until = NULL
+WHERE tenant_id = $1 AND id = ANY($2::bigint[])
+  AND locked_by = $3 AND status = 'running'
+`
+
+type ReleaseJobsParams struct {
+	TenantID uuid.UUID
+	Ids      []int64
+	Worker   pgtype.Text
+}
+
+// ReleaseJobs hands back claimed-but-unstarted jobs (consumer shutting down)
+// without counting the claim as an attempt.
+func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Ids, arg.Worker)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

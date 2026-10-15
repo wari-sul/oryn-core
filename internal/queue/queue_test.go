@@ -257,11 +257,11 @@ func TestCrashedConsumerIsRetried(t *testing.T) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
 		// The "crashed" consumer: claims through the same function, then vanishes.
 		var claimed int64
-		if err := e.pool.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'crashed', 1, '1 hour')`).Scan(&claimed); err != nil || claimed != id {
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'crashed', 1, '300 milliseconds')`).Scan(&claimed); err != nil || claimed != id {
 			t.Fatalf("crashed claim: id=%d err=%v", claimed, err)
 		}
 
-		c := consumer(t, e, queue.Config{Worker: "survivor", Lease: 300 * time.Millisecond})
+		c := consumer(t, e, queue.Config{Worker: "survivor"})
 		var calls atomic.Int32
 		h := func(ctx context.Context, tx pgx.Tx, j queue.Job) error { calls.Add(1); return nil }
 		if n, err := c.RunOnce(e.ctx, "work", h); err != nil || n != 0 {
@@ -335,13 +335,13 @@ func TestCrashLoopIsDeadLettered(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "crashy", "", time.Time{})
 		for range 3 {
-			if _, err := e.pool.Exec(e.ctx, `SELECT orphis_claim_jobs('crashy', 'crashed', 1, '0 seconds')`); err != nil {
+			if _, err := e.pool.Exec(e.ctx, `SELECT orphis_claim_jobs('crashy', 'crashed', 1, '1 millisecond')`); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(5 * time.Millisecond) // locked_at strictly older than now() - 0s
+			time.Sleep(5 * time.Millisecond) // let that lease expire
 		}
 		var calls atomic.Int32
-		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 3, Lease: time.Millisecond})
+		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 3})
 		if _, err := c.RunOnce(e.ctx, "crashy", func(ctx context.Context, tx pgx.Tx, j queue.Job) error { calls.Add(1); return nil }); err != nil {
 			t.Fatal(err)
 		}
@@ -369,9 +369,9 @@ func TestLeaseLostRollsBack(t *testing.T) {
 		go func() { _, err := a.RunOnce(e.ctx, "work", stalled); done <- err }()
 		<-entered
 
-		// Simulate a stall past the lease (A's heartbeat is hours away).
+		// Simulate a stall past the lease (A's heartbeat is 20 minutes away).
 		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
-			_, err := tx.Exec(e.ctx, `UPDATE jobs SET locked_at = now() - interval '1 hour' WHERE tenant_id = $1 AND id = $2`, tenantA, id)
+			_, err := tx.Exec(e.ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2`, tenantA, id)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -445,6 +445,88 @@ func TestStatusIsChecked(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatal("jobs.status accepted 'paused'")
+		}
+	})
+}
+
+// Review finding: expiry is judged by the holder's lease, so a consumer with a
+// short lease cannot steal a job claimed with a long one.
+func TestShortLeaseCannotStealLongLease(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		enqueue(t, e, tenantA, "work", "", time.Time{})
+		if _, err := e.pool.Exec(e.ctx, `SELECT orphis_claim_jobs('work', 'patient', 1, '1 hour')`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		thief := consumer(t, e, queue.Config{Worker: "thief", Lease: queue.MinLease})
+		if n, err := thief.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { return nil }); err != nil || n != 0 {
+			t.Fatalf("short-lease consumer claimed %d live jobs (err=%v)", n, err)
+		}
+	})
+}
+
+func TestLeaseAndWorkerAreValidated(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		for _, q := range []string{
+			`SELECT orphis_claim_jobs('work', 'w', 1, '0 seconds')`,
+			`SELECT orphis_claim_jobs('work', 'w', 1, '-1 second')`,
+			`SELECT orphis_claim_jobs('work', '', 1, '1 second')`,
+		} {
+			if _, err := e.pool.Exec(e.ctx, q); err == nil {
+				t.Errorf("%s: accepted", q)
+			}
+		}
+		if _, err := queue.NewConsumer(e.pool, queue.Config{Worker: "w", Lease: time.Nanosecond}); err == nil {
+			t.Error("NewConsumer accepted a lease below MinLease")
+		}
+		if _, err := queue.NewConsumer(e.pool, queue.Config{}); err == nil {
+			t.Error("NewConsumer accepted an empty worker")
+		}
+	})
+}
+
+// Review finding: dedupe keys are per tenant — another tenant's key neither
+// drops this tenant's job nor reveals that it exists.
+func TestDedupeIsPerTenant(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		if _, inserted := enqueue(t, e, tenantA, "work", "shared-key", time.Time{}); !inserted {
+			t.Fatal("tenant A: not inserted")
+		}
+		if _, inserted := enqueue(t, e, tenantB, "work", "shared-key", time.Time{}); !inserted {
+			t.Fatal("tenant B's job was dropped because tenant A holds the same dedupe_key")
+		}
+	})
+}
+
+// Review finding: on shutdown, claimed jobs that never started go back to the
+// queue without burning an attempt.
+func TestShutdownReleasesUnstartedClaims(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		var ids []int64
+		for range 3 {
+			id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+			ids = append(ids, id)
+		}
+		ctx, cancel := context.WithCancel(e.ctx)
+		c := consumer(t, e, queue.Config{Worker: "w", BatchSize: 3})
+		var calls atomic.Int32
+		if n, err := c.RunOnce(ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
+			calls.Add(1)
+			cancel() // shutdown arrives while the first job runs
+			return nil
+		}); err != nil || n != 3 {
+			t.Fatalf("claimed %d (err=%v), want 3", n, err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("%d handler calls, want 1", calls.Load())
+		}
+		if r := ownerJob(t, e, tenantA, ids[0]); r.status != "done" {
+			t.Fatalf("first job: %+v, want done", r)
+		}
+		for _, id := range ids[1:] {
+			if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+				t.Errorf("unstarted job %d: %+v, want queued, 0 attempts, unlocked", id, r)
+			}
 		}
 	})
 }

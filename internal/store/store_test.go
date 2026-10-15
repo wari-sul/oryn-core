@@ -897,5 +897,19 @@ func TestSecurityDefinerFunctions(t *testing.T) {
 		if len(others) != 0 {
 			t.Errorf("orphis_app can execute non-definer functions in public: %v", others)
 		}
+
+		// The default-privileges safety net (0003): a function the owner creates
+		// later, without any explicit REVOKE, is still not executable by PUBLIC.
+		if _, err := e.owner.Exec(e.ctx, `CREATE FUNCTION public.probe_default_acl() RETURNS int LANGUAGE sql AS 'SELECT 1'`); err != nil {
+			t.Fatal(err)
+		}
+		defer e.owner.Exec(e.ctx, `DROP FUNCTION public.probe_default_acl()`)
+		var acl string
+		if err := e.owner.QueryRow(e.ctx, `SELECT coalesce(proacl::text, '<default: PUBLIC>') FROM pg_proc WHERE proname = 'probe_default_acl'`).Scan(&acl); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(acl, "<default") || strings.Contains(acl, "{=") || strings.Contains(acl, ",=") {
+			t.Errorf("a new owner-created function is executable by PUBLIC (acl %s): default-privileges revoke is not in effect", acl)
+		}
 	})
 }

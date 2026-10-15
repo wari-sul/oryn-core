@@ -39,17 +39,18 @@ type Customer struct {
 }
 
 type Job struct {
-	ID        int64
-	TenantID  uuid.UUID
-	Kind      string
-	Payload   []byte
-	DedupeKey pgtype.Text
-	RunAt     pgtype.Timestamptz
-	Status    string
-	Attempts  int32
-	LockedBy  pgtype.Text
-	LockedAt  pgtype.Timestamptz
-	CreatedAt pgtype.Timestamptz
+	ID         int64
+	TenantID   uuid.UUID
+	Kind       string
+	Payload    []byte
+	DedupeKey  pgtype.Text
+	RunAt      pgtype.Timestamptz
+	Status     string
+	Attempts   int32
+	LockedBy   pgtype.Text
+	LockedAt   pgtype.Timestamptz
+	CreatedAt  pgtype.Timestamptz
+	LeaseUntil pgtype.Timestamptz
 }
 
 type Message struct {

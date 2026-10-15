@@ -35,41 +35,68 @@ $$;
 GRANT USAGE, CREATE ON SCHEMA public TO orphis_system;
 GRANT SELECT, UPDATE ON public.jobs TO orphis_system;
 
--- Functions created from here on are not executable by PUBLIC unless granted.
-ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+-- Functions this owner creates from here on are not executable by PUBLIC unless
+-- granted. Must be global (no IN SCHEMA): per-schema default privileges can only
+-- add to the global defaults, never revoke the built-in PUBLIC EXECUTE.
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
 -- Dead-letter = 'dead'. Values are owned by internal/queue.
 ALTER TABLE jobs ADD CONSTRAINT jobs_status_check
     CHECK (status IN ('queued', 'running', 'done', 'dead'));
 
--- Claims up to p_max_jobs jobs of p_kind for p_worker: queued jobs that are due,
--- plus running jobs whose lease (locked_at + p_lease) has expired — a consumer
--- that died mid-job. SKIP LOCKED lets concurrent consumers claim disjoint sets.
--- Every claim counts as an attempt, so a job that keeps crashing its consumer
--- still reaches the dead-letter limit.
+-- A claim's lease is stored on the job (set at claim, extended by heartbeat), so
+-- expiry is judged by the lease the holder took — never by a reclaimer's own,
+-- possibly shorter, lease.
+ALTER TABLE jobs ADD COLUMN lease_until timestamptz;
+ALTER TABLE jobs ADD CONSTRAINT jobs_running_has_lease
+    CHECK (status <> 'running' OR lease_until IS NOT NULL);
+
+-- Dedupe per tenant: a globally unique key let one tenant's key silently drop
+-- another tenant's job (and revealed that the key exists).
+ALTER TABLE jobs DROP CONSTRAINT jobs_dedupe_key_key;
+ALTER TABLE jobs ADD CONSTRAINT jobs_tenant_dedupe_key UNIQUE (tenant_id, dedupe_key);
+
+-- The claim filters on kind first.
+CREATE INDEX jobs_kind_status_run_at_idx ON jobs (kind, status, run_at);
+
+-- Claims up to p_max_jobs jobs of p_kind for p_worker, leased for p_lease: queued
+-- jobs that are due, plus running jobs whose stored lease has expired — a
+-- consumer that died mid-job. SKIP LOCKED lets concurrent consumers claim
+-- disjoint sets. Every claim counts as an attempt, so a job that keeps crashing
+-- its consumer still reaches the dead-letter limit.
 -- +goose StatementBegin
 CREATE FUNCTION public.orphis_claim_jobs(p_kind text, p_worker text, p_max_jobs integer, p_lease interval)
 RETURNS TABLE (job_id bigint, job_tenant_id uuid, job_attempts integer)
-LANGUAGE sql
+LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
+BEGIN
+    IF p_lease IS NULL OR p_lease <= interval '0' THEN
+        RAISE EXCEPTION 'orphis_claim_jobs: lease must be positive' USING ERRCODE = '22023';
+    END IF;
+    IF p_worker IS NULL OR p_worker = '' THEN
+        RAISE EXCEPTION 'orphis_claim_jobs: worker is required' USING ERRCODE = '22023';
+    END IF;
+    RETURN QUERY
     WITH picked AS (
         SELECT j.id
         FROM public.jobs j
         WHERE j.kind = p_kind
           AND ((j.status = 'queued' AND j.run_at <= now())
-               OR (j.status = 'running' AND j.locked_at < now() - p_lease))
+               OR (j.status = 'running' AND j.lease_until < now()))
         ORDER BY j.run_at, j.id
         LIMIT least(greatest(p_max_jobs, 1), 1000)
         FOR UPDATE OF j SKIP LOCKED
     )
     UPDATE public.jobs j
-    SET status = 'running', locked_by = p_worker, locked_at = now(), attempts = j.attempts + 1
+    SET status = 'running', locked_by = p_worker, locked_at = now(),
+        lease_until = now() + p_lease, attempts = j.attempts + 1
     FROM picked
     WHERE j.id = picked.id
     RETURNING j.id, j.tenant_id, j.attempts;
+END
 $$;
 -- +goose StatementEnd
 
@@ -81,8 +108,14 @@ ALTER FUNCTION public.orphis_claim_jobs(text, text, integer, interval) OWNER TO 
 
 -- +goose Down
 DROP FUNCTION public.orphis_claim_jobs(text, text, integer, interval);
+DROP INDEX jobs_kind_status_run_at_idx;
+ALTER TABLE jobs DROP CONSTRAINT jobs_tenant_dedupe_key;
+ALTER TABLE jobs ADD CONSTRAINT jobs_dedupe_key_key UNIQUE (dedupe_key);
+ALTER TABLE jobs DROP CONSTRAINT jobs_running_has_lease;
+ALTER TABLE jobs DROP COLUMN lease_until;
 ALTER TABLE jobs DROP CONSTRAINT jobs_status_check;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
+-- Restores the built-in default (removes the pg_default_acl entry).
+ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
 REVOKE SELECT, UPDATE ON public.jobs FROM orphis_system;
 REVOKE USAGE, CREATE ON SCHEMA public FROM orphis_system;
 -- orphis_system is cluster-global and may serve other databases; it is not dropped.
