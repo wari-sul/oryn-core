@@ -497,8 +497,9 @@ func boundedCtx(ctx context.Context, d time.Duration, deadline time.Time) (conte
 	return context.WithDeadline(context.WithoutCancel(ctx), limit)
 }
 
-// rollbackTimeout bounds a rollback on a fresh context; the run lease reserves
-// it after the run transaction's deadline.
+// rollbackTimeout bounds a rollback on a fresh context; for an on-time run the
+// run lease reserves it after the run transaction's deadline (an abandoned run's
+// late rollback may fall past the lease — it only discards).
 const rollbackTimeout = 5 * time.Second
 
 // acquireTimeout bounds the wait for the run's pool connection; it is part of
@@ -547,6 +548,12 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// bounded by the lease.
 	fin, cancelFin := context.WithDeadline(context.WithoutCancel(ctx), runEnd)
 	defer cancelFin()
+	// Once shutdown begins, the run's own statements get bookkeepingTimeout more
+	// at most, like every other bookkeeping step — so Consume's return is not
+	// held to the run lease by a slow setup or outcome write. (The handler runs
+	// on its own context; an outcome cut off here falls to the fallback.)
+	stopShutdownBound := context.AfterFunc(ctx, func() { time.AfterFunc(bookkeepingTimeout, cancelFin) })
+	defer stopShutdownBound()
 	tx, err := conn.Begin(fin)
 	if err != nil {
 		conn.Release()

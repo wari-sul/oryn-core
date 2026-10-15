@@ -90,18 +90,18 @@ func TestHandlerNotStartedWithoutBudget(t *testing.T) {
 				}
 				var status string
 				var attempts int32
-				var backoff, leased bool
+				var backoff, leased, tokened bool
 				if err := pgx.BeginFunc(ctx, oc, func(tx pgx.Tx) error {
 					if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenant.String()); err != nil {
 						return err
 					}
-					return tx.QueryRow(ctx, `SELECT status, attempts, run_at > now(), lease_until IS NOT NULL OR claim_token IS NOT NULL FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
-						Scan(&status, &attempts, &backoff, &leased)
+					return tx.QueryRow(ctx, `SELECT status, attempts, run_at > now(), lease_until IS NOT NULL, claim_token IS NOT NULL FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
+						Scan(&status, &attempts, &backoff, &leased, &tokened)
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if status != "queued" || attempts != tc.wantAttempts || backoff != tc.wantBackoff || leased {
-					t.Fatalf("job: status=%s attempts=%d backoff=%v leased=%v, want queued/%d/%v/false", status, attempts, backoff, leased, tc.wantAttempts, tc.wantBackoff)
+				if status != "queued" || attempts != tc.wantAttempts || backoff != tc.wantBackoff || leased || tokened {
+					t.Fatalf("job: status=%s attempts=%d backoff=%v lease_until set=%v claim_token set=%v, want queued/%d/%v/false/false", status, attempts, backoff, leased, tokened, tc.wantAttempts, tc.wantBackoff)
 				}
 			})
 		}
