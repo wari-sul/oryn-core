@@ -48,6 +48,14 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_status_check
 -- expiry is judged by the lease the holder took — never by a reclaimer's own,
 -- possibly shorter, lease.
 ALTER TABLE jobs ADD COLUMN lease_until timestamptz;
+-- Backfill: a job already running (claimed under 0002 semantics) gets a lease
+-- that has expired, so the next claim reclaims it. A data migration run by a
+-- non-superuser owner is bound by FORCE RLS (and has no tenant set), so it would
+-- silently update nothing: lift FORCE for this transaction only — the migration
+-- is atomic, so FORCE is never off outside it.
+ALTER TABLE jobs NO FORCE ROW LEVEL SECURITY;
+UPDATE jobs SET lease_until = coalesce(locked_at, now()) WHERE status = 'running';
+ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
 ALTER TABLE jobs ADD CONSTRAINT jobs_running_has_lease
     CHECK (status <> 'running' OR lease_until IS NOT NULL);
 
@@ -56,8 +64,10 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_running_has_lease
 ALTER TABLE jobs DROP CONSTRAINT jobs_dedupe_key_key;
 ALTER TABLE jobs ADD CONSTRAINT jobs_tenant_dedupe_key UNIQUE (tenant_id, dedupe_key);
 
--- The claim filters on kind first.
+-- The claim filters on kind first; this replaces 0002's (status, run_at) index,
+-- which nothing queries without kind.
 CREATE INDEX jobs_kind_status_run_at_idx ON jobs (kind, status, run_at);
+DROP INDEX jobs_status_run_at_idx;
 
 -- Claims up to p_max_jobs jobs of p_kind for p_worker, leased for p_lease: queued
 -- jobs that are due, plus running jobs whose stored lease has expired — a
@@ -107,7 +117,23 @@ GRANT EXECUTE ON FUNCTION public.orphis_claim_jobs(text, text, integer, interval
 ALTER FUNCTION public.orphis_claim_jobs(text, text, integer, interval) OWNER TO orphis_system;
 
 -- +goose Down
+-- Refuse with a clear error if the global dedupe constraint cannot come back (the
+-- migration transaction would roll back anyway). FORCE is lifted so a
+-- non-superuser owner's check sees every tenant's rows.
+ALTER TABLE jobs NO FORCE ROW LEVEL SECURITY;
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM jobs WHERE dedupe_key IS NOT NULL
+               GROUP BY dedupe_key HAVING count(DISTINCT tenant_id) > 1) THEN
+        RAISE EXCEPTION '0003 down: tenants share dedupe keys; global unique(dedupe_key) cannot be restored';
+    END IF;
+END
+$$;
+-- +goose StatementEnd
+ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
 DROP FUNCTION public.orphis_claim_jobs(text, text, integer, interval);
+CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
 DROP INDEX jobs_kind_status_run_at_idx;
 ALTER TABLE jobs DROP CONSTRAINT jobs_tenant_dedupe_key;
 ALTER TABLE jobs ADD CONSTRAINT jobs_dedupe_key_key UNIQUE (dedupe_key);

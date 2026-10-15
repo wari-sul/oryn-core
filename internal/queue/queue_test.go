@@ -530,3 +530,46 @@ func TestShutdownReleasesUnstartedClaims(t *testing.T) {
 		}
 	})
 }
+
+// Review round 2: a reclaim by the same worker name (another goroutine of one
+// Consumer, or a restarted process) must still fence out the stalled claim.
+func TestSameWorkerReclaimIsFenced(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		effect := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
+			return err
+		}
+		stalled := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			close(entered)
+			<-release
+			return effect(ctx, tx, j)
+		}
+		c := consumer(t, e, queue.Config{Worker: "same-name", Lease: time.Hour})
+		done := make(chan error, 1)
+		go func() { _, err := c.RunOnce(e.ctx, "work", stalled); done <- err }()
+		<-entered
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2`, tenantA, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Same Consumer, same worker name, second goroutine.
+		if n, err := c.RunOnce(e.ctx, "work", effect); err != nil || n != 1 {
+			t.Fatalf("reclaim: n=%d err=%v", n, err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 2 {
+			t.Fatalf("job: %+v, want done after 2 claims", r)
+		}
+		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 1 {
+			t.Fatalf("%d committed effects, want 1 — the superseded claim must roll back", n)
+		}
+	})
+}

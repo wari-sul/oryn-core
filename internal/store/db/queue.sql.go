@@ -14,17 +14,23 @@ import (
 
 const completeJob = `-- name: CompleteJob :execrows
 UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL
-WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND status = 'running'
+WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND attempts = $4 AND status = 'running'
 `
 
 type CompleteJobParams struct {
 	TenantID uuid.UUID
 	ID       int64
 	LockedBy pgtype.Text
+	Attempts int32
 }
 
 func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, completeJob, arg.TenantID, arg.ID, arg.LockedBy)
+	result, err := q.db.Exec(ctx, completeJob,
+		arg.TenantID,
+		arg.ID,
+		arg.LockedBy,
+		arg.Attempts,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -68,16 +74,18 @@ SET status = CASE WHEN attempts >= $1::integer THEN 'dead' ELSE 'queued' END,
     locked_by = NULL,
     locked_at = NULL,
     lease_until = NULL
-WHERE tenant_id = $3 AND id = $4 AND locked_by = $5 AND status = 'running'
+WHERE tenant_id = $3 AND id = $4 AND locked_by = $5
+  AND attempts = $6 AND status = 'running'
 RETURNING status
 `
 
 type FailJobParams struct {
-	MaxAttempts int32
-	Backoff     pgtype.Interval
-	TenantID    uuid.UUID
-	ID          int64
-	Worker      pgtype.Text
+	MaxAttempts     int32
+	Backoff         pgtype.Interval
+	TenantID        uuid.UUID
+	ID              int64
+	Worker          pgtype.Text
+	ClaimedAttempts int32
 }
 
 // FailJob requeues with backoff, or dead-letters once attempts reach max_attempts.
@@ -88,6 +96,7 @@ func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (string, error
 		arg.TenantID,
 		arg.ID,
 		arg.Worker,
+		arg.ClaimedAttempts,
 	)
 	var status string
 	err := row.Scan(&status)
@@ -96,15 +105,16 @@ func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (string, error
 
 const heartbeatJobs = `-- name: HeartbeatJobs :execrows
 UPDATE jobs SET locked_at = now(), lease_until = now() + $1::interval
-WHERE tenant_id = $2 AND id = ANY($3::bigint[])
-  AND locked_by = $4 AND status = 'running'
+WHERE tenant_id = $2 AND locked_by = $3 AND status = 'running'
+  AND (id, attempts) IN (SELECT unnest($4::bigint[]), unnest($5::integer[]))
 `
 
 type HeartbeatJobsParams struct {
 	Lease    pgtype.Interval
 	TenantID uuid.UUID
-	Ids      []int64
 	Worker   pgtype.Text
+	Ids      []int64
+	Attempts []int32
 }
 
 // HeartbeatJobs extends the lease of this worker's running jobs of one tenant.
@@ -112,8 +122,9 @@ func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) (i
 	result, err := q.db.Exec(ctx, heartbeatJobs,
 		arg.Lease,
 		arg.TenantID,
-		arg.Ids,
 		arg.Worker,
+		arg.Ids,
+		arg.Attempts,
 	)
 	if err != nil {
 		return 0, err
@@ -122,18 +133,28 @@ func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) (i
 }
 
 const loadClaimedJob = `-- name: LoadClaimedJob :one
+
 SELECT payload FROM jobs
-WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND status = 'running'
+WHERE tenant_id = $1 AND id = $2 AND locked_by = $3 AND attempts = $4 AND status = 'running'
 `
 
 type LoadClaimedJobParams struct {
 	TenantID uuid.UUID
 	ID       int64
 	LockedBy pgtype.Text
+	Attempts int32
 }
 
+// Every statement on a claimed job is fenced by (locked_by, attempts): attempts
+// goes up on every claim, so it is a per-claim token — a reclaim, even by the
+// same worker name, invalidates the earlier claim.
 func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) ([]byte, error) {
-	row := q.db.QueryRow(ctx, loadClaimedJob, arg.TenantID, arg.ID, arg.LockedBy)
+	row := q.db.QueryRow(ctx, loadClaimedJob,
+		arg.TenantID,
+		arg.ID,
+		arg.LockedBy,
+		arg.Attempts,
+	)
 	var payload []byte
 	err := row.Scan(&payload)
 	return payload, err
@@ -141,20 +162,26 @@ func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) 
 
 const releaseJobs = `-- name: ReleaseJobs :execrows
 UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL, lease_until = NULL
-WHERE tenant_id = $1 AND id = ANY($2::bigint[])
-  AND locked_by = $3 AND status = 'running'
+WHERE tenant_id = $1 AND locked_by = $2 AND status = 'running'
+  AND (id, attempts) IN (SELECT unnest($3::bigint[]), unnest($4::integer[]))
 `
 
 type ReleaseJobsParams struct {
 	TenantID uuid.UUID
-	Ids      []int64
 	Worker   pgtype.Text
+	Ids      []int64
+	Attempts []int32
 }
 
 // ReleaseJobs hands back claimed-but-unstarted jobs (consumer shutting down)
 // without counting the claim as an attempt.
 func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Ids, arg.Worker)
+	result, err := q.db.Exec(ctx, releaseJobs,
+		arg.TenantID,
+		arg.Worker,
+		arg.Ids,
+		arg.Attempts,
+	)
 	if err != nil {
 		return 0, err
 	}

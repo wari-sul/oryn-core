@@ -913,3 +913,80 @@ func TestSecurityDefinerFunctions(t *testing.T) {
 		}
 	})
 }
+
+// 0003 backfills lease_until for jobs already running under 0002 semantics, so
+// the migration succeeds and those jobs are reclaimable.
+func TestMigration0003BackfillsRunningJobs(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			ctx := context.Background()
+			d := storetest.NewDBAt(t, o, 2)
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			f, _ := store.ParseFixture(fixtures.CatalogSeed)
+			if err := store.Seed(ctx, conn, f); err != nil {
+				t.Fatal(err)
+			}
+			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantA.String()); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts)
+					VALUES ($1, 'work', 'running', 'old-worker', now() - interval '1 minute', 1)`, tenantA)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("0003 over a running job: %v", err)
+			}
+			var claimed int
+			pool, err := store.NewPool(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'new-worker', 10, '1 minute')`).Scan(&claimed); err != nil || claimed != 1 {
+				t.Fatalf("backfilled running job not reclaimable: claimed=%d err=%v", claimed, err)
+			}
+		})
+	}
+}
+
+// 0003 down refuses with a clear error (and changes nothing) when tenants share
+// a dedupe key; otherwise down and up round-trip cleanly.
+func TestMigration0003Down(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			if err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
+				_, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'work', 'shared')`, tenant)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := store.MigrateTo(e.ctx, e.db.OwnerURL, 2)
+		if err == nil || !strings.Contains(err.Error(), "tenants share dedupe keys") {
+			t.Fatalf("down to 2 with a shared dedupe key: err=%v, want the guard's error", err)
+		}
+		var fn int
+		if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM pg_proc WHERE proname = 'orphis_claim_jobs'`).Scan(&fn); err != nil || fn != 1 {
+			t.Fatalf("failed down left a partial state (claim function count %d, err %v)", fn, err)
+		}
+		if err := ownerScoped(e, tenantB, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `DELETE FROM jobs WHERE tenant_id = $1 AND dedupe_key = 'shared'`, tenantB)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MigrateTo(e.ctx, e.db.OwnerURL, 2); err != nil {
+			t.Fatalf("down to 2: %v", err)
+		}
+		if _, err := store.Migrate(e.ctx, e.db.OwnerURL); err != nil {
+			t.Fatalf("up again: %v", err)
+		}
+	})
+}

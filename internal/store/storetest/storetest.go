@@ -65,6 +65,18 @@ func AdminURL() string {
 // owner, and drops the database when the test ends.
 func NewDB(t testing.TB, owner Owner) DB {
 	t.Helper()
+	return newDB(t, owner, -1)
+}
+
+// NewDBAt is NewDB migrated only up to version, for testing a later migration
+// against existing data.
+func NewDBAt(t testing.TB, owner Owner, version int64) DB {
+	t.Helper()
+	return newDB(t, owner, version)
+}
+
+func newDB(t testing.TB, owner Owner, version int64) DB {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -117,7 +129,12 @@ func NewDB(t testing.TB, owner Owner) DB {
 		ownerDB.User = url.UserPassword(testOwnerRole, testOwnerPassword)
 	}
 	db := DB{Owner: owner, OwnerUser: ownerUser, OwnerURL: ownerDB.String(), AdminURL: adminDB.String()}
-	if _, err := store.Migrate(ctx, db.OwnerURL); err != nil {
+	if version < 0 {
+		_, err = store.Migrate(ctx, db.OwnerURL)
+	} else {
+		err = store.MigrateTo(ctx, db.OwnerURL, version)
+	}
+	if err != nil {
 		t.Fatalf("storetest: migrate as %s: %v", ownerUser, err)
 	}
 	return db

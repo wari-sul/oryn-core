@@ -75,3 +75,27 @@ func Migrate(ctx context.Context, databaseURL string) ([]*goose.MigrationResult,
 	}
 	return p.Up(ctx)
 }
+
+// MigrateTo moves the schema up or down to version (0 = empty), as the owner.
+// For tests of individual migrations; production only ever runs Migrate.
+func MigrateTo(ctx context.Context, databaseURL string, version int64) error {
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
+	if err != nil {
+		return fmt.Errorf("goose provider: %w", err)
+	}
+	current, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if version >= current {
+		_, err = p.UpTo(ctx, version)
+	} else {
+		_, err = p.DownTo(ctx, version)
+	}
+	return err
+}
