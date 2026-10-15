@@ -619,8 +619,8 @@ func TestSupersededTokenIsFenced(t *testing.T) {
 			if _, err := q.FailJob(e.ctx, db.FailJobParams{MaxAttempts: 5, TenantID: tenantA, ID: id, ClaimToken: stale}); !errors.Is(err, pgx.ErrNoRows) {
 				t.Errorf("stale token failed the job (err=%v)", err)
 			}
-			if ids, err := q.HeartbeatJobs(e.ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 60e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || len(ids) != 0 {
-				t.Errorf("stale token renewed the lease: %v err=%v", ids, err)
+			if n, err := q.HeartbeatJobs(e.ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 60e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
+				t.Errorf("stale token renewed the lease: %d rows err=%v", n, err)
 			}
 			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
 				t.Errorf("stale token released the job: n=%d err=%v", n, err)
@@ -893,6 +893,9 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		if d := time.Since(start); d > 5*time.Second {
 			t.Fatalf("consumer was held for %s by a handler ignoring its deadline", d)
 		}
+		if c.Abandoned() != 1 {
+			t.Fatalf("Abandoned() = %d, want 1", c.Abandoned())
+		}
 		// Reclaimable once the session is gone and the start lease has expired.
 		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
 		deadline := time.Now().Add(10 * time.Second)
@@ -949,6 +952,77 @@ func TestRowLockBlocksReclaimOfLapsedLease(t *testing.T) {
 		}
 		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'thief', 10, '1 minute')`).Scan(&claimed); err != nil || claimed != 1 {
 			t.Fatalf("after the handler transaction ended the lapsed job was not reclaimable: %d err=%v", claimed, err)
+		}
+	})
+}
+
+// Review round 8: a heartbeat never shortens a job's lease (a just-started job
+// holds a longer run lease) and never waits on a row a running handler locked.
+func TestHeartbeatNeverShortensOrWaits(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		var tok uuid.UUID
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_claim_token FROM orphis_claim_jobs('work', 'w', 1, '1 hour')`).Scan(&tok); err != nil {
+			t.Fatal(err)
+		}
+		heartbeat := func(ctx context.Context) (int64, error) {
+			var n int64
+			err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+				if err := store.WithTenant(ctx, tx, tenantA); err != nil {
+					return err
+				}
+				var err error
+				n, err = db.New(tx).HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 1e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{tok}})
+				return err
+			})
+			return n, err
+		}
+		if n, err := heartbeat(e.ctx); err != nil || n != 1 {
+			t.Fatalf("heartbeat: n=%d err=%v", n, err)
+		}
+		var long bool
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(e.ctx, `SELECT lease_until > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&long)
+		}); err != nil || !long {
+			t.Fatalf("a 1s heartbeat shortened a 1h lease (err=%v)", err)
+		}
+		// A handler holds the row: the heartbeat skips it at once instead of waiting.
+		tx, err := e.pool.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(e.ctx)
+		if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.New(tx).LoadClaimedJob(e.ctx, db.LoadClaimedJobParams{TenantID: tenantA, ID: id, ClaimToken: uuid.NullUUID{UUID: tok, Valid: true}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(e.ctx, 2*time.Second)
+		defer cancel()
+		if n, err := heartbeat(ctx); err != nil || n != 0 {
+			t.Fatalf("heartbeat on a handler-locked row: n=%d err=%v, want 0 rows without waiting", n, err)
+		}
+	})
+}
+
+// Review round 8: the default backoff tolerates a non-positive attempt count
+// (it used to panic on a negative shift).
+func TestDefaultBackoffToleratesOddAttempts(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `UPDATE jobs SET attempts = -1 WHERE tenant_id = $1 AND id = $2`, tenantA, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c := consumer(t, e, queue.Config{Worker: "w"}) // default Backoff
+		if _, err := c.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { return errors.New("boom") }); err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 {
+			t.Fatalf("job: %+v, want queued after the failed attempt", r)
 		}
 	})
 }

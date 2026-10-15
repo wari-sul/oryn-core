@@ -31,13 +31,17 @@ SELECT payload FROM jobs
 WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running'
 FOR NO KEY UPDATE;
 
--- HeartbeatJobs renews the lease of claimed, not-yet-started jobs of one tenant
--- and returns the ids it still holds (a missing id was lost to a reclaim).
--- name: HeartbeatJobs :many
-UPDATE jobs SET locked_at = now(), lease_until = now() + sqlc.arg(lease)::interval
-WHERE tenant_id = sqlc.arg(tenant_id) AND status = 'running'
-  AND claim_token = ANY(sqlc.arg(tokens)::uuid[])
-RETURNING id;
+-- HeartbeatJobs renews the lease of this consumer's claimed, not-yet-started
+-- jobs of one tenant. It never shortens a lease (a job that just started holds a
+-- longer run lease) and never waits on a row a handler has locked.
+-- name: HeartbeatJobs :execrows
+UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + sqlc.arg(lease)::interval)
+WHERE id IN (
+    SELECT h.id FROM jobs h
+    WHERE h.tenant_id = sqlc.arg(tenant_id) AND h.status = 'running'
+      AND h.claim_token = ANY(sqlc.arg(tokens)::uuid[])
+    FOR NO KEY UPDATE SKIP LOCKED
+);
 
 -- ReleaseJobs hands back claimed jobs that did not run to completion because the
 -- consumer is shutting down, refunding the claim's attempt.

@@ -97,11 +97,14 @@ func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (string, error
 	return status, err
 }
 
-const heartbeatJobs = `-- name: HeartbeatJobs :many
-UPDATE jobs SET locked_at = now(), lease_until = now() + $1::interval
-WHERE tenant_id = $2 AND status = 'running'
-  AND claim_token = ANY($3::uuid[])
-RETURNING id
+const heartbeatJobs = `-- name: HeartbeatJobs :execrows
+UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + $1::interval)
+WHERE id IN (
+    SELECT h.id FROM jobs h
+    WHERE h.tenant_id = $2 AND h.status = 'running'
+      AND h.claim_token = ANY($3::uuid[])
+    FOR NO KEY UPDATE SKIP LOCKED
+)
 `
 
 type HeartbeatJobsParams struct {
@@ -110,26 +113,15 @@ type HeartbeatJobsParams struct {
 	Tokens   []uuid.UUID
 }
 
-// HeartbeatJobs renews the lease of claimed, not-yet-started jobs of one tenant
-// and returns the ids it still holds (a missing id was lost to a reclaim).
-func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, heartbeatJobs, arg.Lease, arg.TenantID, arg.Tokens)
+// HeartbeatJobs renews the lease of this consumer's claimed, not-yet-started
+// jobs of one tenant. It never shortens a lease (a job that just started holds a
+// longer run lease) and never waits on a row a handler has locked.
+func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatJobs, arg.Lease, arg.TenantID, arg.Tokens)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	var items []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const loadClaimedJob = `-- name: LoadClaimedJob :one
