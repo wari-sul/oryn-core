@@ -118,7 +118,7 @@ Rule: none of these are differentiators until **demonstrated**. Every design par
 6. **No courier/payment integrations** — manual-first is right for launch economics; Omnistra already *claims* courier routing. Counter with "manual that actually works" + premium-tier integration roadmap.
 7. **Single-region, small team** — Meta App Review dependency, SRE burden, hiring risk; REVE Chat has a BD dev center (and competes for the same engineers).
 8. **No pricing/packaging defined** (management-owned) — competitors range $11–$150+/mo; we have no anchor yet. Engineering constraint to communicate upward: infra cost ceiling per tier.
-9. **Metrics/SLAs undefined** — no p95 latency targets, no oversell tolerance, no resolution-rate target ⇒ nothing to prove the wedge with.
+9. ~~**Metrics/SLAs undefined** — no p95 latency targets, no oversell tolerance, no resolution-rate target ⇒ nothing to prove the wedge with.~~ **Addressed** by CONCEPT §8.7 (p95 first-reply targets, oversell = exactly 0, burst pass lines); a resolution-rate target remains with the kill criteria (AUDIT P1-3).
 10. **Data-protection posture undocumented** — we will store PII (addresses, phones, payment screenshots) for many tenants' customers. No retention policy written.
 11. **Competitive intel is secondhand** — no teardowns performed; we have never logged into any competitor product.
 

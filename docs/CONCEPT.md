@@ -2,7 +2,7 @@
 
 **Multi-tenant AI sales & support agent platform for social-commerce merchants**
 
-> Draft v0.4 — frontend-deployment clarification + gateway/IE alias (§10); full audit trail in `AUDIT.md` (§10–§12), Oct 2026.
+> Draft v0.5 — SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13), per AUDIT §13 A3-12; v0.4: frontend-deployment clarification + gateway/IE alias (§10); full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
 > **Locked decisions:** pilot market **Bangladesh** · **ICP: medium-to-large f-commerce shops** · **core wedge: flash-sale burst capacity** (100+ concurrent DMs vs a handful of staff; 24/7; first-come-first-served) · channels **Messenger → WhatsApp → others** · backend **Go** · own inventory system + CSV/Excel import from day one · catalog doubles as product **knowledge base** (custom specs/FAQ) · returns/refunds by support agent from day one · **courier & payment operations manual from day one** (staff-confirmed loop; API integrations a later release, premium tiers only) · **v1 staff confirm/approve via one-tap notification actions** (Telegram inline buttons / email signed links) · escalation: v1 staff notifications → v1.5 staff inbox → v1.6 unified inbox · ASR in v1.3 · **bargaining: tenant-configurable** (on/off, ranges, floor-refusal) · **onboard tenants only after prod deploy + 2 package tiers ship** (platform-side onboarding, platform admin dashboard) · pricing/packages owned by management.
 > Primary model candidate: DeepSeek V4.1 Flash (`deepseek-flash`) — pending validation.
 
@@ -107,6 +107,7 @@ The merchant keeps their existing shop presence (e.g. a Facebook Page). Orphis i
 - **Staff notification channels: tenant-configurable** — email, Telegram. WhatsApp text notifications = higher-tier package (backlog).
 - **One-tap actions in notifications (v1)**: payment items carry *Received / Not received*; order items carry *Approve / Reject*. Telegram inline buttons; email uses signed one-time action links. A tap/click hits the same internal transition API the dashboard uses — mapped to the staff account with role checks, idempotent (first tap wins), and audit-logged. The dashboard queue mirrors the same items.
 - Abandoned-checkout follow-up (policy-permitting; opt-in aware).
+- **Out-of-window confirmations (P0-2, AUDIT §10)**: when a confirmation (e.g. "payment confirmed, order placed") arrives after the channel window has closed — (a) arm it in a **pending-news** store and deliver it instantly on the customer's next inbound message (which reopens the window); (b) set expectations at checkout ("management confirms within office hours — message us 'status' anytime"); (c) **SMS fallback** to the phone number already collected for COD, via a local SMS gateway. WhatsApp utility templates are the later sanctioned path; unofficial automation stays excluded (§4.11).
 
 ### 4.9 Analytics (all paying tenants, from day one) — proposed spec
 Purpose: (a) make the subscription's value visible **daily**, not only during bursts; (b) give merchant teams an operations screen; (c) feed platform health and credit metering.
@@ -347,7 +348,7 @@ Key choices to validate:
 | Risk | Mitigation |
 |---|---|
 | LLM hallucinates stock/price/orders | Hard rule: facts only from tool results; confirm-before-commit; audit logs |
-| Overselling under race | Reservations + TTL + ledger-based stock |
+| Overselling under race | Atomic conditional decrement + ledger-based stock; **burst mode: no hold while chatting — first commit at checkout completion wins** (§8.2), with expired/failed payments releasing stock to the waitlist; reservations + TTL outside burst mode |
 | Payment fraud (fake screenshots) | Staff approval gate, dedupe/amount/velocity checks |
 | Meta policy/pricing shifts | Model gateway + channel abstraction; monitor policy; multi-channel |
 | Cost blowout per conversation | Metering, caching, tiered models, quotas, response caps |

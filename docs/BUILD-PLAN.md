@@ -1,6 +1,6 @@
 # BUILD-PLAN — Sprint 1: Vertical Spine + Simulator
 
-> v1.2 · Oct 2026 · Companion to `CONCEPT.md` (v0.4), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit, §13–§14 T2 audits).
+> v1.2 · Oct 2026 · Companion to `CONCEPT.md` (v0.5), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit, §13–§14 T2 audits).
 > Changelog: **v1.2** — retro-bump for the unversioned access-model edits in `0d0c510` and `d520257`, plus R1 (AUDIT §13/§14): §4.6 rule wording, §5 tool count + Makefile targets, §6 constraints back-documented and access model updated, T2 acceptance "0 rows", §7.2 tool-name mapping, §11 `ADMIN_TOKEN`.
 > **This document is written to be executed by AI coding agents under 1 human reviewer.** Task cards are independent units of work with explicit acceptance tests. Frozen interfaces may not be changed without human approval.
 > Target: **1–2 focused human-days** (agents generate; human reviews invariants + runs acceptance). Realistic elapsed: 2–3 days (see AUDIT §11).

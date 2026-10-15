@@ -1,11 +1,13 @@
 # Orphis — Project Audit & Validation Report
 
-> v1.0 · Oct 2026 · Audits `CONCEPT.md` (v0.3) and `COMPETITORS.md` (v0.1)
+> v1.0 · Oct 2026 · §1–§9 audit `CONCEPT.md` (v0.3) and `COMPETITORS.md` (v0.1) and are **historical (pre-§10)**; §10–§14 are later addenda covering CONCEPT v0.4+, BUILD-PLAN and the T2 implementation.
 > Method: full re-read + cross-reference of every section + adversarial review against the founder's decisions and the grill sessions. Structural doc errors were fixed during this audit and are marked ✅; unresolved items remain listed.
 
 ---
 
 ## 1. Verdict summary
+
+> **Historical (pre-§10).** §1–§9 record the original audit of CONCEPT v0.3; later resolutions are in §10–§14.
 
 **The concept is internally coherent, differentiated, and buildable — but it is not yet *startable*.** Three things gate the first line of code:
 
@@ -169,6 +171,8 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 
 ## 8. Recommended next actions (ordered)
 
+> Historical (pre-§10): superseded by §10's recalibrated plan and BUILD-PLAN Sprint 1.
+
 1. **Management:** ratify team & timeline (§16-5), package tiers, kill criteria (P1-3).
 2. **Engineering v0:** agent spike; Meta app verification start; pgBackRest + restore drill; DeepSeek key-policy check; Meta window-policy documentation pass (P0-2).
 3. **Market v0:** 1–2 shadow-phase merchants secured; 200-DM sample audit (voice/image/Banglish share; top questions; stock-sheet reality check).
@@ -182,18 +186,18 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 | `CONCEPT.md` | Master concept & decisions — single source of truth | v0.3, audited |
 | `COMPETITORS.md` | Landscape, gaps, watchlist | v0.1 |
 | `AUDIT.md` | This report | v1.0 |
-| Next: `DATA-MODEL.md` | Schema draft (tenants, catalog, ledger, orders, payments, conversations, events) | To create |
+| ~~Next: `DATA-MODEL.md`~~ | Schema draft (tenants, catalog, ledger, orders, payments, conversations, events) | Never created — superseded by `BUILD-PLAN.md` §6 + `migrations/` |
 | Later: `OPS.md` / `SPEC-*.md` | Runbooks / build specs | Deferred |
 
 ---
 
 ### Sign-off checklist — "ready to build v1"
 
-- [ ] §16-5 team & timeline ratified
+- [x] §16-5 team & timeline ratified — resolved by §10 P0-1 (1 human dev + AI agents; sprint of ~1–2 focused days)
 - [ ] Kill criteria ratified (P1-3)
 - [ ] v0 spike executed; model choice confirmed or gateway fallback activated
-- [ ] Meta window mechanism decided (P0-2) after policy pass
-- [ ] Shadow-phase merchants secured (P0-3)
+- [ ] Meta window mechanism decided (P0-2) after policy pass — recommendation settled in §10 (pending-news + expectation setting + SMS fallback); the policy pass is still open (§12 A2-7)
+- [ ] Shadow-phase merchants secured (P0-3) — consciously deferred by founder decision (§10)
 - [ ] DeepSeek key policy verified (P1-5)
 - [ ] First restore drill passed (RTO measured)
 - [ ] v1 slip-list pre-agreed with management
@@ -206,7 +210,7 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 
 - AI agents multiply throughput on scaffolding, boilerplate, CRUD, tests, adapters — and this doc set (decisions, ledger, specs) is unusually agent-executable raw material. The 6–12 engineer-month estimate no longer applies as written.
 - What AI does **not** accelerate: **Meta App Review (calendar-bound)**, model/eval tuning loops (empirical), burst load testing (infra + iteration), field validation, and the human's review/verification of AI-written code — **the human is the verification bottleneck**, so the sprint must produce testable vertical slices, with the **simulator as the acceptance harness**.
-- **Revised first-sprint scope (~1–2 days)**: vertical spine only — repo scaffold; channel gateway with **mock channel** (HMAC verify, dedupe, enqueue); core: job queue + orchestrator state machine + agent loop with 3–4 tools (`catalog.lookup`, `stock.check`, order draft/commit); minimal stock ledger + orders.
+- **Revised first-sprint scope (~1–2 days)**: vertical spine only — repo scaffold; channel gateway with **mock channel** (HMAC verify, dedupe, enqueue); core: job queue + orchestrator state machine + agent loop with 3–4 tools (`catalog.lookup`, `stock.check`, order draft/commit) [superseded: the sprint ships five tools — BUILD-PLAN §7.2]; minimal stock ledger + orders.
 - **Explicitly deferred**: dashboards/UI (Tabler later), **real Meta integration** (App Review starts in parallel — it is calendar-bound, not work-bound), credits/billing, ASR, returns flow, notifications bots.
 - **First acceptance criterion**: the synthetic burst test passes the §8.7 pass lines on the skeleton (100 parallel commits vs stock 20 → exactly 20 wins; webhook ACK p99; conversation snapshot correctness).
 
@@ -249,7 +253,7 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 - **A2-2 — T1 card stale (fixed).** The card still ordered `git init` + initial commit; both already happened (repo initialized, remote `origin` configured, `97f69e4`). Card now reads "on top of the existing git repo — do NOT re-init".
 - **A2-3 — Layout tree root mislabeled (fixed).** §5 said `orphis/`; now names the real repo root with a "= working directory" note.
 - **A2-4 — Uncommitted doc edits (fixed).** CONCEPT changes made after the initial push (frontend-deployment clarification; gateway/IE alias) are committed alongside this audit — repo/local parity restored.
-- **A2-5 — Predecessor repos (resolved).** `orhis-ai-agent` + `orhis-web` archived Oct 2026 (`isArchived: true`) — reversible anytime (Settings → Unarchive, or API `-F archived=false`). AGENTS.md additionally warns agents off them.
+- **A2-5 — Predecessor repos (resolved).** `wari-sul/orphis-ai-agent` + `wari-sul/orphis-web` archived Oct 2026 (`isArchived: true`) — reversible anytime (Settings → Unarchive, or API `-F archived=false`). AGENTS.md additionally warns agents off them.
 - **A2-6 — `CLAUDE.md` import (resolved).** Verified Oct 2026 in the first Claude Code session — `AGENTS.md` loaded correctly via the `@AGENTS.md` import.
 - **A2-7 — Standing pre-build gates unchanged.** Meta App Review initiation, T13 scheduling, P0-2 policy pass — calendar items, none moved (§10).
 - **A2-8 — Instance-count clarity (noted).** Sprint has three binaries: `gateway` + `core` (the two deployed instance types) and `sim` — a **dev-time tool, never deployed**. Single answer to the "how many instances" question.
@@ -261,7 +265,7 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 
 ## 13. Audit #3 — T2 materialization readiness & audit-trail accuracy (Oct 2026)
 
-**Scope & method.** Committed state only. The session began at `0d0c510` (spec only); mid-session the build agent committed T2 locally as **`81c1e8a`** (not pushed; `origin/main` = `0d0c510`) and the human directed the audit to cover it — so §6 was checked against CONCEPT *and* against the DDL it became. T2 touched no docs (`git diff 0d0c510 81c1e8a -- docs AGENTS.md` is empty), so BUILD-PLAN line refs below hold for both commits. **Late update:** while this section was being written, `d520257` (docs, 3 lines in place in BUILD-PLAN §6, so the line refs still hold) landed, resolving most of A3-7 and T2 Q1–Q3. Findings below are marked against it. All runtime evidence: a `git archive` of `81c1e8a` run with Go 1.27.2 against an **isolated, fresh `postgres:16` container** (own name/port; the dev compose stack was not touched). Earlier audit sections were treated as claims, not evidence.
+**Scope & method.** Committed state only. The session began at `0d0c510` (spec only); mid-session the build agent committed T2 locally as **`81c1e8a`** (not pushed; `origin/main` = `0d0c510`) and the human directed the audit to cover it — so §6 was checked against CONCEPT *and* against the DDL it became. [Reviewer note: 81c1e8a reached origin/main via a docs push; CI run 38653041885 green, including the postgres service container and the drift check.] T2 touched no docs (`git diff 0d0c510 81c1e8a -- docs AGENTS.md` is empty), so BUILD-PLAN line refs below hold for both commits. **Late update:** while this section was being written, `d520257` (docs, 3 lines in place in BUILD-PLAN §6, so the line refs still hold) landed, resolving most of A3-7 and T2 Q1–Q3. Findings below are marked against it. All runtime evidence: a `git archive` of `81c1e8a` run with Go 1.27.2 against an **isolated, fresh `postgres:16` container** (own name/port; the dev compose stack was not touched). Earlier audit sections were treated as claims, not evidence.
 
 ### 13.1 Verified as stated
 
@@ -354,7 +358,7 @@ Zero real merchant conversations, stock-sheet samples, or voice-share measuremen
 3. **A3-3 (P1)** — `CREATE ROLE` race: deterministic CI failure once a second package uses `storetest` (T3); one-line fix verified.
 
 ### 13.5 Could NOT verify
-- CI for `81c1e8a` (not pushed) — reproduced locally only (same image, same commands, fresh cluster).
+- CI for `81c1e8a` (not pushed) — reproduced locally only (same image, same commands, fresh cluster). [Reviewer note: 81c1e8a reached origin/main via a docs push; CI run 38653041885 green, including the postgres service container and the drift check.]
 - `make up` from a clean clone, and the PR note's dev-DB results (`make migrate`/`make seed` ×2, counts on the dev volume) — the dev stack was deliberately left untouched; seed counts confirmed only via tests on the isolated cluster.
 - Production access model (non-superuser owner, `GRANT orphis_app TO <owner>`, FORCE RLS on owner-run seeds) — not exercised.
 - Origin of the "14" count beyond the PR note's statement; the earlier dpkg-conffile error (in no committed doc).

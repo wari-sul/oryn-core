@@ -37,7 +37,7 @@
 ## 3. Design phase (when UI work starts — post-sprint)
 
 - **Stack ≠ design quality.** Tabler is plain HTML/CSS — full visual freedom via CSS custom properties, custom components on top. No build step = the fastest generate→preview→iterate loop for an LLM-driven design session.
-- Suggested flow: **2–3 concept screens against real-ish data** (from live/sim output — this makes design decisions concrete) → human picks a direction → apply across the 13-screen inventory (§2) → Bangla typography pass (§5).
+- Suggested flow: **2–3 concept screens against real-ish data** (from live/sim output — this makes design decisions concrete) → human picks a direction → apply across the 14-row screen inventory (§2) → Bangla typography pass (§5).
 - Design priorities specific to this product: Bangla typography quality · merchant trust cues around order/verification states · density/legibility of queue tables on 1366px merchant laptops.
 - The SPA escape hatch stays open (per CONCEPT §10): if component-ecosystem needs later outweigh ops simplicity, the decision point is this phase — not now.
 
@@ -45,7 +45,7 @@
 
 - **Theming**: brand palette via Tabler's CSS custom properties; font stack = Bangla font (Noto Sans Bengali / Hind Siliguri) with Inter fallback for Latin/numerals — test metrics inside Tabler components once (buttons/tables/dense rows).
 - **Integration**: Go templates + HTMX — one base layout + per-screen partials; **SSE** for Live/Queue/Inbox views; no SPA, no npm pipeline.
-- **Assets vendored** in-repo (no CDN for the dashboard); Icons as inline-SVG subset (smaller payload) or webfont.
+- **Assets vendored** in-repo (no third-party CDN links such as jsDelivr/unpkg); served by our own nginx/CDN in front, per CONCEPT §10. Icons as inline-SVG subset (smaller payload) or webfont.
 - **Currency/format**: Tk formatting helpers in templates; `lang="bn"` with per-string handling (Bangla labels are on us — Tabler ships English only).
 
 ## 4. What Tabler does NOT give us (live in the build backlog)
