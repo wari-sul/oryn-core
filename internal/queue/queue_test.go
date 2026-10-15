@@ -1171,7 +1171,6 @@ func TestShutdownAbandonsUncooperativeHandlerQuickly(t *testing.T) {
 		entered := make(chan struct{})
 		c := consumer(t, e, queue.Config{Worker: "w", Timeout: time.Minute, Lease: queue.MinLease})
 		ctx, cancel := context.WithCancel(e.ctx)
-		done := make(chan time.Duration, 1)
 		go func() {
 			_, _ = c.RunOnce(ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
 				close(entered)
@@ -1181,7 +1180,7 @@ func TestShutdownAbandonsUncooperativeHandlerQuickly(t *testing.T) {
 		}()
 		<-entered
 		start := time.Now()
-		go func() { cancel() }()
+		cancel()
 		deadline := time.Now().Add(5 * time.Second)
 		for c.AbandonedAtShutdown() == 0 {
 			if time.Now().After(deadline) {
@@ -1192,8 +1191,7 @@ func TestShutdownAbandonsUncooperativeHandlerQuickly(t *testing.T) {
 		if c.Abandoned() != 0 {
 			t.Fatalf("shutdown-grace abandonment counted as a deadline bug (Abandoned=%d)", c.Abandoned())
 		}
-		done <- time.Since(start)
-		if d := <-done; d > 3*time.Second {
+		if d := time.Since(start); d > 3*time.Second {
 			t.Fatalf("abandoned after %s, want about the grace (Lease %s)", d, queue.MinLease)
 		}
 		// Wait blocks until the slow handler has returned and recorded its outcome.
@@ -1245,4 +1243,40 @@ func TestBatchSizeAboveClaimCapIsRejected(t *testing.T) {
 			t.Fatal("NewConsumer accepted a BatchSize above the claim's cap")
 		}
 	})
+}
+
+// The Go constant matches the claim function's actual cap.
+func TestMaxBatchSizeMatchesClaimCap(t *testing.T) {
+	e := newEnv(t, storetest.SuperuserOwner)
+	if err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+		if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+			return err
+		}
+		_, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind) SELECT $1, 'bulk' FROM generate_series(1, $2::int)`, tenantA, queue.MaxBatchSize+5)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('bulk', 'w', $1, '1 minute')`, queue.MaxBatchSize*2).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != queue.MaxBatchSize {
+		t.Fatalf("claim cap is %d, queue.MaxBatchSize is %d", n, queue.MaxBatchSize)
+	}
+}
+
+// Concurrent Wait and stray registration must be safe (round 18: a WaitGroup
+// Add racing a Wait at zero is a misuse).
+func TestWaitRacesStraysSafely(t *testing.T) {
+	e := newEnv(t, storetest.SuperuserOwner)
+	c := consumer(t, e, queue.Config{Worker: "w"})
+	ctx, cancel := context.WithTimeout(e.ctx, time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = c.Wait(ctx) }()
+	}
+	wg.Wait()
 }

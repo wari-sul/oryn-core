@@ -150,9 +150,9 @@ const claimTimeout = 3 * time.Second
 type Consumer struct {
 	pool                *pgxpool.Pool
 	cfg                 Config
-	abandoned           atomic.Int64   // handler ignored its deadline (a bug)
-	abandonedAtShutdown atomic.Int64   // handler slower than the shutdown grace
-	strays              sync.WaitGroup // abandoned handlers still running
+	abandoned           atomic.Int64 // handler ignored its deadline (a bug)
+	abandonedAtShutdown atomic.Int64 // handler slower than the shutdown grace
+	strays              strayCount   // abandoned handlers still running
 }
 
 // AbandonedAtShutdown counts handlers that had not returned within the shutdown
@@ -165,12 +165,58 @@ func (c *Consumer) AbandonedAtShutdown() int64 { return c.abandonedAtShutdown.Lo
 // handler then finishes properly (its work kept, or the job released under the
 // one rule) instead of leaving its job held until the run lease expires.
 func (c *Consumer) Wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() { c.strays.Wait(); close(done) }()
+	return c.strays.wait(ctx)
+}
+
+// strayCount tracks abandoned handlers that are still running. Unlike a
+// sync.WaitGroup, increments may race with waits (Consume can run on several
+// goroutines while another calls Wait), and a timed-out wait leaves nothing
+// behind.
+type strayCount struct {
+	mu      sync.Mutex
+	n       int
+	waiters []chan struct{}
+}
+
+func (s *strayCount) add() {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+}
+
+func (s *strayCount) done() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.n--
+	if s.n == 0 {
+		for _, w := range s.waiters {
+			close(w)
+		}
+		s.waiters = nil
+	}
+}
+
+func (s *strayCount) wait(ctx context.Context) error {
+	s.mu.Lock()
+	if s.n == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	w := make(chan struct{})
+	s.waiters = append(s.waiters, w)
+	s.mu.Unlock()
 	select {
-	case <-done:
+	case <-w:
 		return nil
 	case <-ctx.Done():
+		s.mu.Lock()
+		for i, x := range s.waiters {
+			if x == w {
+				s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
+				break
+			}
+		}
+		s.mu.Unlock()
 		return ctx.Err()
 	}
 }
@@ -207,7 +253,9 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 }
 
 // Consume processes jobs of kind until ctx is cancelled, then returns nil.
-// Handler failures are retried/dead-lettered and logged, never returned.
+// Handler failures are retried/dead-lettered and logged, never returned. A
+// handler still running after the shutdown grace may outlive Consume: call Wait
+// before closing the pool or exiting.
 func (c *Consumer) Consume(ctx context.Context, kind string, h Handler) error {
 	failures := 0
 	for {
@@ -541,7 +589,11 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 // context is abandoned after Timeout+Lease so the consumer moves on, without this
 // goroutine touching the transaction again (pgx connections are not safe for
 // concurrent use). The handler's goroutine keeps the transaction — and so the
-// job's row lock — and calls finishLate with its result when it finally returns.
+// job's row lock, for as long as the session lives — and calls finishLate with
+// its result when it finally returns. (If one of the handler's own queries was
+// cut off by its deadline, pgx closed the connection: the lock is gone and only
+// the run lease protects the job — a handler that then ignores the error and
+// carries on is out of contract.)
 func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Handler, finishLate func(herr error)) (err error, abandoned bool) {
 	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	var (
@@ -557,7 +609,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		if gaveUp {
 			mu.Unlock()
 			finishLate(err)
-			c.strays.Done()
+			c.strays.done()
 			return
 		}
 		finished = true
@@ -593,7 +645,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		return <-done, false
 	}
 	gaveUp = true
-	c.strays.Add(1) // released by the handler goroutine once finishLate is done
+	c.strays.add() // done by the handler goroutine once finishLate has run
 	mu.Unlock()
 	if atShutdown {
 		c.abandonedAtShutdown.Add(1)

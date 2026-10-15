@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -1005,5 +1006,27 @@ func TestMigrateToIsANoOpAtTheCurrentVersion(t *testing.T) {
 	}
 	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
 		t.Fatalf("MigrateTo(current): %v", err)
+	}
+}
+
+// A positive sub-millisecond lock timeout must not become "0ms" (which disables
+// lock_timeout) — round 18.
+func TestWithTenantLockTimeoutRoundsUp(t *testing.T) {
+	e := newEnv(t, storetest.SuperuserOwner)
+	err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+		if err := store.WithTenantLockTimeout(e.ctx, tx, tenantA, 500*time.Microsecond); err != nil {
+			return err
+		}
+		var v string
+		if err := tx.QueryRow(e.ctx, `SHOW lock_timeout`).Scan(&v); err != nil {
+			return err
+		}
+		if v != "1ms" {
+			t.Errorf("lock_timeout = %q, want 1ms", v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -67,8 +67,10 @@ func withTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout 
 			tenantID.String(), AppRole)
 		return err
 	}
+	// Round up: a sub-millisecond value must not become "0ms", which disables it.
+	ms := (lockTimeout + time.Millisecond - 1) / time.Millisecond
 	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true), set_config('lock_timeout', $3, true)",
-		tenantID.String(), AppRole, fmt.Sprintf("%dms", lockTimeout.Milliseconds()))
+		tenantID.String(), AppRole, fmt.Sprintf("%dms", ms))
 	return err
 }
 

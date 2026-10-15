@@ -92,6 +92,9 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE
+    -- The per-call batch cap; internal/queue.MaxBatchSize must match (tested).
+    n integer := least(greatest(p_max_jobs, 1), 1000);
 BEGIN
     IF p_lease IS NULL OR p_lease <= interval '0' THEN
         RAISE EXCEPTION 'orphis_claim_jobs: lease must be positive' USING ERRCODE = '22023';
@@ -112,20 +115,20 @@ BEGIN
         FROM public.jobs q
         WHERE q.kind = p_kind AND q.status = 'queued' AND q.run_at <= now()
         ORDER BY q.run_at, q.id
-        LIMIT least(greatest(p_max_jobs, 1), 1000)
+        LIMIT n
         FOR UPDATE SKIP LOCKED
     ), due_expired AS (
         SELECT r.id, r.run_at
         FROM public.jobs r
         WHERE r.kind = p_kind AND r.status = 'running' AND r.lease_until < now()
         ORDER BY r.lease_until, r.id
-        LIMIT least(greatest(p_max_jobs, 1), 1000)
+        LIMIT n
         FOR UPDATE SKIP LOCKED
     ), picked AS (
         SELECT d.id
         FROM (SELECT * FROM due_queued UNION ALL SELECT * FROM due_expired) d
         ORDER BY d.run_at, d.id
-        LIMIT least(greatest(p_max_jobs, 1), 1000)
+        LIMIT n
     )
     , claimed AS (
         UPDATE public.jobs j
