@@ -129,7 +129,7 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 }
 ```
 
-`dedupe_key` is **channel- and account-scoped** (A3-8): platform message ids are only unique within an account, so a bare `<id>` could collide across tenants. Per type: `message.in` → `<channel>:<channel_account_id>:msg:<channel_msg_id>` · `message.out` → `out:<message_id>` (the outbound `messages` row) · `staff.action` → `staff:<verification_id>:<action>` · `delivery.update` → `delivery:<order_id>:<fulfillment_state>`. Payloads: `message.in` as above; `message.out` `{conversation_ref, text}` (the gateway's send task, T4); `staff.action` (T10) `{action: "confirm"|"reject", verification_id, staff_ref}`.
+`dedupe_key` is **channel- and account-scoped** (A3-8): platform message ids are only unique within an account, so a bare `<id>` could collide across tenants. Per type: `message.in` → `<channel>:<channel_account_id>:msg:<channel_msg_id>` · `message.out` → `out:<message_id>` (the outbound `messages` row) · `staff.action` → `staff:<verification_id>` (first tap wins, CONCEPT §4.8 — a later confirm/reject for the same verification is a duplicate) · `delivery.update` → `delivery:<order_id>:<fulfillment_state>`. Payloads: `message.in` as above; `message.out` `{conversation_ref, text}` (the gateway's send task, T4); `staff.action` (T10) `{action: "confirm"|"reject", verification_id, staff_ref}`.
 
 ### 7.2 Tool contracts (JSON; tenant-scoped server-side) — `internal/tools`
 
@@ -171,7 +171,7 @@ Deliverable: migrations §6; RLS policies; sqlc config + generated store; `store
 Acceptance: `make migrate` idempotent; RLS test: query without tenant set returns 0 rows.
 
 **T3 · Job queue module** — [M]
-Deliverable: `internal/queue` — `Enqueue(tx, kind, payload, dedupeKey, runAt)`, `Consume(ctx, kind, handler)` with SKIP LOCKED, heartbeat, retry/backoff, dead-letter after N attempts. `Enqueue` runs inside a `WithTenant` transaction and takes the job's `tenant_id` from that scope (RLS `WITH CHECK` enforces it). Consumers claim across tenants **only** through the SECURITY DEFINER function `orphis_claim_jobs(kind, worker, limit, lease)` (§6 A3-4 spec; also reclaims jobs whose lease expired), which returns `(id, tenant_id, payload, attempts)`; the handler, heartbeat, completion and failure updates then run under `WithTenant(job.tenant_id)`. `jobs.status` gets a CHECK: `queued / running / done / dead` (dead-letter = `dead`). Adds the A3-4 catalog test.
+Deliverable: `internal/queue` — `Enqueue(tx, kind, payload, dedupeKey, runAt)`, `Consume(ctx, kind, handler)` with SKIP LOCKED, heartbeat, retry/backoff, dead-letter after N attempts. `Enqueue` runs inside a `WithTenant` transaction and takes the job's `tenant_id` from that scope (RLS `WITH CHECK` enforces it). Consumers claim across tenants **only** through the SECURITY DEFINER function `orphis_claim_jobs(kind, worker, max_jobs, lease)` (§6 A3-4 spec; also reclaims jobs whose lease expired), which returns `(id, tenant_id, payload, attempts)`; the handler, heartbeat, completion and failure updates then run under `WithTenant(job.tenant_id)`. `jobs.status` gets a CHECK: `queued / running / done / dead` (dead-letter = `dead`). Adds the A3-4 catalog test.
 Acceptance: 1000 jobs / 8 consumers / each exactly-once; duplicate `dedupe_key` inserts one row; consumer crash without completion → retried.
 
 **T4 · Gateway: mock channel + ACK timing** — [M]
@@ -199,7 +199,7 @@ Deliverable: wire tools into the state machine for Flow A (inquiry → variant �
 Acceptance: scripted end-to-end tests per flow; transcript JSONL written per conversation.
 
 **T10 · Payment verification stub + pending_news** — [M]
-Deliverable: `payment_verifications` created **against the existing order** (A3-1 Option A — the order already exists at `order_committed`) on the prepay/COD-deposit route; add partial `unique(tenant_id, txn_id) WHERE txn_id IS NOT NULL` (CONCEPT §8.3 txn-ID uniqueness); `staff.action` event confirms/rejects (simulator injects); on confirm → `payment_state = payment_confirmed` → resume conversation → `confirmed`; on reject or expiry → **release the committed stock to the waitlist** (expiry = a queue job enqueued at `order_committed` with `run_at` = now + the tenant's payment TTL, sprint default 30 min); if the customer's window is closed (mock flag) → arm `pending_news`, deliver on next inbound message.
+Deliverable: `payment_verifications` created **against the existing order** (A3-1 Option A — the order already exists at `order_committed`) on the prepay/COD-deposit route; add partial `unique(tenant_id, txn_id) WHERE txn_id IS NOT NULL` (CONCEPT §8.3 txn-ID uniqueness); `staff.action` event confirms/rejects (simulator injects); on confirm → `payment_state = payment_confirmed` → resume conversation → `confirmed`; on reject or expiry → **release the committed stock to the waitlist** (expiry = a queue job enqueued when the conversation enters `awaiting_verification` — plain-COD orders never expire — with `run_at` = now + the tenant's payment TTL, sprint default 30 min); if the customer's window is closed (mock flag) → arm `pending_news`, deliver on next inbound message.
 Acceptance: confirm resumes conversation; replay/reject paths; stock released on reject; duplicate `txn_id` rejected; `pending_news` delivery-on-next-message test.
 
 **T11 · Simulator** — [L]
