@@ -1075,13 +1075,11 @@ func TestRunLeaseCoversTheWholeRun(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// runHold for this config, counted from start's BEGIN: start's lock wait 5
-		// + acquire 5 + runBudget (lock 5 + Timeout 60 + Lease 1 + bookkeeping 30)
-		// + rollback 5 + fallback 30 + safety margin 1 = 142s, minus the little
-		// elapsed before the handler ran. Dropping any 5s+ term fails this;
-		// TestRunHoldFormula (internal) pins every term exactly.
-		if leaseSeconds < 136 || leaseSeconds > 142 {
-			t.Fatalf("run lease is %.1fs from the handler's start, want ~142s (the full runHold formula)", leaseSeconds)
+		// runHold for this config (TestRunHoldFormula: 167s), minus the little
+		// elapsed between start and the handler. A 2s window: dropping any 5s+
+		// term (167 -> 162) fails this.
+		if leaseSeconds < 165 || leaseSeconds > 167 {
+			t.Fatalf("run lease is %.1fs from the handler's start, want ~167s (the full runHold)", leaseSeconds)
 		}
 	})
 }

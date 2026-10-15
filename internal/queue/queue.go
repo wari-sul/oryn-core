@@ -434,13 +434,15 @@ func (c *Consumer) start(ctx context.Context, j Job) (deadline time.Time, err er
 	defer conn.Release()
 	t0 := time.Now()
 	hold := c.runHold()
+	sctx, scancel := boundedCtx(ctx, startWindow, time.Time{}) // budgeted in runHold
+	defer scancel()
 	var n int64
-	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if err := c.scope(ctx, tx, j.TenantID); err != nil {
+	err = pgx.BeginFunc(sctx, conn, func(tx pgx.Tx) error {
+		if err := c.scope(sctx, tx, j.TenantID); err != nil {
 			return err
 		}
 		var err error
-		n, err = db.New(tx).StartClaimedJob(ctx, db.StartClaimedJobParams{
+		n, err = db.New(tx).StartClaimedJob(sctx, db.StartClaimedJobParams{
 			Hold: interval(hold), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
 		})
 		return err
@@ -457,16 +459,22 @@ const leaseSafetyMargin = time.Second
 
 // runHold is the run lease taken at start (see start).
 func (c *Consumer) runHold() time.Duration {
-	// The size of the run lease, counted from start's BEGIN. Correctness does not
-	// depend on this sum being exact: every later step derives its deadline from
-	// the lease (see run), so none can outlive it — the sum only makes the normal
-	// path fit: start's own lock wait, the connection wait, the run transaction
-	// (its lock wait, the handler timeout, the abandonment margin and the finish
-	// window), a rollback, and the fallback's window.
-	return lockTimeout + acquireTimeout +
-		(lockTimeout + c.cfg.Timeout + c.cfg.Lease + bookkeepingTimeout) +
-		rollbackTimeout + bookkeepingTimeout + leaseSafetyMargin
+	// The size of the run lease, counted from start's t0 (just before its BEGIN).
+	// Correctness does not depend on this sum: every step derives its deadline
+	// from the lease (see start, run), so none can outlive it. The windows are
+	// named once and used on both sides, so the normal path always fits.
+	return startWindow + acquireTimeout +
+		lockTimeout + c.cfg.Timeout + c.cfg.Lease + finishWindow +
+		rollbackTimeout + fallbackWindow + leaseSafetyMargin
 }
+
+// The run lease's tail windows, shared by runHold (which adds them) and run
+// (which reserves them).
+const (
+	startWindow    = 30 * time.Second // start's transaction after t0
+	finishWindow   = 30 * time.Second // writing the outcome in the run transaction
+	fallbackWindow = 30 * time.Second // the fresh-transaction fallback after it
+)
 
 // boundedCtx detaches ctx from cancellation and bounds it by d from now and,
 // when set, by deadline (a run lease) — the one rule for every step's deadline.
@@ -516,7 +524,7 @@ var errAbandoned = errors.New("queue: handler ignored its deadline; run abandone
 func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, lease time.Time) (herr, err error) {
 	// Every step's deadline derives from the run lease: the run transaction must
 	// end early enough to leave a rollback and the fallback inside the lease.
-	runEnd := lease.Add(-(rollbackTimeout + bookkeepingTimeout))
+	runEnd := lease.Add(-(rollbackTimeout + fallbackWindow))
 	actx, cancelAcquire := boundedCtx(ctx, acquireTimeout, runEnd)
 	conn, err := c.pool.Acquire(actx)
 	cancelAcquire()
@@ -537,9 +545,9 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 		if owned {
 			// Fresh context: fin may have expired, and a rollback that cannot be
 			// sent makes pgx discard the connection.
-			rctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+			rctx, cancel := boundedCtx(context.Background(), rollbackTimeout, lease)
 			defer cancel()
-			tx.Rollback(rctx)
+			tx.Rollback(rctx) // an expired lease just closes the connection instead
 			conn.Release()
 		}
 	}()
@@ -576,7 +584,20 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	}
 	// The handler must end early enough to leave the finish window inside the run
 	// transaction's deadline; the watchdog gives up at that deadline at the latest.
-	handlerEnd := runEnd.Add(-bookkeepingTimeout)
+	handlerEnd := runEnd.Add(-finishWindow)
+	if !time.Now().Before(handlerEnd) {
+		// The steps before it (a slow start or connection wait) used up the lease:
+		// running it now would give it no time and count an attempt it never had.
+		// Hand the job back instead, attempt refunded, in this locked transaction.
+		if err := sp.Rollback(fin); err != nil {
+			return nil, err
+		}
+		if err := releaseIn(fin, q, j.TenantID, []int64{j.ID}, []uuid.UUID{j.token}); err != nil {
+			return nil, err
+		}
+		log.Warn("queue: no time left in the run lease for the handler; released the job")
+		return nil, tx.Commit(fin)
+	}
 	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, handlerEnd, runEnd, func(herr error) {
 		// The abandoned handler returned at last: record its outcome now, in its
 		// own still-locked transaction, under the same rules as an on-time run
@@ -655,8 +676,10 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 	return nil
 }
 
-// callWithWatchdog runs the handler with its Timeout. A handler that ignores its
-// context is abandoned after Timeout+Lease so the consumer moves on, without this
+// callWithWatchdog runs the handler with its Timeout (clamped to handlerEnd). A
+// handler that ignores its context is abandoned after Timeout+Lease, or at
+// giveUp (the run transaction's lease-derived deadline) if that comes first, so
+// the consumer moves on, without this
 // goroutine touching the transaction again (pgx connections are not safe for
 // concurrent use). The handler's goroutine keeps the transaction — and so the
 // job's row lock, for as long as the session lives — and calls finishLate with
@@ -726,7 +749,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		// If it is still running past its own deadline it is the handler bug
 		// after all: count it where the alert looks.
 		go func() {
-			t := time.NewTimer(time.Until(started.Add(c.cfg.Timeout + c.cfg.Lease)))
+			t := time.NewTimer(time.Until(earliestTime(started.Add(c.cfg.Timeout+c.cfg.Lease), giveUp))) // same rule as the on-time watchdog
 			defer t.Stop()
 			select {
 			case <-strayFinished:
