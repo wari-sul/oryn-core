@@ -125,6 +125,9 @@ func (c Config) withDefaults() Config {
 // MinLease leaves each heartbeat (every Lease/3) a usable time budget.
 const MinLease = 300 * time.Millisecond
 
+// MaxBatchSize is orphis_claim_jobs' per-call cap.
+const MaxBatchSize = 1000
+
 // MaxTimeout bounds Config.Timeout+Lease (sanity bound).
 const MaxTimeout = 24 * time.Hour
 
@@ -145,9 +148,31 @@ const claimTimeout = 3 * time.Second
 // heartbeat headroom for claimed-but-unstarted jobs (one connection per tenant
 // of a batch).
 type Consumer struct {
-	pool      *pgxpool.Pool
-	cfg       Config
-	abandoned atomic.Int64
+	pool                *pgxpool.Pool
+	cfg                 Config
+	abandoned           atomic.Int64   // handler ignored its deadline (a bug)
+	abandonedAtShutdown atomic.Int64   // handler slower than the shutdown grace
+	strays              sync.WaitGroup // abandoned handlers still running
+}
+
+// AbandonedAtShutdown counts handlers that had not returned within the shutdown
+// grace; not a bug by itself (see Wait).
+func (c *Consumer) AbandonedAtShutdown() int64 { return c.abandonedAtShutdown.Load() }
+
+// Wait blocks until every abandoned handler has returned and recorded its outcome
+// itself, or ctx is done. Call it after Consume returns, before closing the pool
+// or exiting, with the shutdown time you can afford: a slow-but-cooperative
+// handler then finishes properly (its work kept, or the job released under the
+// one rule) instead of leaving its job held until the run lease expires.
+func (c *Consumer) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() { c.strays.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Abandoned counts runs abandoned because their handler ignored its deadline.
@@ -165,6 +190,9 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	cfg = cfg.withDefaults()
 	if cfg.Lease < MinLease {
 		return nil, fmt.Errorf("queue: Config.Lease %s is below MinLease %s", cfg.Lease, MinLease)
+	}
+	if cfg.BatchSize > MaxBatchSize {
+		return nil, fmt.Errorf("queue: Config.BatchSize %d exceeds MaxBatchSize %d (the claim's cap)", cfg.BatchSize, MaxBatchSize)
 	}
 	// Sanity bound: a run lease of more than a day is a configuration error.
 	if cfg.Timeout+cfg.Lease > MaxTimeout {
@@ -288,24 +316,23 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		c.release([]Job{j})
 		return
 	}
-	r, err := c.run(ctx, j, h, log)
+	herr, err := c.run(ctx, j, h, log)
 	switch {
 	case err == nil:
 		return
 	case errors.Is(err, errAbandoned):
-		// The handler ignored its deadline. Its transaction keeps the job's row
-		// lock until it returns, so no claim can take the job meanwhile; when it
-		// does return, its goroutine records the outcome itself (see run).
-		c.abandoned.Add(1)
+		// The handler did not return in time. Its transaction keeps the job's row
+		// lock until it does, so no claim can take the job meanwhile; then its
+		// goroutine records the outcome itself (see run).
 		return
 	case errors.Is(err, ErrLeaseLost):
-		log.Warn("queue: claim superseded; nothing was committed under it", "handler_ran", r.ran)
+		log.Warn("queue: claim superseded; nothing was committed under it")
 		return
 	}
-	log.Warn("queue: recording the outcome in a fresh transaction", "err", err, "handler_ran", r.ran)
+	log.Warn("queue: recording the outcome in a fresh transaction", "err", err)
 	cause := err
-	if r.herr != nil {
-		cause = r.herr
+	if herr != nil {
+		cause = herr
 	}
 	c.settle(ctx, j, log, cause)
 }
@@ -316,18 +343,18 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 // counted failure with backoff — so a persistent error (before, in or after the
 // handler) is backed off and eventually dead-lettered, never retried in a loop.
 func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause error) {
-	if ctx.Err() != nil {
+	if releaseOnFailure(ctx) {
 		c.release([]Job{j})
 		return
 	}
 	c.fail(ctx, j, log, cause)
 }
 
-// runResult tells process what happened when run could not write the outcome.
-type runResult struct {
-	ran  bool  // the handler was called
-	herr error // its error (nil: it succeeded)
-}
+// releaseOnFailure is the one outcome rule for a run that did not succeed: during
+// shutdown (the consumer's ctx is done) the job is released and the attempt
+// refunded; otherwise it is a counted failure with backoff. Used by both the
+// in-transaction path (finish) and the fresh-transaction fallback (settle).
+func releaseOnFailure(consumerCtx context.Context) bool { return consumerCtx.Err() != nil }
 
 // start commits the job's run lease, fenced by the claim token. It covers
 // everything until the outcome is written — the row-lock wait, the handler
@@ -387,14 +414,16 @@ const bookkeepingTimeout = 30 * time.Second
 // errAbandoned: the handler ignored its deadline and the run was abandoned.
 var errAbandoned = errors.New("queue: handler ignored its deadline; run abandoned")
 
-func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) (r runResult, err error) {
+// run returns the handler's error (nil if it succeeded or never ran) and, if the
+// outcome could not be written in the run transaction, why.
+func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) (herr, err error) {
 	// The connection wait is bounded on its own (and budgeted in the run lease);
 	// the bookkeeping deadline starts once the connection is held.
 	actx, cancelAcquire := context.WithTimeout(context.WithoutCancel(ctx), acquireTimeout)
 	conn, err := c.pool.Acquire(actx)
 	cancelAcquire()
 	if err != nil {
-		return r, fmt.Errorf("acquire: %w", err)
+		return nil, fmt.Errorf("acquire: %w", err)
 	}
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded: the rest of the run, plus time to record its outcome.
@@ -403,7 +432,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	tx, err := conn.Begin(fin)
 	if err != nil {
 		conn.Release()
-		return r, err
+		return nil, err
 	}
 	owned := true // false once an abandoned handler goroutine owns the transaction
 	defer func() {
@@ -418,28 +447,27 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	// idle_in_transaction_session_timeout set by operations (far above Timeout)
 	// still applies and is the last-resort backstop; see the T3 card.
 	if err := c.scope(fin, tx, j.TenantID); err != nil {
-		return r, err
+		return nil, err
 	}
 	q := db.New(tx)
 	payload, err := q.LoadClaimedJob(fin, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return r, ErrLeaseLost
+		return nil, ErrLeaseLost
 	}
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	j.Payload = payload
 	// The queue's lock bound applies to its own statements only, not to the
 	// handler's (e.g. order commits contending for a stock row).
 	if _, err := tx.Exec(fin, "SET LOCAL lock_timeout TO DEFAULT"); err != nil {
-		return r, err
+		return nil, err
 	}
 
 	sp, err := tx.Begin(fin) // savepoint: the handler's writes, and only them
 	if err != nil {
-		return r, err
+		return nil, err
 	}
-	r.ran = true
 	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, func(herr error) {
 		// The abandoned handler returned at last: record its outcome now, in its
 		// own still-locked transaction, under the same rules as an on-time run
@@ -461,10 +489,9 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	})
 	if abandoned {
 		owned = false
-		return r, errAbandoned
+		return nil, errAbandoned
 	}
-	r.herr = herr
-	return r, c.finish(fin, ctx, tx, sp, q, j, herr, log)
+	return herr, c.finish(fin, ctx, tx, sp, q, j, herr, log)
 }
 
 // finish writes the outcome of a handler run in its row-locked transaction and
@@ -487,7 +514,7 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 	if err := sp.Rollback(fin); err != nil {
 		return err
 	}
-	if consumerCtx.Err() != nil {
+	if releaseOnFailure(consumerCtx) {
 		// Shutting down: the same rule as settle — hand the job back and refund
 		// the attempt, whatever the handler returned (errors during shutdown
 		// cannot be told apart reliably; a persistent error recurs outside
@@ -530,6 +557,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		if gaveUp {
 			mu.Unlock()
 			finishLate(err)
+			c.strays.Done()
 			return
 		}
 		finished = true
@@ -543,6 +571,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 	// after that it is abandoned too, so shutdown is never held for Timeout+Lease.
 	shutdown := ctx.Done()
 	var grace <-chan time.Time
+	atShutdown := false
 	for abandon := false; !abandon; {
 		select {
 		case err := <-done:
@@ -553,7 +582,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 			defer g.Stop()
 			grace = g.C
 		case <-grace:
-			abandon = true
+			abandon, atShutdown = true, true
 		case <-deadline.C:
 			abandon = true
 		}
@@ -564,8 +593,15 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		return <-done, false
 	}
 	gaveUp = true
+	c.strays.Add(1) // released by the handler goroutine once finishLate is done
 	mu.Unlock()
-	c.cfg.Logger.Error("queue: handler ignored its deadline; abandoning run", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
+	if atShutdown {
+		c.abandonedAtShutdown.Add(1)
+		c.cfg.Logger.Warn("queue: handler still running at shutdown; leaving it to finish (see Consumer.Wait)", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
+	} else {
+		c.abandoned.Add(1)
+		c.cfg.Logger.Error("queue: handler ignored its deadline; abandoning run", "job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "worker", c.cfg.Worker)
+	}
 	return nil, true
 }
 
@@ -640,13 +676,15 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 		wg   sync.WaitGroup
 		errs = map[uuid.UUID]error{}
 	)
-	for tenant, tokens := range byTenant {
-		if len(byTenant) == 1 { // the common case: no fan-out
+	if len(byTenant) == 1 { // the common case: no fan-out
+		for tenant, tokens := range byTenant {
 			if err := runTenant(tenant, tokens); err != nil {
 				errs[tenant] = err
 			}
-			break
 		}
+		return errs
+	}
+	for tenant, tokens := range byTenant {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

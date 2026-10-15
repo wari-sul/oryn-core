@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1182,17 +1183,66 @@ func TestShutdownAbandonsUncooperativeHandlerQuickly(t *testing.T) {
 		start := time.Now()
 		go func() { cancel() }()
 		deadline := time.Now().Add(5 * time.Second)
-		for c.Abandoned() == 0 {
+		for c.AbandonedAtShutdown() == 0 {
 			if time.Now().After(deadline) {
 				t.Fatal("shutdown did not abandon the uncooperative handler within 5s")
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		if c.Abandoned() != 0 {
+			t.Fatalf("shutdown-grace abandonment counted as a deadline bug (Abandoned=%d)", c.Abandoned())
+		}
 		done <- time.Since(start)
 		if d := <-done; d > 3*time.Second {
 			t.Fatalf("abandoned after %s, want about the grace (Lease %s)", d, queue.MinLease)
 		}
+		// Wait blocks until the slow handler has returned and recorded its outcome.
+		wctx, wcancel := context.WithTimeout(e.ctx, 300*time.Millisecond)
+		if err := c.Wait(wctx); err == nil {
+			t.Fatal("Wait returned while the abandoned handler was still running")
+		}
+		wcancel()
 		release() // the handler's work succeeded after all: it is kept, even during shutdown
-		waitForStatus(t, e, tenantA, id, "done", 10*time.Second)
+		wctx, wcancel = context.WithTimeout(e.ctx, 10*time.Second)
+		defer wcancel()
+		if err := c.Wait(wctx); err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "done" {
+			t.Fatalf("job after Wait: %+v, want done (late success kept)", r)
+		}
+	})
+}
+
+// Review round 17: a batch runs in run_at order (UPDATE ... RETURNING has no
+// order of its own).
+func TestBatchRunsInRunAtOrder(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		base := time.Now().Add(-time.Hour)
+		// Inserted newest-first, so id order and run_at order disagree.
+		var want []int64
+		for i := 4; i >= 0; i-- {
+			id, _ := enqueue(t, e, tenantA, "work", "", base.Add(time.Duration(i)*time.Minute))
+			want = append([]int64{id}, want...)
+		}
+		var got []int64
+		c := consumer(t, e, queue.Config{Worker: "w", BatchSize: 5})
+		if _, err := c.RunOnce(e.ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			got = append(got, j.ID)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("batch ran in order %v, want run_at order %v", got, want)
+		}
+	})
+}
+
+func TestBatchSizeAboveClaimCapIsRejected(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		if _, err := queue.NewConsumer(e.pool, queue.Config{Worker: "w", BatchSize: queue.MaxBatchSize + 1}); err == nil {
+			t.Fatal("NewConsumer accepted a BatchSize above the claim's cap")
+		}
 	})
 }

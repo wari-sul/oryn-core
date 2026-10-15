@@ -44,19 +44,28 @@ func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 // connect-time SET ROLE: it keeps the transaction fenced even if the session
 // role was reset (DISCARD ALL, RESET ROLE).
 func WithTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) error {
-	if tenantID == uuid.Nil {
-		return errors.New("store: WithTenant: nil tenant id")
-	}
-	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
-		tenantID.String(), AppRole)
-	return err
+	return withTenant(ctx, tx, tenantID, 0)
 }
 
 // WithTenantLockTimeout is WithTenant plus a transaction-local lock_timeout, in
 // the same single round trip.
 func WithTenantLockTimeout(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout time.Duration) error {
+	if lockTimeout <= 0 {
+		return errors.New("store: WithTenantLockTimeout: lock timeout must be positive")
+	}
+	return withTenant(ctx, tx, tenantID, lockTimeout)
+}
+
+// withTenant is the one tenant-scoping recipe: app.tenant_id and role (and
+// lock_timeout when > 0), transaction-local, one round trip.
+func withTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout time.Duration) error {
 	if tenantID == uuid.Nil {
-		return errors.New("store: WithTenantLockTimeout: nil tenant id")
+		return errors.New("store: WithTenant: nil tenant id")
+	}
+	if lockTimeout <= 0 {
+		_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
+			tenantID.String(), AppRole)
+		return err
 	}
 	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true), set_config('lock_timeout', $3, true)",
 		tenantID.String(), AppRole, fmt.Sprintf("%dms", lockTimeout.Milliseconds()))

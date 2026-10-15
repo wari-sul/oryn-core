@@ -127,13 +127,19 @@ BEGIN
         ORDER BY d.run_at, d.id
         LIMIT least(greatest(p_max_jobs, 1), 1000)
     )
-    UPDATE public.jobs j
-    SET status = 'running', locked_by = p_worker, locked_at = now(),
-        lease_until = now() + p_lease, attempts = j.attempts + 1,
-        claim_token = gen_random_uuid()
-    FROM picked
-    WHERE j.id = picked.id
-    RETURNING j.id, j.tenant_id, j.attempts, j.claim_token;
+    , claimed AS (
+        UPDATE public.jobs j
+        SET status = 'running', locked_by = p_worker, locked_at = now(),
+            lease_until = now() + p_lease, attempts = j.attempts + 1,
+            claim_token = gen_random_uuid()
+        FROM picked
+        WHERE j.id = picked.id
+        RETURNING j.id, j.tenant_id, j.attempts, j.claim_token, j.run_at
+    )
+    -- UPDATE ... RETURNING has no defined order: return the batch in run order.
+    SELECT c.id, c.tenant_id, c.attempts, c.claim_token
+    FROM claimed c
+    ORDER BY c.run_at, c.id;
 END
 $$;
 -- +goose StatementEnd
