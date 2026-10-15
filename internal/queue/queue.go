@@ -367,10 +367,6 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 		c.settle(ctx, j, log, fmt.Errorf("start: %w", err), time.Time{})
 		return
 	}
-	if ctx.Err() != nil { // shutdown arrived after start: don't run the handler
-		c.release([]Job{j}, deadline)
-		return
-	}
 	herr, err := c.run(ctx, j, h, log, deadline)
 	switch {
 	case err == nil:
@@ -564,7 +560,8 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// The queue sets no idle-in-transaction timeout on purpose: the row lock
 	// must outlive a handler that ignores its deadline, or the job could be
 	// claimed and run again while that handler is still executing. A role-level
-	// idle_in_transaction_session_timeout set by operations (far above Timeout)
+	// idle_in_transaction_session_timeout set by operations on the pool's login
+	// role or the database (far above Timeout; not on orphis_app, reached by SET ROLE)
 	// still applies and is the last-resort backstop; see the T3 card.
 	if err := c.scope(fin, tx, j.TenantID); err != nil {
 		return nil, err
