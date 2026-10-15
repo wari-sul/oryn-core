@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -141,12 +142,12 @@ const claimTimeout = 3 * time.Second
 // Consumer may run Consume on several goroutines.
 //
 // Exactly-once rests on two mechanisms. A running handler's transaction holds
-// the job's row lock, so no claim can take a job whose handler is alive — even
-// past its lease (a crashed consumer's lock dies with its connection). And every
-// statement on a claimed job presents the claim's token, so a superseded claim
-// can never act on the job. Size the pool for the concurrent handlers plus
-// heartbeat headroom for claimed-but-unstarted jobs (one connection per tenant
-// of a batch).
+// the job's row lock while its session lives, so no claim can take a job whose
+// handler is running — even past its lease (a crashed consumer's lock dies with
+// its connection; see callWithWatchdog for a handler cut off mid-query). And
+// every statement on a claimed job presents the claim's token, so a superseded
+// claim can never act on the job. Size the pool for the concurrent handlers plus
+// heartbeat headroom for claimed-but-unstarted jobs.
 type Consumer struct {
 	pool                *pgxpool.Pool
 	cfg                 Config
@@ -210,6 +211,10 @@ func (s *strayCount) wait(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		s.mu.Lock()
+		if s.n == 0 { // the last stray finished as the deadline hit
+			s.mu.Unlock()
+			return nil
+		}
 		for i, x := range s.waiters {
 			if x == w {
 				s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
@@ -222,9 +227,10 @@ func (s *strayCount) wait(ctx context.Context) error {
 }
 
 // Abandoned counts runs abandoned because their handler ignored its deadline.
-// Each keeps its job locked (never run twice) and one pool connection checked
-// out until its handler returns and records the outcome itself; a handler that
-// never returns holds both indefinitely. A non-zero value is a bug in a handler,
+// Each keeps its job row-locked while its session lives (so it is not claimed
+// again meanwhile) and one pool connection checked out until its handler returns
+// and records the outcome itself; a handler that never returns holds both
+// indefinitely. A non-zero value is a bug in a handler,
 // worth alerting on.
 func (c *Consumer) Abandoned() int64 { return c.abandoned.Load() }
 
@@ -485,7 +491,11 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	owned := true // false once an abandoned handler goroutine owns the transaction
 	defer func() {
 		if owned {
-			tx.Rollback(fin)
+			// Fresh context: fin may have expired, and a rollback that cannot be
+			// sent makes pgx discard the connection.
+			rctx, cancel := context.WithTimeout(context.Background(), bookkeepingTimeout)
+			defer cancel()
+			tx.Rollback(rctx)
 			conn.Release()
 		}
 	}()
@@ -499,7 +509,10 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	}
 	q := db.New(tx)
 	payload, err := q.LoadClaimedJob(fin, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
-	if errors.Is(err, pgx.ErrNoRows) {
+	var pe *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pe) && pe.Code == "55P03") {
+		// No row with our token, or the row is held beyond lockTimeout by
+		// another run (a superseding claim's handler): either way not ours.
 		return nil, ErrLeaseLost
 	}
 	if err != nil {
@@ -525,6 +538,10 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 		if err := c.finish(fctx, ctx, tx, sp, q, j, herr, log); err != nil {
 			tx.Rollback(fctx)
 			conn.Release()
+			if errors.Is(err, ErrLeaseLost) { // same as the on-time path
+				log.Warn("queue: late outcome of an abandoned run superseded; nothing committed under it")
+				return
+			}
 			cause := herr
 			if cause == nil {
 				cause = err
@@ -736,10 +753,15 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 		}
 		return errs
 	}
+	// Bounded fan-out: renewals/releases must never take the connections the
+	// running handlers and the next jobs need.
+	sem := make(chan struct{}, max(1, int(c.pool.Config().MaxConns)/2))
 	for tenant, tokens := range byTenant {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			if err := runTenant(tenant, tokens); err != nil {
 				mu.Lock()
 				errs[tenant] = err

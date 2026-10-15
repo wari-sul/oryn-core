@@ -278,7 +278,7 @@ func TestCrashedConsumerIsRetried(t *testing.T) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
 		// The "crashed" consumer: claims through the same function, then vanishes.
 		var claimed int64
-		if err := e.pool.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'crashed', 1, '300 milliseconds')`).Scan(&claimed); err != nil || claimed != id {
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'crashed', 1, '1 hour')`).Scan(&claimed); err != nil || claimed != id {
 			t.Fatalf("crashed claim: id=%d err=%v", claimed, err)
 		}
 
@@ -288,7 +288,7 @@ func TestCrashedConsumerIsRetried(t *testing.T) {
 		if n, err := c.RunOnce(e.ctx, "work", h); err != nil || n != 0 {
 			t.Fatalf("lease still live: claimed %d, err=%v; want 0", n, err)
 		}
-		time.Sleep(400 * time.Millisecond)
+		expireLease(t, e, tenantA, id) // the crashed consumer's lease runs out
 		if n, err := c.RunOnce(e.ctx, "work", h); err != nil || n != 1 {
 			t.Fatalf("after lease expiry: claimed %d, err=%v; want 1", n, err)
 		}
@@ -407,6 +407,7 @@ func TestLeaseAndWorkerAreValidated(t *testing.T) {
 			`SELECT orphis_claim_jobs('work', 'w', 1, '0 seconds')`,
 			`SELECT orphis_claim_jobs('work', 'w', 1, '-1 second')`,
 			`SELECT orphis_claim_jobs('work', '', 1, '1 second')`,
+			`SELECT orphis_claim_jobs('work', 'w', 1, '2 days')`, // above the server-side cap
 		} {
 			if _, err := e.pool.Exec(e.ctx, q); err == nil {
 				t.Errorf("%s: accepted", q)

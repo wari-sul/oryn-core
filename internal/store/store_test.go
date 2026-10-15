@@ -841,8 +841,9 @@ func TestSecurityDefinerFunctions(t *testing.T) {
 			SELECT replace(p.oid::regprocedure::text, ' ', ''), p.proowner::regrole::text, coalesce(array_to_string(p.proconfig, ';'), ''),
 			       coalesce(p.proacl::text, '<default: PUBLIC>'),
 			       has_function_privilege('orphis_app', p.oid, 'EXECUTE')
-			FROM pg_proc p
-			WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
+			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+			WHERE p.prosecdef
+			  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
 			ORDER BY 1`)
 		if err != nil {
 			t.Fatal(err)

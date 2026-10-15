@@ -96,8 +96,8 @@ DECLARE
     -- The per-call batch cap; internal/queue.MaxBatchSize must match (tested).
     n integer := least(greatest(p_max_jobs, 1), 1000);
 BEGIN
-    IF p_lease IS NULL OR p_lease <= interval '0' THEN
-        RAISE EXCEPTION 'orphis_claim_jobs: lease must be positive' USING ERRCODE = '22023';
+    IF p_lease IS NULL OR p_lease <= interval '0' OR p_lease > interval '1 day' THEN
+        RAISE EXCEPTION 'orphis_claim_jobs: lease must be positive and at most 1 day' USING ERRCODE = '22023';
     END IF;
     IF p_worker IS NULL OR p_worker = '' THEN
         RAISE EXCEPTION 'orphis_claim_jobs: worker is required' USING ERRCODE = '22023';
