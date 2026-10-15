@@ -24,10 +24,11 @@
 2. **Do not start tasks out of order** or combine tasks.
 3. Before coding: re-read the task card, §4 ground rules, and §7 frozen interfaces.
 4. Done = the task's acceptance test(s) pass + `make test` green + a PR note (changed / tested / what to review / open questions).
+5. **Every change ships as a pull request** (human instruction, 2026-10-15): open the PR → audit it (code review + tests + CI) → fix findings on the branch → re-audit → when an audit round is clean, squash-merge with a comment summarising the audit rounds. Never commit straight to `main`.
 
 ## Hard rules (do not violate)
 
-- **`docs/` is read-only for agents.** Never edit the spec set; propose changes in the PR note instead.
+- **`docs/` changes only through an audited PR** (see dispatch step 5). A PR that touches the spec must say so in its body; a PR that changes a frozen interface must name each change under "Frozen interfaces touched". Audit records (`docs/AUDIT.md` findings, executed briefs such as `R1-BRIEF.md`) are never reworded — append, don't edit.
 - **Frozen interfaces** (`BUILD-PLAN.md` §7): event schema, tool JSON contracts, state-machine names, table/column names — changes require human approval.
 - **Non-goals** (`BUILD-PLAN.md` §2): no UI, no real channel integrations, no auth beyond a static token, no credits/billing, no ASR — do not build them.
 - **Dumb pipes:** the gateway contains no domain logic and no LLM calls.
