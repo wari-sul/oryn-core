@@ -914,3 +914,41 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		}
 	})
 }
+
+// The handler's row lock is the second layer under the run lease: a job whose
+// lease has lapsed but whose handler transaction is still alive cannot be
+// claimed (mutation K1 survived without this direct test).
+func TestRowLockBlocksReclaimOfLapsedLease(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		var tok uuid.UUID
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_claim_token FROM orphis_claim_jobs('work', 'holder', 1, '1 millisecond')`).Scan(&tok); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond) // the lease has lapsed
+		tx, err := e.pool.Begin(e.ctx)    // ...but a handler transaction holds the job
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(e.ctx)
+		if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.New(tx).LoadClaimedJob(e.ctx, db.LoadClaimedJobParams{TenantID: tenantA, ID: id, ClaimToken: uuid.NullUUID{UUID: tok, Valid: true}}); err != nil {
+			t.Fatal(err)
+		}
+		var claimed int
+		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'thief', 10, '1 minute')`).Scan(&claimed); err != nil {
+			t.Fatal(err)
+		}
+		if claimed != 0 {
+			t.Fatalf("a job held by a live handler transaction was claimed (%d) once its lease lapsed", claimed)
+		}
+		if err := tx.Rollback(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'thief', 10, '1 minute')`).Scan(&claimed); err != nil || claimed != 1 {
+			t.Fatalf("after the handler transaction ended the lapsed job was not reclaimable: %d err=%v", claimed, err)
+		}
+	})
+}
