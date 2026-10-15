@@ -821,7 +821,7 @@ func TestWithTenantSurvivesDiscardAll(t *testing.T) {
 
 // definerFunctions is every SECURITY DEFINER function (§6 A3-4). The test
 // requires the catalog to match it exactly, so a new one forces a review here.
-var definerFunctions = []string{"orphis_claim_jobs(text,text,integer,interval)"}
+var definerFunctions = []string{"orphis_claim_jobs(text,text,integer,interval)", "orphis_resolve_channel_account(text,text)"}
 
 // TestSecurityDefinerFunctions enforces the A3-4 spec on the only cross-tenant
 // path: owner orphis_system (NOLOGIN NOSUPERUSER BYPASSRLS), pinned search_path,
@@ -1030,4 +1030,45 @@ func TestWithTenantLockTimeoutRoundsUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// orphis_resolve_channel_account (0004) is the gateway's only cross-tenant read:
+// the app role, with no tenant set, resolves an account to its tenant and secret
+// reference — and nothing else, while channel_accounts itself stays fenced.
+func TestResolveChannelAccount(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		resolve := func(channel, external string) (acct, tenant uuid.UUID, ref string, found bool) {
+			t.Helper()
+			err := e.pool.QueryRow(e.ctx, `SELECT channel_account_id, tenant_id, secret_ref FROM orphis_resolve_channel_account($1, $2)`, channel, external).
+				Scan(&acct, &tenant, &ref)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return acct, tenant, ref, false
+			}
+			if err != nil {
+				t.Fatalf("resolve %s/%s: %v", channel, external, err)
+			}
+			return acct, tenant, ref, true
+		}
+		for _, tc := range []struct {
+			external     string
+			acct, tenant uuid.UUID
+		}{
+			{"page-dhaka-threads", chanA, tenantA},
+			{"page-ctg-gadgets", chanB, tenantB},
+		} {
+			acct, tenant, ref, found := resolve("mock", tc.external)
+			if !found || acct != tc.acct || tenant != tc.tenant || ref != "env:HMAC_MOCK_SECRET" {
+				t.Errorf("resolve mock/%s = %v %v %q found=%v, want %v %v env:HMAC_MOCK_SECRET", tc.external, acct, tenant, ref, found, tc.acct, tc.tenant)
+			}
+		}
+		if _, _, _, found := resolve("mock", "no-such-page"); found {
+			t.Error("unknown account resolved")
+		}
+		if _, _, _, found := resolve("whatsapp", "page-dhaka-threads"); found {
+			t.Error("account resolved under the wrong channel")
+		}
+		if n := count(t, e.ctx, e.pool, `SELECT count(*) FROM channel_accounts`); n != 0 {
+			t.Errorf("app role without a tenant sees %d channel_accounts rows, want 0", n)
+		}
+	})
 }

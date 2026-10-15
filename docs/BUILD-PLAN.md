@@ -245,4 +245,4 @@ Deliverable: README (run book) + `make demo` = burst + simulate + print report h
 
 ## 11. Env
 
-`.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`, `ADMIN_TOKEN` (the single static admin token for simulator endpoints, §2).
+`.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `OUTBOUND_RATE_PER_SEC=10` (mock channel sends per account per second, T4), `MOCK_SINK_PATH=artifacts/mock_sink.jsonl` (T4), `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`, `ADMIN_TOKEN` (the single static admin token for simulator endpoints, §2).
