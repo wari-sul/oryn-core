@@ -621,10 +621,10 @@ func TestSupersededTokenIsFenced(t *testing.T) {
 			if _, err := q.FailJob(e.ctx, db.FailJobParams{MaxAttempts: 5, TenantID: tenantA, ID: id, ClaimToken: stale}); !errors.Is(err, pgx.ErrNoRows) {
 				t.Errorf("stale token failed the job (err=%v)", err)
 			}
-			if n, err := q.HeartbeatJobs(e.ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 60e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
+			if n, err := q.HeartbeatJobs(e.ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 60e6, Valid: true}, TenantID: tenantA, Ids: []int64{id}, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
 				t.Errorf("stale token renewed the lease: %d rows err=%v", n, err)
 			}
-			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
+			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Ids: []int64{id}, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
 				t.Errorf("stale token released the job: n=%d err=%v", n, err)
 			}
 			return nil
@@ -967,7 +967,7 @@ func TestHeartbeatNeverShortensOrWaits(t *testing.T) {
 					return err
 				}
 				var err error
-				n, err = db.New(tx).HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 1e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{tok}})
+				n, err = db.New(tx).HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 1e6, Valid: true}, TenantID: tenantA, Ids: []int64{id}, Tokens: []uuid.UUID{tok}})
 				return err
 			})
 			return n, err

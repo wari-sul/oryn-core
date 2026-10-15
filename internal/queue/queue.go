@@ -435,7 +435,15 @@ func (c *Consumer) start(ctx context.Context, j Job) error {
 func (c *Consumer) runHold() time.Duration {
 	// Two bookkeeping windows: the run transaction's own, and the fresh-
 	// transaction fallback's that may follow it.
-	return acquireTimeout + lockTimeout + c.cfg.Timeout + c.cfg.Lease + rollbackTimeout + 2*bookkeepingTimeout
+	// Counted from start's BEGIN: start's own row-lock wait, the connection wait,
+	// the run transaction (its lock wait, the handler, the abandonment margin and
+	// its bookkeeping — see runBudget), a rollback, and the fallback's window.
+	return lockTimeout + acquireTimeout + c.runBudget() + rollbackTimeout + bookkeepingTimeout
+}
+
+// runBudget bounds the run transaction once its connection is held.
+func (c *Consumer) runBudget() time.Duration {
+	return lockTimeout + c.cfg.Timeout + c.cfg.Lease + bookkeepingTimeout
 }
 
 // rollbackTimeout bounds a rollback on a fresh context (part of the run lease).
@@ -484,7 +492,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	}
 	// Bookkeeping ignores shutdown (only the handler sees cancellation) but is
 	// bounded: the rest of the run, plus time to record its outcome.
-	fin, cancelFin := context.WithTimeout(context.WithoutCancel(ctx), c.runHold()-acquireTimeout-bookkeepingTimeout)
+	fin, cancelFin := context.WithTimeout(context.WithoutCancel(ctx), c.runBudget())
 	defer cancelFin()
 	tx, err := conn.Begin(fin)
 	if err != nil {
@@ -590,7 +598,7 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 		// the attempt, whatever the handler returned (errors during shutdown
 		// cannot be told apart reliably; a persistent error recurs outside
 		// shutdown and is counted there).
-		if err := releaseIn(fin, q, j.TenantID, []uuid.UUID{j.token}); err != nil {
+		if err := releaseIn(fin, q, j.TenantID, []int64{j.ID}, []uuid.UUID{j.token}); err != nil {
 			return err
 		}
 		return tx.Commit(fin)
@@ -734,10 +742,20 @@ func logFailure(log *slog.Logger, status string, cause error) {
 // forEachTenant runs fn once per tenant of jobs, concurrently, each in its own
 // WithTenant transaction with its own timeout, so one slow tenant cannot delay
 // the rest.
-func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.Duration, fn func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error) map[uuid.UUID]error {
-	byTenant := map[uuid.UUID][]uuid.UUID{}
+func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.Duration, fn func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error) map[uuid.UUID]error {
+	type claims struct {
+		ids    []int64
+		tokens []uuid.UUID
+	}
+	byTenant := map[uuid.UUID]*claims{}
 	for _, j := range jobs {
-		byTenant[j.TenantID] = append(byTenant[j.TenantID], j.token)
+		cl := byTenant[j.TenantID]
+		if cl == nil {
+			cl = &claims{}
+			byTenant[j.TenantID] = cl
+		}
+		cl.ids = append(cl.ids, j.ID)
+		cl.tokens = append(cl.tokens, j.token)
 	}
 	// One deadline for the whole round, including any wait for a slot, so a
 	// round is bounded by timeout however many tenants it covers.
@@ -748,7 +766,7 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 		wg   sync.WaitGroup
 		errs = map[uuid.UUID]error{}
 	)
-	for tenant, tokens := range byTenant {
+	for tenant, cl := range byTenant {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -764,7 +782,7 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 			}
 			defer func() { <-c.bookkeeping }()
 			err := c.tenantTx(rctx, tenant, func(q *db.Queries) error {
-				return fn(rctx, q, tenant, tokens)
+				return fn(rctx, q, tenant, cl.ids, cl.tokens)
 			})
 			if err != nil {
 				mu.Lock()
@@ -781,8 +799,8 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 // logged: a job whose lease lapsed and was reclaimed meanwhile fails its
 // token-fenced start and is skipped.
 func (c *Consumer) extend(ctx context.Context, jobs []Job) {
-	errs := c.forEachTenant(ctx, jobs, c.cfg.Lease/3, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
-		_, err := q.HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: interval(c.cfg.Lease), TenantID: tenant, Tokens: tokens})
+	errs := c.forEachTenant(ctx, jobs, c.cfg.Lease/3, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
+		_, err := q.HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: interval(c.cfg.Lease), TenantID: tenant, Ids: ids, Tokens: tokens})
 		return err
 	})
 	for tenant, err := range errs {
@@ -797,8 +815,8 @@ func (c *Consumer) release(jobs []Job) {
 	if len(jobs) == 0 {
 		return
 	}
-	errs := c.forEachTenant(context.Background(), jobs, bookkeepingTimeout, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
-		return releaseIn(ctx, q, tenant, tokens)
+	errs := c.forEachTenant(context.Background(), jobs, bookkeepingTimeout, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
+		return releaseIn(ctx, q, tenant, ids, tokens)
 	})
 	for tenant, err := range errs {
 		c.cfg.Logger.Warn("queue: release failed; claims will expire", "tenant_id", tenant, "err", err)
@@ -807,8 +825,8 @@ func (c *Consumer) release(jobs []Job) {
 
 // releaseIn is the one release statement (shutdown / unstarted jobs): back to
 // queued, attempt refunded.
-func releaseIn(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
-	_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Tokens: tokens})
+func releaseIn(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
+	_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Ids: ids, Tokens: tokens})
 	return err
 }
 

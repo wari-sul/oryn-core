@@ -38,8 +38,8 @@ FOR NO KEY UPDATE;
 UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + sqlc.arg(lease)::interval)
 WHERE id IN (
     SELECT h.id FROM jobs h
-    WHERE h.tenant_id = sqlc.arg(tenant_id) AND h.status = 'running'
-      AND h.claim_token = ANY(sqlc.arg(tokens)::uuid[])
+    WHERE h.tenant_id = sqlc.arg(tenant_id) AND h.id = ANY(sqlc.arg(ids)::bigint[])
+      AND h.status = 'running' AND h.claim_token = ANY(sqlc.arg(tokens)::uuid[])
     FOR NO KEY UPDATE SKIP LOCKED
 );
 
@@ -49,8 +49,8 @@ WHERE id IN (
 -- name: ReleaseJobs :execrows
 UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL,
     lease_until = NULL, claim_token = NULL
-WHERE tenant_id = sqlc.arg(tenant_id) AND status = 'running'
-  AND claim_token = ANY(sqlc.arg(tokens)::uuid[]);
+WHERE tenant_id = sqlc.arg(tenant_id) AND id = ANY(sqlc.arg(ids)::bigint[])
+  AND status = 'running' AND claim_token = ANY(sqlc.arg(tokens)::uuid[]);
 
 -- name: CompleteJob :execrows
 UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL, claim_token = NULL

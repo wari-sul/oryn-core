@@ -101,8 +101,8 @@ const heartbeatJobs = `-- name: HeartbeatJobs :execrows
 UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + $1::interval)
 WHERE id IN (
     SELECT h.id FROM jobs h
-    WHERE h.tenant_id = $2 AND h.status = 'running'
-      AND h.claim_token = ANY($3::uuid[])
+    WHERE h.tenant_id = $2 AND h.id = ANY($3::bigint[])
+      AND h.status = 'running' AND h.claim_token = ANY($4::uuid[])
     FOR NO KEY UPDATE SKIP LOCKED
 )
 `
@@ -110,6 +110,7 @@ WHERE id IN (
 type HeartbeatJobsParams struct {
 	Lease    pgtype.Interval
 	TenantID uuid.UUID
+	Ids      []int64
 	Tokens   []uuid.UUID
 }
 
@@ -117,7 +118,12 @@ type HeartbeatJobsParams struct {
 // jobs of one tenant. It never shortens a lease (a job that just started holds a
 // longer run lease) and never waits on a row a handler has locked.
 func (q *Queries) HeartbeatJobs(ctx context.Context, arg HeartbeatJobsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, heartbeatJobs, arg.Lease, arg.TenantID, arg.Tokens)
+	result, err := q.db.Exec(ctx, heartbeatJobs,
+		arg.Lease,
+		arg.TenantID,
+		arg.Ids,
+		arg.Tokens,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -152,12 +158,13 @@ func (q *Queries) LoadClaimedJob(ctx context.Context, arg LoadClaimedJobParams) 
 const releaseJobs = `-- name: ReleaseJobs :execrows
 UPDATE jobs SET status = 'queued', attempts = attempts - 1, locked_by = NULL, locked_at = NULL,
     lease_until = NULL, claim_token = NULL
-WHERE tenant_id = $1 AND status = 'running'
-  AND claim_token = ANY($2::uuid[])
+WHERE tenant_id = $1 AND id = ANY($2::bigint[])
+  AND status = 'running' AND claim_token = ANY($3::uuid[])
 `
 
 type ReleaseJobsParams struct {
 	TenantID uuid.UUID
+	Ids      []int64
 	Tokens   []uuid.UUID
 }
 
@@ -165,7 +172,7 @@ type ReleaseJobsParams struct {
 // consumer is shutting down, refunding the claim's attempt (run_at is kept, so
 // the job keeps its place).
 func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Tokens)
+	result, err := q.db.Exec(ctx, releaseJobs, arg.TenantID, arg.Ids, arg.Tokens)
 	if err != nil {
 		return 0, err
 	}
