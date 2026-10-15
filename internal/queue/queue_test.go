@@ -1078,8 +1078,9 @@ func TestRunLeaseCoversTheWholeRun(t *testing.T) {
 		// runHold for this config, counted from start's BEGIN: start's lock wait 5
 		// + acquire 5 + runBudget (lock 5 + Timeout 60 + Lease 1 + bookkeeping 30)
 		// + rollback 5 + fallback 30 + safety margin 1 = 142s, minus the little
-		// elapsed before the handler ran. Dropping any term fails this.
-		if leaseSeconds < 138 || leaseSeconds > 142 {
+		// elapsed before the handler ran. Dropping any 5s+ term fails this;
+		// TestRunHoldFormula (internal) pins every term exactly.
+		if leaseSeconds < 136 || leaseSeconds > 142 {
 			t.Fatalf("run lease is %.1fs from the handler's start, want ~142s (the full runHold formula)", leaseSeconds)
 		}
 	})
@@ -1283,4 +1284,38 @@ func TestWaitRacesStraysSafely(t *testing.T) {
 		go func() { defer wg.Done(); _ = c.Wait(ctx) }()
 	}
 	wg.Wait()
+}
+
+// Review round 22/23: a handler abandoned at shutdown that then outlives its own
+// deadline (Timeout+Lease) is the handler bug after all — it reaches Abandoned().
+func TestShutdownAbandonedThenOverdueCountsAsAbandoned(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		enqueue(t, e, tenantA, "work", "", time.Time{})
+		unblock, release := unblocker(t)
+		entered := make(chan struct{})
+		c := consumer(t, e, queue.Config{Worker: "w", Timeout: 300 * time.Millisecond, Lease: queue.MinLease})
+		ctx, cancel := context.WithCancel(e.ctx)
+		go func() {
+			_, _ = c.RunOnce(ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
+				close(entered)
+				<-unblock // ignores ctx
+				return nil
+			})
+		}()
+		<-entered
+		cancel() // shutdown: abandoned after the grace, counted AtShutdown first
+		deadline := time.Now().Add(5 * time.Second)
+		for c.AbandonedAtShutdown() == 0 || c.Abandoned() == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("AbandonedAtShutdown=%d Abandoned=%d, want both 1 once the stray outlived Timeout+Lease", c.AbandonedAtShutdown(), c.Abandoned())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		release()
+		wctx, wcancel := context.WithTimeout(e.ctx, 10*time.Second)
+		defer wcancel()
+		if err := c.Wait(wctx); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

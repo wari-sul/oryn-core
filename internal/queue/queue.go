@@ -422,16 +422,25 @@ func releaseOnFailure(consumerCtx context.Context) bool { return consumerCtx.Err
 // timeout and the bookkeeping — so the job cannot be reclaimed while a fallback
 // may still need to record that outcome.
 func (c *Consumer) start(ctx context.Context, j Job) (deadline time.Time, err error) {
-	// The lease is set from the server's now() at BEGIN, which is no earlier than
-	// t0: so t0+hold (on our monotonic clock) never runs past the real lease.
+	ctx, cancel := boundedCtx(ctx, bookkeepingTimeout, time.Time{})
+	defer cancel()
+	// The connection is acquired before t0, so a pool wait never eats into the
+	// lease: the lease is set from the server's now() at BEGIN, which comes after
+	// t0 — t0+hold (on our monotonic clock) never runs past the real lease.
+	conn, err := c.pool.Acquire(ctx)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("acquire: %w", err)
+	}
+	defer conn.Release()
 	t0 := time.Now()
 	hold := c.runHold()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
-	defer cancel()
 	var n int64
-	err = c.tenantTx(ctx, j.TenantID, func(q *db.Queries) error {
+	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if err := c.scope(ctx, tx, j.TenantID); err != nil {
+			return err
+		}
 		var err error
-		n, err = q.StartClaimedJob(ctx, db.StartClaimedJobParams{
+		n, err = db.New(tx).StartClaimedJob(ctx, db.StartClaimedJobParams{
 			Hold: interval(hold), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j),
 		})
 		return err
@@ -449,23 +458,24 @@ const leaseSafetyMargin = time.Second
 // runHold is the run lease taken at start (see start).
 func (c *Consumer) runHold() time.Duration {
 	// The size of the run lease, counted from start's BEGIN. Correctness does not
-	// depend on this sum being exact: every later step derives its own deadline
-	// from the lease (see run, settle), so none can outlive it — the sum only
-	// makes the normal path fit: start's own lock wait, the connection wait, the
-	// run transaction (runBudget), a rollback, and the fallback's window.
-	return lockTimeout + acquireTimeout + c.runBudget() + rollbackTimeout + bookkeepingTimeout + leaseSafetyMargin
+	// depend on this sum being exact: every later step derives its deadline from
+	// the lease (see run), so none can outlive it — the sum only makes the normal
+	// path fit: start's own lock wait, the connection wait, the run transaction
+	// (its lock wait, the handler timeout, the abandonment margin and the finish
+	// window), a rollback, and the fallback's window.
+	return lockTimeout + acquireTimeout +
+		(lockTimeout + c.cfg.Timeout + c.cfg.Lease + bookkeepingTimeout) +
+		rollbackTimeout + bookkeepingTimeout + leaseSafetyMargin
 }
 
-func earliest(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
+// boundedCtx detaches ctx from cancellation and bounds it by d from now and,
+// when set, by deadline (a run lease) — the one rule for every step's deadline.
+func boundedCtx(ctx context.Context, d time.Duration, deadline time.Time) (context.Context, context.CancelFunc) {
+	limit := time.Now().Add(d)
+	if !deadline.IsZero() && deadline.Before(limit) {
+		limit = deadline
 	}
-	return b
-}
-
-// runBudget sizes the run transaction once its connection is held.
-func (c *Consumer) runBudget() time.Duration {
-	return lockTimeout + c.cfg.Timeout + c.cfg.Lease + bookkeepingTimeout
+	return context.WithDeadline(context.WithoutCancel(ctx), limit)
 }
 
 // rollbackTimeout bounds a rollback on a fresh context (part of the run lease).
@@ -507,7 +517,7 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// Every step's deadline derives from the run lease: the run transaction must
 	// end early enough to leave a rollback and the fallback inside the lease.
 	runEnd := lease.Add(-(rollbackTimeout + bookkeepingTimeout))
-	actx, cancelAcquire := context.WithDeadline(context.WithoutCancel(ctx), earliest(time.Now().Add(acquireTimeout), runEnd))
+	actx, cancelAcquire := boundedCtx(ctx, acquireTimeout, runEnd)
 	conn, err := c.pool.Acquire(actx)
 	cancelAcquire()
 	if err != nil {
@@ -564,7 +574,10 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	if err != nil {
 		return nil, err
 	}
-	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, func(herr error) {
+	// The handler must end early enough to leave the finish window inside the run
+	// transaction's deadline; the watchdog gives up at that deadline at the latest.
+	handlerEnd := runEnd.Add(-bookkeepingTimeout)
+	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, handlerEnd, runEnd, func(herr error) {
 		// The abandoned handler returned at last: record its outcome now, in its
 		// own still-locked transaction, under the same rules as an on-time run
 		// (ctx tells whether the consumer is shutting down by now).
@@ -584,7 +597,10 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 				cause = err
 			}
 			log.Warn("queue: recording the late outcome in a fresh transaction", "err", err)
-			c.settle(ctx, j, log, cause, lease) // same fallback (skipped if the lease is gone)
+			// Same rule as an on-time run, without the lease skip: the lease has
+			// usually expired by now, and every statement is token-fenced, so a
+			// superseded write simply matches nothing.
+			c.settle(ctx, j, log, cause, time.Time{})
 			return
 		}
 		conn.Release()
@@ -648,8 +664,9 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 // cut off by its deadline, pgx closed the connection: the lock is gone and only
 // the run lease protects the job — a handler that then ignores the error and
 // carries on is out of contract.)
-func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Handler, finishLate func(herr error)) (err error, abandoned bool) {
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Handler, handlerEnd, giveUp time.Time, finishLate func(herr error)) (err error, abandoned bool) {
+	started := time.Now()
+	hctx, cancel := context.WithDeadline(ctx, earliestTime(started.Add(c.cfg.Timeout), handlerEnd))
 	var (
 		mu       sync.Mutex
 		finished bool
@@ -657,7 +674,6 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 	)
 	done := make(chan error, 1)
 	strayFinished := make(chan struct{})
-	started := time.Now()
 	go func() {
 		err := callHandler(hctx, sp, j, h)
 		cancel()
@@ -674,7 +690,7 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 		done <- err
 	}()
 
-	deadline := time.NewTimer(c.cfg.Timeout + c.cfg.Lease)
+	deadline := time.NewTimer(time.Until(earliestTime(started.Add(c.cfg.Timeout+c.cfg.Lease), giveUp)))
 	defer deadline.Stop()
 	// On shutdown a handler gets a short grace to notice its cancelled context;
 	// after that it is abandoned too, so shutdown is never held for Timeout+Lease.
@@ -726,6 +742,13 @@ func (c *Consumer) callWithWatchdog(ctx context.Context, sp pgx.Tx, j Job, h Han
 	return nil, true
 }
 
+func earliestTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 // shutdownGraceMax caps how long shutdown waits for a handler to return after
 // its context is cancelled before abandoning it.
 const shutdownGraceMax = 5 * time.Second
@@ -740,7 +763,7 @@ func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 }
 
 func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause error, deadline time.Time) {
-	ctx, cancel := bookkeepingCtx(ctx, deadline)
+	ctx, cancel := boundedCtx(ctx, bookkeepingTimeout, deadline)
 	defer cancel()
 	var status string
 	err := c.tenantTx(ctx, j.TenantID, func(q *db.Queries) error {
@@ -756,16 +779,6 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	default:
 		logFailure(log, status, cause)
 	}
-}
-
-// bookkeepingCtx bounds a bookkeeping step by bookkeepingTimeout and, when the
-// job holds a run lease, by that lease's deadline — so no step outlives it.
-func bookkeepingCtx(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
-	limit := time.Now().Add(bookkeepingTimeout)
-	if !deadline.IsZero() && deadline.Before(limit) {
-		limit = deadline
-	}
-	return context.WithDeadline(context.WithoutCancel(ctx), limit)
 }
 
 // recordFailure requeues j with backoff, or dead-letters it at MaxAttempts.
@@ -807,7 +820,10 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 	}
 	// One deadline for the whole round, including any wait for a slot, so a
 	// round is bounded by timeout however many tenants it covers.
-	rctx, cancel := context.WithTimeout(ctx, timeout)
+	rctx, cancel := ctx, context.CancelFunc(func() {})
+	if timeout > 0 {
+		rctx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
 	var (
 		mu   sync.Mutex
@@ -872,9 +888,9 @@ func (c *Consumer) release(jobs []Job, deadline time.Time) {
 	if len(jobs) == 0 {
 		return
 	}
-	ctx, cancel := bookkeepingCtx(context.Background(), deadline)
+	ctx, cancel := boundedCtx(context.Background(), bookkeepingTimeout, deadline)
 	defer cancel()
-	errs := c.forEachTenant(ctx, jobs, bookkeepingTimeout, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
+	errs := c.forEachTenant(ctx, jobs, 0, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
 		return releaseIn(ctx, q, tenant, ids, tokens)
 	})
 	for tenant, err := range errs {
