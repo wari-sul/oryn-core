@@ -2,7 +2,7 @@
 
 > **Read-only for agents.** This is a work order, not spec. Do not edit it.
 > Supersedes: nothing — it consolidates the R1 brief, the reviewer's rulings, and the §14 addendum into one dispatch.
-> Status: ready to execute. One item (step 5) is blocked on a human ruling.
+> Status: **EXECUTED** (branch `r1`, merged to main at `3ba96e5`). Step 5 ruled: **A3-1 = Option A**, applied to BUILD-PLAN §7.3/T9/T10 and CONCEPT §4.2/§5/§8.2 (v0.6). Step 7 approvals granted and written into §6/§7.1/§7.2. Step 0 (dev DB reset) still pending — destructive, requires the human.
 
 ## 0. Context — read before anything else
 

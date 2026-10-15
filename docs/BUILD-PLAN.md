@@ -29,7 +29,7 @@ Build the **vertical spine** of Orphis, driven end-to-end by a **simulator**: a 
 All commands run from repo root, `make test` green:
 
 1. **Burst stock test**: `make burst` → 100 parallel checkout commits vs stock 20 → **exactly 20 successes, 80 clean `sold_out` rejections, 0 errors, commit p99 < 1s**.
-2. **Full simulation**: `make simulate` → 300 concurrent synthetic customers, flash-sale scenario → 100% of conversations reach a terminal state (confirmed / sold_out+waitlist / escalated), **oversell = 0**, transcripts in `artifacts/transcripts/`, metrics in `artifacts/report.json`.
+2. **Full simulation**: `make simulate` → 300 concurrent synthetic customers, flash-sale scenario → 100% of conversations reach a terminal state (`confirmed` / `closed_soldout` / `escalated` / `closed_timeout` — the frozen set in §7.3), **oversell = 0**, transcripts in `artifacts/transcripts/`, metrics in `artifacts/report.json`.
 3. **Webhook ACK**: under simulation load, webhook ACK p99 **< 500 ms** (measured at gateway HTTP layer).
 4. **Dedupe**: replayed webhook (same message id) → single processing, single reply (test asserts).
 5. **Idempotent commit**: replaying `order_commit` with the same idempotency key → exactly one order.
@@ -105,6 +105,8 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 - RLS policies use the **nullif form**: `tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid` — unset setting yields 0 rows (the literal cast form errors instead).
 - Parent tables expose `unique(tenant_id, id)`; children use composite FKs — cross-tenant links are impossible even for the owner.
 - **Cross-tenant system access** (queue claim, channel-account resolution; T3/T4) only via narrow **SECURITY DEFINER** functions owned by the owner role, `search_path` pinned, EXECUTE granted only to `orphis_app`; after they return a `tenant_id`, all work runs under `WithTenant`. No **tenant** table is RLS-exempt; infrastructure metadata (`goose_db_version`) is owner-only — a documented carve-out, not tenant data. 0001 **explicitly revokes** it (and its sequence) from `orphis_app`: goose creates that table before 0001's `ALTER DEFAULT PRIVILEGES`, so today it gets no grants only by ordering; the revoke makes the carve-out independent of that.
+- **SECURITY DEFINER spec (A3-4 — required before T3/T4):** each cross-tenant function gets `REVOKE ALL ON FUNCTION … FROM PUBLIC` **and** `GRANT EXECUTE … TO orhis_app`; `SET search_path = pg_catalog, public`; is owned by a dedicated **`orhis_system`** role (`NOLOGIN NOSUPERUSER BYPASSRLS`) granted only on `jobs` and `channel_accounts`; and returns ids / `tenant_id` only. `0001` adds `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`. A catalog test asserts every `prosecdef` function is owned by `orhis_system`, has a pinned `search_path`, and is not executable by PUBLIC. Rationale: Postgres defaults grant EXECUTE to PUBLIC, and in dev the migration owner is a superuser — both must be pinned down explicitly, since these functions are the only cross-tenant path.
+- Two schema notes settled (A3-8): the **waitlist has no table** — it lives in `conversations.state`; the **customer name lives in `orders.address.name`**, not a separate column.
 - Command homes (decided): `make migrate` → `go run ./cmd/core migrate`; `make seed` → `go run ./cmd/sim seed` (fixtures never ship in deployed binaries).
 - Open item: production should use a non-superuser login role — a session that authenticates as superuser can always `RESET ROLE`. If the prod owner is itself non-superuser, it also needs `GRANT orphis_app TO <owner>` so the pool can `SET ROLE`.
 
@@ -118,14 +120,16 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 {
   "event_id": "uuid",
   "schema_version": 1,
-  "type": "message.in | staff.action | delivery.update",
+  "type": "message.in | message.out | staff.action | delivery.update",
   "tenant_id": "uuid",
   "channel_account_id": "uuid",
-  "dedupe_key": "wa:msg:<channel_msg_id>",
+  "dedupe_key": "<channel>:<channel_account_id>:msg:<channel_msg_id>",
   "received_at": "RFC3339",
   "payload": { "conversation_ref": "psid:<id>", "text": "...", "media_ref": null }
 }
 ```
+
+`dedupe_key` is **channel- and account-scoped** (A3-8): platform message ids are only unique within an account, so a bare `<id>` could collide across tenants. `staff.action` payload (T10): `{action: "confirm"|"reject", verification_id, staff_ref}`. `message.out` is the gateway's send task (T4).
 
 ### 7.2 Tool contracts (JSON; tenant-scoped server-side) — `internal/tools`
 
@@ -134,17 +138,20 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 | `catalog_lookup` | `{query_type: "sku"\|"text", sku?, text?}` | `{found, product:{id,title,specs}, variants:[{id,sku,attrs,price,sale_price}]}` | read-only |
 | `stock_check` | `{variant_id}` | `{qty_available}` | read-only; returns live count |
 | `checkout_collect` | `{name, phone, address, qty, payment_method}` | `{ok, errors[]}` | validates BD phone `01[3-9]\d{8}`; qty 1–N cap |
-| `order_commit` | `{idempotency_key, conversation_id, variant_id, qty, contact, payment_method, price_snapshot}` | `{order_id, order_no, fulfillment_state, receipt_json}` | atomic decrement (§8.2 CONCEPT); price from snapshot, never from LLM text |
+| `order_commit` | `{conversation_id, variant_id, qty, contact, payment_method}` | `{order_id, order_no, fulfillment_state, receipt_json}` | **orchestrator-invoked, never LLM-invoked** (A3-6): price is read from `conversations.state` (written when the catalog/quote tool returned), never from the request; `idempotency_key` is derived server-side as `conversation_id:version` at checkout completion; atomic decrement (§8.2 CONCEPT) |
 | `escalate` | `{reason, summary}` | `{ok}` | stub: sets conversation state |
 
 Naming: tool names are snake_case because function-calling APIs do not allow `.` in names. Mapping from CONCEPT §9: `catalog.lookup` → `catalog_lookup` · `stock.check` → `stock_check` · `checkout.collect` → `checkout_collect` · `order.create` → `order_commit` · `human.escalate` → `escalate`. The other CONCEPT §9 tools are not in the sprint.
 
 ### 7.3 Conversation state machine — `internal/orchestrator` (FROZEN names)
 
-`new → greeting → product_lookup → variant_select → availability → checkout_collect → payment_route → awaiting_verification → order_committed → confirmed`
+`new → greeting → product_lookup → variant_select → availability → checkout_collect → order_committed → payment_route → awaiting_verification → confirmed`
 Branches: `sold_out → waitlist_offer → closed_soldout` · `escalated` (any state) · `closed_timeout` (TTL).
+Terminal set (for simulator reporting, §3.2): `{confirmed, closed_soldout, escalated, closed_timeout}`.
 
-Transitions are **explicit code** (table-driven), triggered by (a) tool results, (b) classified customer intents (greeting/affirm/deny/variant_answer/checkout_field/whose_status…), (c) staff actions, (d) timers. The LLM proposes phrasing and tool calls; it never moves states.
+> **A3-1 ruling (Option A, applied):** the order is created and **stock committed at `order_committed`** — i.e. at checkout completion, before payment verification. This follows CONCEPT locked decision #11 and §8.2 (burst FCFS: "first commit wins"), matches the shipped DDL (`payment_verifications.order_id NOT NULL`), and is the only ordering under which FCFS is meaningful. Verification then runs *against* the existing order; an expiry/rejection path releases stock to the waitlist (T3+ expiry job). Names unchanged from the original freeze — only the order moved.
+
+Transitions are **explicit code** (table-driven), triggered by (a) tool results, (b) classified customer intents (greeting/affirm/deny/variant_answer/checkout_field/order_status…), (c) staff actions, (d) timers. The LLM proposes phrasing and tool calls; it never moves states.
 
 ### 7.4 Config hooks (used, not designed, in sprint)
 
@@ -169,8 +176,8 @@ Deliverable: `cmd/gateway` HTTP server; `POST /webhooks/mock` verifying HMAC-SHA
 Acceptance: signed/unsigned tests; duplicate POST → one queued event; ACK histogram exported (`obs`); outbound rate limiter test.
 
 **T5 · Events package** — [S]
-Deliverable: `internal/events` types + JSON codec + version guard (reject unknown `schema_version`).
-Acceptance: round-trip tests; version-reject test. **Checkpoint CP1** after T5: run a 300 req/s webhook smoke → ACK p99 measured.
+Deliverable: `internal/events` types + JSON codec + version guard (reject unknown `schema_version`). Covers all four §7.1 types including `message.out` and the `staff.action` payload `{action, verification_id, staff_ref}`; `dedupe_key` uses the account-scoped format.
+Acceptance: round-trip tests; version-reject test; dedupe_key format test. **Checkpoint CP1** after T5: run a 300 req/s webhook smoke → ACK p99 measured.
 
 **T6 · Orchestrator: serialization + debounce** — [M]
 Deliverable: per-conversation serialization (advisory lock `pg_try_advisory_xact_lock(hash(conversation_id))` or per-conversation partition worker); debounce timer via Redis ZSET with **injectable clock**; state-machine table (§7.3); persistence of `state_name/state/version` with optimistic version check.
@@ -185,12 +192,12 @@ Deliverable: registry + the five tools (§7.2). `order_commit` = **one micro-tra
 Acceptance: **`make burst` passes** (§3.1); idempotency replay test; sold_out path test; price-snapshot test. **Checkpoint CP2** after T8.
 
 **T9 · Minimal flows through the machine** — [M]
-Deliverable: wire tools into the state machine for Flow A (inquiry → variant → checkout → payment_route → verification stub → commit → confirmed), Flow B status inquiry (read-only), sold-out → waitlist stub.
+Deliverable: wire tools into the state machine for Flow A (inquiry → variant → checkout → **`order_committed` (stock committed)** → payment_route → verification → `confirmed`), Flow B status inquiry (read-only), sold-out → waitlist stub. Flow B: a new message after a terminal state opens a **new conversation**.
 Acceptance: scripted end-to-end tests per flow; transcript JSONL written per conversation.
 
 **T10 · Payment verification stub + pending_news** — [S]
-Deliverable: `payment_verifications` create on prepay/COD-deposit route; `staff.action` event confirms/rejects (simulator injects); on confirm → resume conversation; if customer's window “closed” (mock flag) → arm `pending_news`, deliver on next inbound message.
-Acceptance: confirm resumes conversation; replay/reject paths; pending_news delivery-on-next-message test.
+Deliverable: `payment_verifications` created **against the existing order** (A3-1 Option A — the order already exists at `order_committed`) on the prepay/COD-deposit route; add partial `unique(tenant_id, txn_id) WHERE txn_id IS NOT NULL` (CONCEPT §8.3 txn-ID uniqueness); `staff.action` event confirms/rejects (simulator injects); on confirm → `payment_state = payment_confirmed` → resume conversation → `confirmed`; on reject or expiry → **release the committed stock to the waitlist**; if the customer's window is closed (mock flag) → arm `pending_news`, deliver on next inbound message.
+Acceptance: confirm resumes conversation; replay/reject paths; stock released on reject; duplicate `txn_id` rejected; `pending_news` delivery-on-next-message test.
 
 **T11 · Simulator** — [L]
 Deliverable: `cmd/sim` + `internal/sim`: scenario YAML (steps: customer messages w/ delays, staff actions, expectations) + personas (`fixtures/personas.yaml`: fast buyer, haggler, confused, spammer, bulk-asker) + Bangla/Banglish fixtures + seeded RNG; driver runs N concurrent customers **against the gateway HTTP endpoint** (full path, signed requests); writes transcripts + `artifacts/report.json` (latencies: ack/first-reply; counts per terminal state; oversell violation counter that must stay 0).
@@ -198,10 +205,10 @@ Acceptance: `make simulate` with 300 customers completes; report generated; **is
 
 **T12 · Crash-resume (stretch)** — [M]
 Deliverable: kill core (subprocess/context) mid-conversation; restart; conversation resumes from persisted state and completes.
-Acceptance: scripted kill at `checkout_collect` → resume → confirmed. (Cut first if time pressure per §10.)
+Acceptance: scripted kill **in state** `checkout_collect` → resume → confirmed. (Cut first if time pressure per §10.)
 
 **T13 · Live smoke (optional, env-gated)** — [S]
-Deliverable: `make smoke-live` runs 20–30 simulator conversations against `providers/deepseek` with a tiny real catalog (mix: ~25 text + **~5 image-SKU cases** from `fixtures/product_posts/*.png` — vision is on the flagship path); writes a quality snapshot (tool-call correctness count, guardrail trips, latency).
+Deliverable: `make smoke-live` runs 20–30 simulator conversations against `providers/deepseek` with a tiny real catalog (mix: ~25 text + **~5 image-SKU cases** from `fixtures/product_posts/*.png` — vision is on the flagship path); writes a quality snapshot (tool-call correctness count, guardrail trips, latency). **A3-11 routing:** image cases go provider-vision → extracted SKU → `catalog_lookup{query_type:"sku"}`. That is **no contract change** and no exception to the §2 non-goal, which covers the *tool contract* (text/SKU in), not the provider's vision step. Create `fixtures/product_posts/` for these.
 Acceptance: runs to completion; snapshot saved. (This is the only **model validation** artifact of the sprint — see AUDIT §11.)
 
 **T14 · README + demo script** — [S]

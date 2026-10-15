@@ -2,7 +2,7 @@
 
 **Multi-tenant AI sales & support agent platform for social-commerce merchants**
 
-> Draft v0.5 — SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13), per AUDIT §13 A3-12; v0.4: frontend-deployment clarification + gateway/IE alias (§10); full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
+> Draft v0.6 — **A3-1 Option A applied**: order created and stock committed at checkout completion, payment verified against the existing order (§4.2, §5 Flow A step 7, §8.2). v0.5: SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13); v0.4: frontend-deployment clarification + gateway/IE alias (§10). Full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
 > **Locked decisions:** pilot market **Bangladesh** · **ICP: medium-to-large f-commerce shops** · **core wedge: flash-sale burst capacity** (100+ concurrent DMs vs a handful of staff; 24/7; first-come-first-served) · channels **Messenger → WhatsApp → others** · backend **Go** · own inventory system + CSV/Excel import from day one · catalog doubles as product **knowledge base** (custom specs/FAQ) · returns/refunds by support agent from day one · **courier & payment operations manual from day one** (staff-confirmed loop; API integrations a later release, premium tiers only) · **v1 staff confirm/approve via one-tap notification actions** (Telegram inline buttons / email signed links) · escalation: v1 staff notifications → v1.5 staff inbox → v1.6 unified inbox · ASR in v1.3 · **bargaining: tenant-configurable** (on/off, ranges, floor-refusal) · **onboard tenants only after prod deploy + 2 package tiers ship** (platform-side onboarding, platform admin dashboard) · pricing/packages owned by management.
 > Primary model candidate: DeepSeek V4.1 Flash (`deepseek-flash`) — pending validation.
 
@@ -53,7 +53,7 @@ The merchant keeps their existing shop presence (e.g. a Facebook Page). Orphis i
 ### 4.2 Catalog & inventory (the system of record)
 - Products → variants (SKU, size, color, …), price, sale/flash-sale price + window, images.
 - Stock as a **ledger of movements** (receive, reserve, release, sell, adjust, return) + derived available count. Never a bare integer that gets clobbered.
-- Stock reservation with TTL (see 8.2) to prevent overselling during checkout conversations.
+- Stock is committed **atomically at checkout completion** (order creation) — first commit wins (§8.2, locked decision #11). Outside burst mode a short reservation may be held from checkout start (TTL, released on abandon/timeout). Rejected or expired payments release committed stock to the waitlist.
 - Multi-image per variant; SKU visible on product images (customers often photograph or screenshot product posts).
 - **Catalog doubles as a knowledge base**: beyond fixed fields, tenants attach structured extra specs (JSONB / category-templated attributes — e.g. `made_in`, material, warranty) plus free-text descriptions and product FAQ entries. Spec questions ("where is this made?") are answered from these records; if a spec isn't recorded, the agent says it's not listed or escalates per tenant policy — it never guesses.
 - **Import path from day one**: CSV/Excel bulk import (products, variants, stock, specs) with a **forced target schema + validation** — non-conforming rows are rejected with explicit errors (missing/invalid fields named). Schema and rules refine as real merchant data accumulates. Design partners start with a spreadsheet, not data entry.
@@ -169,7 +169,7 @@ Tenant-configurable bundle of burst behaviors, activated per campaign:
    - **COD with prepaid delivery charge**: agent quotes delivery charge, gives payment options, asks for txn ID + screenshot → verification queue → on approval continues.
    - **COD, delivery charge on delivery**: straight to confirmation.
    - **Prepay**: quote total → txn ID → verification → continue.
-7. On Management confirmation: `order.create` (POS; stock committed per §8.2 mode rules — reserved in normal mode, atomic commit at completion in burst mode) → order starts `processing` → Management sign-off (or tenant auto-approve) → `approved`; order ID + receipt sent to the customer; Delivery team notified.
+7. At **checkout completion** the order is created and stock committed atomically (§8.2, locked decision #11) — the order starts `processing` with `payment_state = awaiting_payment`. On the prepay / COD-with-prepaid-delivery-charge branch the agent then quotes the charge, collects the txn ID, and opens a verification item **against that order**; Management confirms → `payment_confirmed` → Management sign-off (or tenant auto-approve) → `approved`; order ID + receipt sent to the customer; Delivery team notified. If verification is rejected or expires, the order fails and the committed stock is released to the waitlist.
 
 **Config points (tenant-adjustable):** default payment method, whether delivery charge is prepaid, required fields, tone/language, alternatives behavior.
 
@@ -218,7 +218,7 @@ Complaint, refund demand, abuse, unusual request → handoff with full context t
 - Agent writes (order create, payment record) must be exactly-once effective.
 
 ### 8.2 Stock races
-- Two customers buying the last item in parallel conversations: reserve on checkout start, TTL (e.g. 30–60 min), release on abandon/timeout, commit on verified order. Tenant-configurable oversell policy (0 by default).
+- Two customers buying the last item in parallel conversations: **stock is committed atomically at checkout completion** (order creation) — first commit wins (locked decision #11). Outside burst mode a short reservation may be held from checkout start (TTL e.g. 30–60 min, released on abandon/timeout). Rejected or expired payments release the committed stock to the waitlist. Tenant-configurable oversell policy (0 by default).
 - **Commit design**: atomic conditional decrement (`UPDATE ... SET qty = qty - n WHERE sku = ? AND qty >= n`) as its own micro-transaction — 0-or-1 row affected semantics, no long transactions around checkout; multi-SKU orders lock rows in sorted order to avoid deadlocks; every commit writes an append-only stock-movement row for the ledger.
 - **Burst mode (flash sales) — FCFS at checkout completion (locked)**: no exclusive stock hold while a customer is still chatting or filling the form; stock is committed **atomically at checkout completion — first commit wins**. Design consequences: live low-stock signalling during the conversation ("stock moving fast — items aren't held until your order is confirmed"), a graceful sold-out-at-completion path (waitlist + alternatives), and short payment/approval TTLs on burst orders — failed or expired payments release stock to the waitlist instead of freezing it. Queued acknowledgment messages keep buyers informed while capacity is saturated.
 
