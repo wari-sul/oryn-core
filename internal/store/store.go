@@ -36,11 +36,26 @@ func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 
-// WithTenant scopes tx to tenantID for RLS. The setting is transaction-local,
-// so it ends with the transaction and never leaks to the next pool user.
+// WithTenant scopes an app transaction to tenantID for RLS and re-asserts
+// AppRole for the same transaction, in one round trip. Both settings are
+// transaction-local, so they end with the transaction and never leak to the
+// next pool user. The role re-assertion is a second layer on top of NewPool's
+// connect-time SET ROLE: it keeps the transaction fenced even if the session
+// role was reset (DISCARD ALL, RESET ROLE).
 func WithTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) error {
 	if tenantID == uuid.Nil {
 		return errors.New("store: WithTenant: nil tenant id")
+	}
+	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
+		tenantID.String(), AppRole)
+	return err
+}
+
+// scopeTenant sets only the transaction-local tenant, keeping the session's
+// role — for admin ops (Seed) that must keep owner rights under forced RLS.
+func scopeTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) error {
+	if tenantID == uuid.Nil {
+		return errors.New("store: nil tenant id")
 	}
 	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID.String())
 	return err

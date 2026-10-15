@@ -65,8 +65,8 @@ func LoadFixture(path string) (Fixture, error) {
 
 // Seed bootstraps the fixture's tenants and catalogs. It runs on an owner
 // connection (admin op: the app role cannot create tenants), one transaction
-// per tenant scoped with WithTenant so it also works under forced RLS for a
-// non-superuser owner. Fixed ids + ON CONFLICT DO NOTHING make it idempotent;
+// per tenant with the tenant scope set (owner role kept) so it also works under
+// forced RLS for a non-superuser owner. Fixed ids + ON CONFLICT DO NOTHING make it idempotent;
 // the opening stock movement is written only when the stock row is new.
 func Seed(ctx context.Context, conn *pgx.Conn, f Fixture) error {
 	for _, t := range f.Tenants {
@@ -80,7 +80,7 @@ func Seed(ctx context.Context, conn *pgx.Conn, f Fixture) error {
 }
 
 func seedTenant(ctx context.Context, tx pgx.Tx, t FixtureTenant) error {
-	if err := WithTenant(ctx, tx, t.ID); err != nil {
+	if err := scopeTenant(ctx, tx, t.ID); err != nil {
 		return err
 	}
 	q := db.New(tx)

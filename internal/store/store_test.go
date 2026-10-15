@@ -242,7 +242,7 @@ func TestTenantIsolation(t *testing.T) {
 
 	err := inTenant(t, ctx, pool, tenantA, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		products, err := q.ListProducts(ctx)
+		products, err := q.ListProducts(ctx, tenantA)
 		if err != nil {
 			return err
 		}
@@ -255,7 +255,7 @@ func TestTenantIsolation(t *testing.T) {
 			t.Errorf("tenant A sees %d products, want 2", len(products))
 		}
 		// Same SKU string exists in both tenants: A must get its own row.
-		v, err := q.GetVariantBySKU(ctx, "TEE-BLK-M")
+		v, err := q.GetVariantBySKU(ctx, db.GetVariantBySKUParams{TenantID: tenantA, Sku: "TEE-BLK-M"})
 		if err != nil {
 			return err
 		}
@@ -474,5 +474,77 @@ func TestOrderStatesAreChecked(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A3-5: queries name their tenant even where RLS does not apply (the superuser
+// owner bypasses it), so a natural-key lookup can never return another tenant's row.
+func TestQueriesAreTenantExplicit(t *testing.T) {
+	ctx, owner, _ := setup(t)
+	q := db.New(owner)
+	for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+		v, err := q.GetVariantBySKU(ctx, db.GetVariantBySKUParams{TenantID: tenant, Sku: "TEE-BLK-M"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.TenantID != tenant {
+			t.Errorf("GetVariantBySKU(%s) returned tenant %s's row", tenant, v.TenantID)
+		}
+		products, err := q.ListProducts(ctx, tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(products) != 2 {
+			t.Errorf("ListProducts(%s) = %d rows, want 2", tenant, len(products))
+		}
+		s, err := q.GetStockLevel(ctx, db.GetStockLevelParams{TenantID: tenant, VariantID: v.ID})
+		if err != nil || s.TenantID != tenant {
+			t.Errorf("GetStockLevel(%s): %+v, %v", tenant, s, err)
+		}
+	}
+	if _, err := q.GetStockLevel(ctx, db.GetStockLevelParams{TenantID: tenantB, VariantID: varA}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("GetStockLevel(tenant B, A's variant): err=%v, want no rows", err)
+	}
+}
+
+// A3-5: WithTenant re-asserts the app role per transaction, so a session whose
+// role was reset (DISCARD ALL from a pooler) is still fenced inside tenant work.
+func TestWithTenantSurvivesDiscardAll(t *testing.T) {
+	ctx, _, pool := setup(t)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "DISCARD ALL"); err != nil {
+		t.Fatal(err)
+	}
+	var role string
+	if err := conn.QueryRow(ctx, "SELECT current_user").Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if role == store.AppRole {
+		t.Fatalf("DISCARD ALL did not reset the session role; test premise broken")
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := store.WithTenant(ctx, tx, tenantA); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, "SELECT current_user").Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if role != store.AppRole {
+		t.Fatalf("inside WithTenant current_user = %q, want %s", role, store.AppRole)
+	}
+	var foreign int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM products WHERE tenant_id <> $1", tenantA).Scan(&foreign); err != nil {
+		t.Fatal(err)
+	}
+	if foreign != 0 {
+		t.Fatalf("after DISCARD ALL, tenant A tx sees %d foreign products", foreign)
 	}
 }

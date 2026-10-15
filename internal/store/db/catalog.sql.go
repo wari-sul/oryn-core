@@ -12,11 +12,16 @@ import (
 )
 
 const getStockLevel = `-- name: GetStockLevel :one
-SELECT variant_id, tenant_id, qty FROM stock_levels WHERE variant_id = $1
+SELECT variant_id, tenant_id, qty FROM stock_levels WHERE tenant_id = $1 AND variant_id = $2
 `
 
-func (q *Queries) GetStockLevel(ctx context.Context, variantID uuid.UUID) (StockLevel, error) {
-	row := q.db.QueryRow(ctx, getStockLevel, variantID)
+type GetStockLevelParams struct {
+	TenantID  uuid.UUID
+	VariantID uuid.UUID
+}
+
+func (q *Queries) GetStockLevel(ctx context.Context, arg GetStockLevelParams) (StockLevel, error) {
+	row := q.db.QueryRow(ctx, getStockLevel, arg.TenantID, arg.VariantID)
 	var i StockLevel
 	err := row.Scan(&i.VariantID, &i.TenantID, &i.Qty)
 	return i, err
@@ -26,6 +31,7 @@ const getTenant = `-- name: GetTenant :one
 SELECT id, name, created_at FROM tenants WHERE id = $1
 `
 
+// tenants is keyed by id, so the id is the tenant predicate.
 func (q *Queries) GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error) {
 	row := q.db.QueryRow(ctx, getTenant, id)
 	var i Tenant
@@ -34,11 +40,16 @@ func (q *Queries) GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error) {
 }
 
 const getVariantBySKU = `-- name: GetVariantBySKU :one
-SELECT id, tenant_id, product_id, sku, attrs, price, sale_price, sale_window, created_at FROM variants WHERE sku = $1
+SELECT id, tenant_id, product_id, sku, attrs, price, sale_price, sale_window, created_at FROM variants WHERE tenant_id = $1 AND sku = $2
 `
 
-func (q *Queries) GetVariantBySKU(ctx context.Context, sku string) (Variant, error) {
-	row := q.db.QueryRow(ctx, getVariantBySKU, sku)
+type GetVariantBySKUParams struct {
+	TenantID uuid.UUID
+	Sku      string
+}
+
+func (q *Queries) GetVariantBySKU(ctx context.Context, arg GetVariantBySKUParams) (Variant, error) {
+	row := q.db.QueryRow(ctx, getVariantBySKU, arg.TenantID, arg.Sku)
 	var i Variant
 	err := row.Scan(
 		&i.ID,
@@ -55,11 +66,11 @@ func (q *Queries) GetVariantBySKU(ctx context.Context, sku string) (Variant, err
 }
 
 const listProducts = `-- name: ListProducts :many
-SELECT id, tenant_id, title, description, specs, created_at FROM products ORDER BY title
+SELECT id, tenant_id, title, description, specs, created_at FROM products WHERE tenant_id = $1 ORDER BY title
 `
 
-func (q *Queries) ListProducts(ctx context.Context) ([]Product, error) {
-	rows, err := q.db.Query(ctx, listProducts)
+func (q *Queries) ListProducts(ctx context.Context, tenantID uuid.UUID) ([]Product, error) {
+	rows, err := q.db.Query(ctx, listProducts, tenantID)
 	if err != nil {
 		return nil, err
 	}
