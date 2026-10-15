@@ -548,12 +548,10 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger, 
 	// bounded by the lease.
 	fin, cancelFin := context.WithDeadline(context.WithoutCancel(ctx), runEnd)
 	defer cancelFin()
-	// Once shutdown begins, the run's own statements get bookkeepingTimeout more
-	// at most, like every other bookkeeping step — so Consume's return is not
-	// held to the run lease by a slow setup or outcome write. (The handler runs
-	// on its own context; an outcome cut off here falls to the fallback.)
-	stopShutdownBound := context.AfterFunc(ctx, func() { time.AfterFunc(bookkeepingTimeout, cancelFin) })
-	defer stopShutdownBound()
+	// fin deliberately ignores shutdown (round 30): cutting it could abort a
+	// successful handler's commit, and the fallback would then release the job
+	// to run again. A slow setup or outcome write can therefore hold Consume's
+	// return up to the run lease (see the T3 card, Shutdown).
 	tx, err := conn.Begin(fin)
 	if err != nil {
 		conn.Release()
