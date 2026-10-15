@@ -35,8 +35,8 @@ FOR NO KEY UPDATE;
 -- jobs of one tenant. It never shortens a lease (a job that just started holds a
 -- longer run lease) and never waits on a row a handler has locked.
 -- name: HeartbeatJobs :execrows
-UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + sqlc.arg(lease)::interval)
-WHERE tenant_id = sqlc.arg(tenant_id) AND id IN (
+UPDATE jobs j SET locked_at = now(), lease_until = greatest(j.lease_until, now() + sqlc.arg(lease)::interval)
+WHERE j.tenant_id = sqlc.arg(tenant_id) AND j.id IN (
     SELECT h.id FROM jobs h
     WHERE h.tenant_id = sqlc.arg(tenant_id) AND h.id = ANY(sqlc.arg(ids)::bigint[])
       AND h.status = 'running' AND h.claim_token = ANY(sqlc.arg(tokens)::uuid[])

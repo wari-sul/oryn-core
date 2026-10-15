@@ -98,8 +98,8 @@ func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (string, error
 }
 
 const heartbeatJobs = `-- name: HeartbeatJobs :execrows
-UPDATE jobs SET locked_at = now(), lease_until = greatest(lease_until, now() + $1::interval)
-WHERE id IN (
+UPDATE jobs j SET locked_at = now(), lease_until = greatest(j.lease_until, now() + $1::interval)
+WHERE j.tenant_id = $2 AND j.id IN (
     SELECT h.id FROM jobs h
     WHERE h.tenant_id = $2 AND h.id = ANY($3::bigint[])
       AND h.status = 'running' AND h.claim_token = ANY($4::uuid[])
