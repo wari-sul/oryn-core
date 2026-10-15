@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -243,7 +244,7 @@ func schemaSnapshot(t *testing.T, ctx context.Context, conn *pgx.Conn) string {
 		`SELECT coalesce(string_agg(defaclrole::regrole||':'||defaclnamespace::regnamespace||':'||defaclobjtype::text||':'||defaclacl::text, ',' ORDER BY 1), '')
 		   FROM pg_default_acl`,
 		`SELECT string_agg(rolname||':'||rolsuper||rolinherit||rolcreaterole||rolcreatedb||rolcanlogin||rolreplication||rolbypassrls, ',' ORDER BY rolname)
-		   FROM pg_roles WHERE rolname = 'orphis_app'`,
+		   FROM pg_roles WHERE rolname IN ('orphis_app', 'orphis_system')`,
 		`SELECT coalesce(string_agg(p.oid::regprocedure||':'||p.prosecdef||':'||coalesce(p.proconfig::text,'')||':'||coalesce(p.proacl::text,'')||':'||md5(p.prosrc), ',' ORDER BY 1), '')
 		   FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace`,
 		`SELECT coalesce(string_agg(tgrelid::regclass||':'||pg_get_triggerdef(oid), ',' ORDER BY 1), '')
@@ -816,4 +817,217 @@ func TestWithTenantSurvivesDiscardAll(t *testing.T) {
 			}
 		}
 	})
+}
+
+// definerFunctions is every SECURITY DEFINER function (§6 A3-4). The test
+// requires the catalog to match it exactly, so a new one forces a review here.
+var definerFunctions = []string{"orphis_claim_jobs(text,text,integer,interval)"}
+
+// TestSecurityDefinerFunctions enforces the A3-4 spec on the only cross-tenant
+// path: owner orphis_system (NOLOGIN NOSUPERUSER BYPASSRLS), pinned search_path,
+// not executable by PUBLIC, executable by orphis_app.
+func TestSecurityDefinerFunctions(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		var login, super, bypass bool
+		if err := e.owner.QueryRow(e.ctx, `SELECT rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'orphis_system'`).
+			Scan(&login, &super, &bypass); err != nil {
+			t.Fatalf("orphis_system: %v", err)
+		}
+		if login || super || !bypass {
+			t.Errorf("orphis_system login=%v super=%v bypassrls=%v, want false/false/true", login, super, bypass)
+		}
+
+		rows, err := e.owner.Query(e.ctx, `
+			SELECT replace(p.oid::regprocedure::text, ' ', ''), p.proowner::regrole::text, coalesce(array_to_string(p.proconfig, ';'), ''),
+			       coalesce(p.proacl::text, '<default: PUBLIC>'),
+			       has_function_privilege('orphis_app', p.oid, 'EXECUTE')
+			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+			WHERE p.prosecdef
+			  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+			ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for rows.Next() {
+			var sig, owner, config, acl string
+			var appExec bool
+			if err := rows.Scan(&sig, &owner, &config, &acl, &appExec); err != nil {
+				t.Fatal(err)
+			}
+			found = append(found, sig)
+			if owner != "orphis_system" {
+				t.Errorf("%s: owner %s, want orphis_system", sig, owner)
+			}
+			if config != "search_path=pg_catalog, pg_temp" {
+				t.Errorf("%s: proconfig %q, want search_path=pg_catalog, pg_temp", sig, config)
+			}
+			// PUBLIC appears in an ACL as an entry with an empty grantee ("=X/...");
+			// a NULL ACL means the default, which includes PUBLIC EXECUTE.
+			if strings.HasPrefix(acl, "<default") || strings.Contains(acl, "{=") || strings.Contains(acl, ",=") {
+				t.Errorf("%s: executable by PUBLIC (acl %s)", sig, acl)
+			}
+			if !appExec {
+				t.Errorf("%s: orphis_app cannot execute it", sig)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(found, definerFunctions) {
+			t.Errorf("SECURITY DEFINER functions = %v, want %v", found, definerFunctions)
+		}
+
+		// No other function in public may be SECURITY DEFINER-adjacent: any
+		// function executable by PUBLIC must not be a definer (checked above), and
+		// the app role must not be able to execute anything else in public.
+		var others []string
+		rows, err = e.owner.Query(e.ctx, `
+			SELECT replace(p.oid::regprocedure::text, ' ', '') FROM pg_proc p
+			WHERE p.pronamespace = 'public'::regnamespace AND NOT p.prosecdef
+			  AND has_function_privilege('orphis_app', p.oid, 'EXECUTE')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var sig string
+			if err := rows.Scan(&sig); err != nil {
+				t.Fatal(err)
+			}
+			others = append(others, sig)
+		}
+		if len(others) != 0 {
+			t.Errorf("orphis_app can execute non-definer functions in public: %v", others)
+		}
+
+		// The default-privileges safety net (0003): a function the owner creates
+		// later, without any explicit REVOKE, is still not executable by PUBLIC.
+		if _, err := e.owner.Exec(e.ctx, `CREATE FUNCTION public.probe_default_acl() RETURNS int LANGUAGE sql AS 'SELECT 1'`); err != nil {
+			t.Fatal(err)
+		}
+		defer e.owner.Exec(e.ctx, `DROP FUNCTION public.probe_default_acl()`)
+		var acl string
+		if err := e.owner.QueryRow(e.ctx, `SELECT coalesce(proacl::text, '<default: PUBLIC>') FROM pg_proc WHERE proname = 'probe_default_acl'`).Scan(&acl); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(acl, "<default") || strings.Contains(acl, "{=") || strings.Contains(acl, ",=") {
+			t.Errorf("a new owner-created function is executable by PUBLIC (acl %s): default-privileges revoke is not in effect", acl)
+		}
+	})
+}
+
+// 0003 backfills lease_until for jobs already running under 0002 semantics, so
+// the migration succeeds and those jobs are reclaimable.
+func TestMigration0003BackfillsRunningJobs(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			ctx := context.Background()
+			d := storetest.NewDBAt(t, o, 2)
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			f, err := store.ParseFixture(fixtures.CatalogSeed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Seed(ctx, conn, f); err != nil {
+				t.Fatal(err)
+			}
+			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantA.String()); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts)
+					VALUES ($1, 'work', 'running', 'old-worker', now() - interval '10 minutes', 1),
+					       ($1, 'work', 'running', 'busy-worker', now() - interval '1 minute', 1)`, tenantA)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("0003 over a running job: %v", err)
+			}
+			var claimed int
+			pool, err := store.NewPool(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'new-worker', 10, '1 minute')`).Scan(&claimed); err != nil || claimed != 1 {
+				t.Fatalf("backfill: claimed=%d err=%v, want exactly the 10-minute-old job (the 1-minute-old one is within its 5-minute grace)", claimed, err)
+			}
+		})
+	}
+}
+
+// 0003 down refuses with a clear error (and changes nothing) when tenants share
+// a dedupe key; otherwise down and up round-trip cleanly.
+func TestMigration0003Down(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			if err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
+				_, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'work', 'shared')`, tenant)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := storetest.MigrateTo(e.ctx, e.db.OwnerURL, 2)
+		if err == nil || !strings.Contains(err.Error(), "tenants share dedupe keys") {
+			t.Fatalf("down to 2 with a shared dedupe key: err=%v, want the guard's error", err)
+		}
+		var fn int
+		if err := e.owner.QueryRow(e.ctx, `SELECT count(*) FROM pg_proc WHERE proname = 'orphis_claim_jobs'`).Scan(&fn); err != nil || fn != 1 {
+			t.Fatalf("failed down left a partial state (claim function count %d, err %v)", fn, err)
+		}
+		if err := ownerScoped(e, tenantB, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `DELETE FROM jobs WHERE tenant_id = $1 AND dedupe_key = 'shared'`, tenantB)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.MigrateTo(e.ctx, e.db.OwnerURL, 2); err != nil {
+			t.Fatalf("down to 2: %v", err)
+		}
+		if _, err := store.Migrate(e.ctx, e.db.OwnerURL); err != nil {
+			t.Fatalf("up again: %v", err)
+		}
+	})
+}
+
+func TestMigrateToIsANoOpAtTheCurrentVersion(t *testing.T) {
+	d := storetest.NewDBAt(t, storetest.SuperuserOwner, 0) // empty: MigrateTo(0) on a fresh database
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 0); err != nil {
+		t.Fatalf("MigrateTo(0) on an empty database: %v", err)
+	}
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 3); err != nil {
+		t.Fatalf("MigrateTo(current): %v", err)
+	}
+}
+
+// A positive sub-millisecond lock timeout must not become "0ms" (which disables
+// lock_timeout) — round 18.
+func TestWithTenantLockTimeoutRoundsUp(t *testing.T) {
+	e := newEnv(t, storetest.SuperuserOwner)
+	err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+		if err := store.WithTenantLockTimeout(e.ctx, tx, tenantA, 500*time.Microsecond); err != nil {
+			return err
+		}
+		var v string
+		if err := tx.QueryRow(e.ctx, `SHOW lock_timeout`).Scan(&v); err != nil {
+			return err
+		}
+		if v != "1ms" {
+			t.Errorf("lock_timeout = %q, want 1ms", v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

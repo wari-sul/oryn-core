@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -43,11 +44,33 @@ func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 // connect-time SET ROLE: it keeps the transaction fenced even if the session
 // role was reset (DISCARD ALL, RESET ROLE).
 func WithTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) error {
+	return withTenant(ctx, tx, tenantID, 0)
+}
+
+// WithTenantLockTimeout is WithTenant plus a transaction-local lock_timeout, in
+// the same single round trip.
+func WithTenantLockTimeout(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout time.Duration) error {
+	if lockTimeout <= 0 {
+		return errors.New("store: WithTenantLockTimeout: lock timeout must be positive")
+	}
+	return withTenant(ctx, tx, tenantID, lockTimeout)
+}
+
+// withTenant is the one tenant-scoping recipe: app.tenant_id and role (and
+// lock_timeout when > 0), transaction-local, one round trip.
+func withTenant(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, lockTimeout time.Duration) error {
 	if tenantID == uuid.Nil {
 		return errors.New("store: WithTenant: nil tenant id")
 	}
-	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
-		tenantID.String(), AppRole)
+	if lockTimeout <= 0 {
+		_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true)",
+			tenantID.String(), AppRole)
+		return err
+	}
+	// Round up: a sub-millisecond value must not become "0ms", which disables it.
+	ms := (lockTimeout + time.Millisecond - 1) / time.Millisecond
+	_, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('role', $2, true), set_config('lock_timeout', $3, true)",
+		tenantID.String(), AppRole, fmt.Sprintf("%dms", ms))
 	return err
 }
 
@@ -69,9 +92,19 @@ func Migrate(ctx context.Context, databaseURL string) ([]*goose.MigrationResult,
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+	p, err := MigrationProvider(db)
+	if err != nil {
+		return nil, err
+	}
+	return p.Up(ctx)
+}
+
+// MigrationProvider is the one goose configuration for this schema, shared by
+// Migrate and the test harness.
+func MigrationProvider(db *sql.DB) (*goose.Provider, error) {
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	if err != nil {
 		return nil, fmt.Errorf("goose provider: %w", err)
 	}
-	return p.Up(ctx)
+	return p, nil
 }

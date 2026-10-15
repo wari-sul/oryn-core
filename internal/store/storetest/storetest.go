@@ -7,14 +7,16 @@
 //
 //   - SuperuserOwner: owned by the admin itself (dev/CI default; bypasses RLS).
 //   - NonSuperuserOwner: owned by a NOSUPERUSER NOBYPASSRLS login role that is a
-//     member of orphis_app, with orphis_app pre-created by the admin — the
+//     member of orphis_app and orphis_system, both pre-created by the admin — the
 //     production model, where FORCE RLS binds the owner too.
 package storetest
 
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"os"
 	"testing"
@@ -64,6 +66,18 @@ func AdminURL() string {
 // NewDB creates a fresh database owned per owner, applies all migrations as that
 // owner, and drops the database when the test ends.
 func NewDB(t testing.TB, owner Owner) DB {
+	t.Helper()
+	return newDB(t, owner, -1)
+}
+
+// NewDBAt is NewDB migrated only up to version, for testing a later migration
+// against existing data.
+func NewDBAt(t testing.TB, owner Owner, version int64) DB {
+	t.Helper()
+	return newDB(t, owner, version)
+}
+
+func newDB(t testing.TB, owner Owner, version int64) DB {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -117,14 +131,19 @@ func NewDB(t testing.TB, owner Owner) DB {
 		ownerDB.User = url.UserPassword(testOwnerRole, testOwnerPassword)
 	}
 	db := DB{Owner: owner, OwnerUser: ownerUser, OwnerURL: ownerDB.String(), AdminURL: adminDB.String()}
-	if _, err := store.Migrate(ctx, db.OwnerURL); err != nil {
+	if version < 0 {
+		_, err = store.Migrate(ctx, db.OwnerURL)
+	} else {
+		err = MigrateTo(ctx, db.OwnerURL, version)
+	}
+	if err != nil {
 		t.Fatalf("storetest: migrate as %s: %v", ownerUser, err)
 	}
 	return db
 }
 
-// provisionTestOwner plays the DBA of the production model: the app role and a
-// non-superuser owner that may SET ROLE to it. Roles are cluster-global and test
+// provisionTestOwner plays the DBA of the production model: the app and definer
+// roles, and a non-superuser owner that may SET ROLE to both. Roles are cluster-global and test
 // packages run in parallel, so every step tolerates a concurrent creator.
 func provisionTestOwner(t testing.TB, ctx context.Context, admin *pgx.Conn) {
 	t.Helper()
@@ -150,9 +169,50 @@ BEGIN
         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
         END;
     END IF;
+    -- The SECURITY DEFINER owner (0003): BYPASSRLS can only be granted by a
+    -- superuser, and the owner must be able to SET ROLE to it to hand it functions.
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_system') THEN
+        BEGIN
+            CREATE ROLE orphis_system NOLOGIN NOSUPERUSER BYPASSRLS;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END;
+    END IF;
+    IF NOT pg_has_role('`+testOwnerRole+`', 'orphis_system', 'SET') THEN
+        BEGIN
+            GRANT orphis_system TO `+testOwnerRole+`;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END;
+    END IF;
 END
 $$`)
 	if err != nil {
 		t.Fatalf("storetest: provision non-superuser owner (DATABASE_URL user needs CREATEROLE): %v", err)
 	}
+}
+
+// MigrateTo moves the schema of databaseURL up or down to version (0 = empty),
+// as the owner. Test-only: production only ever runs store.Migrate.
+func MigrateTo(ctx context.Context, databaseURL string, version int64) error {
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+	p, err := store.MigrationProvider(db)
+	if err != nil {
+		return err
+	}
+	current, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case version == current:
+		return nil
+	case version > current:
+		_, err = p.UpTo(ctx, version)
+	default:
+		_, err = p.DownTo(ctx, version)
+	}
+	return err
 }
