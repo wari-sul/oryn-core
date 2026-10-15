@@ -1,0 +1,341 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+)
+
+// Job is a claimed job, handed to a Handler.
+type Job struct {
+	ID       int64
+	TenantID uuid.UUID
+	Kind     string
+	Payload  json.RawMessage
+	Attempts int32 // including this one
+}
+
+// Handler processes one job inside tx, which is already scoped to the job's
+// tenant (WithTenant). Everything it writes through tx commits together with the
+// job's completion, or not at all: a returned error rolls tx back and schedules
+// a retry. Handlers must not commit or roll back tx themselves.
+type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
+
+// ErrLeaseLost means another consumer reclaimed the job (this one stalled past
+// its lease); this consumer's handler effects were rolled back.
+var ErrLeaseLost = errors.New("queue: lease lost")
+
+// Enqueue inserts a job in tx, which must be a WithTenant transaction: the job
+// belongs to that tenant, and it is committed (or not) together with the caller's
+// business write. A non-empty dedupeKey that already exists is not inserted
+// again (inserted=false). A zero runAt means now.
+func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload json.RawMessage, dedupeKey string, runAt time.Time) (id int64, inserted bool, err error) {
+	if kind == "" {
+		return 0, false, errors.New("queue: empty kind")
+	}
+	if payload == nil {
+		payload = json.RawMessage("{}")
+	}
+	id, err = db.New(tx).EnqueueJob(ctx, db.EnqueueJobParams{
+		Kind:      kind,
+		Payload:   payload,
+		DedupeKey: pgtype.Text{String: dedupeKey, Valid: dedupeKey != ""},
+		RunAt:     pgtype.Timestamptz{Time: runAt, Valid: !runAt.IsZero()},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("queue: enqueue %s: %w", kind, err)
+	}
+	return id, true, nil
+}
+
+// Config tunes a Consumer. Zero values take the defaults below.
+type Config struct {
+	Worker      string        // unique per consumer process/goroutine (required)
+	BatchSize   int           // jobs claimed per round trip; default 10
+	Lease       time.Duration // a claim older than this without heartbeat is reclaimable; default 30s
+	Poll        time.Duration // idle wait between empty claims; default 200ms
+	MaxAttempts int32         // attempts before dead-lettering; default 5
+	// Backoff is the delay before retry after the given failed attempt (1-based);
+	// default 1s·2^(attempt-1), capped at 5m.
+	Backoff func(attempt int32) time.Duration
+	Logger  *slog.Logger
+}
+
+func (c Config) withDefaults() Config {
+	if c.BatchSize <= 0 {
+		c.BatchSize = 10
+	}
+	if c.Lease <= 0 {
+		c.Lease = 30 * time.Second
+	}
+	if c.Poll <= 0 {
+		c.Poll = 200 * time.Millisecond
+	}
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = 5
+	}
+	if c.Backoff == nil {
+		c.Backoff = func(attempt int32) time.Duration {
+			d := time.Second << min(attempt-1, 9)
+			return min(d, 5*time.Minute)
+		}
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	return c
+}
+
+// Consumer claims and processes jobs. It needs an app pool (store.NewPool).
+type Consumer struct {
+	pool *pgxpool.Pool
+	cfg  Config
+}
+
+// NewConsumer returns a consumer; cfg.Worker must be unique among live consumers.
+func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
+	if cfg.Worker == "" {
+		return nil, errors.New("queue: Config.Worker is required")
+	}
+	return &Consumer{pool: pool, cfg: cfg.withDefaults()}, nil
+}
+
+// Consume processes jobs of kind until ctx is cancelled, then returns nil.
+// Handler failures are retried/dead-lettered and logged, never returned.
+func (c *Consumer) Consume(ctx context.Context, kind string, h Handler) error {
+	for {
+		n, err := c.RunOnce(ctx, kind, h)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			c.cfg.Logger.Error("queue: claim failed", "kind", kind, "worker", c.cfg.Worker, "err", err)
+		}
+		if n == 0 || err != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(c.cfg.Poll):
+			}
+		}
+	}
+}
+
+// RunOnce claims one batch of due jobs of kind and processes them in order. It
+// returns how many jobs were claimed.
+func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, error) {
+	jobs, err := c.claim(ctx, kind)
+	if err != nil || len(jobs) == 0 {
+		return 0, err
+	}
+	hb := c.heartbeat(jobs)
+	defer hb.stop()
+	for _, j := range jobs {
+		if ctx.Err() != nil {
+			// Abandoned claims are reclaimed by another consumer after the lease.
+			break
+		}
+		c.process(ctx, j, h)
+		hb.done(j.ID)
+	}
+	return len(jobs), nil
+}
+
+// claim calls the SECURITY DEFINER function — the only cross-tenant read.
+func (c *Consumer) claim(ctx context.Context, kind string) ([]Job, error) {
+	rows, err := c.pool.Query(ctx, `SELECT job_id, job_tenant_id, job_attempts FROM orphis_claim_jobs($1, $2, $3, $4)`,
+		kind, c.cfg.Worker, c.cfg.BatchSize, pgtype.Interval{Microseconds: c.cfg.Lease.Microseconds(), Valid: true})
+	if err != nil {
+		return nil, fmt.Errorf("queue: claim: %w", err)
+	}
+	jobs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Job, error) {
+		j := Job{Kind: kind}
+		return j, r.Scan(&j.ID, &j.TenantID, &j.Attempts)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("queue: claim: %w", err)
+	}
+	return jobs, nil
+}
+
+// process runs one claimed job: handler + completion in one tenant-scoped
+// transaction, or the failure path in a separate one.
+func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
+	log := c.cfg.Logger.With("job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "attempt", j.Attempts, "worker", c.cfg.Worker)
+	if j.Attempts > c.cfg.MaxAttempts {
+		// Reclaimed after crashing its consumers too often: dead-letter unrun.
+		c.fail(ctx, j, log, errors.New("attempts exhausted by crashed consumers"))
+		return
+	}
+	err := c.runHandler(ctx, j, h)
+	switch {
+	case err == nil:
+		return
+	case errors.Is(err, ErrLeaseLost):
+		log.Warn("queue: lease lost; effects rolled back")
+	case ctx.Err() != nil:
+		// Shutting down mid-job: leave the claim to expire and be reclaimed.
+	default:
+		c.fail(ctx, j, log, err)
+	}
+}
+
+func (c *Consumer) runHandler(ctx context.Context, j Job, h Handler) (err error) {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := store.WithTenant(ctx, tx, j.TenantID); err != nil {
+		return err
+	}
+	q := db.New(tx)
+	worker := pgtype.Text{String: c.cfg.Worker, Valid: true}
+	row, err := q.LoadClaimedJob(ctx, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, LockedBy: worker})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrLeaseLost
+	}
+	if err != nil {
+		return err
+	}
+	j.Payload = row.Payload
+
+	if err := callHandler(ctx, tx, j, h); err != nil {
+		return err
+	}
+	// Completion is conditional on still holding the lease: a consumer that lost
+	// it rolls back its handler's effects instead of committing them twice.
+	n, err := q.CompleteJob(ctx, db.CompleteJobParams{TenantID: j.TenantID, ID: j.ID, LockedBy: worker})
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrLeaseLost
+	}
+	return tx.Commit(ctx)
+}
+
+func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("queue: handler panic: %v", r)
+		}
+	}()
+	return h(ctx, tx, j)
+}
+
+func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause error) {
+	ctx = context.WithoutCancel(ctx)
+	var status string
+	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := store.WithTenant(ctx, tx, j.TenantID); err != nil {
+			return err
+		}
+		var err error
+		status, err = db.New(tx).FailJob(ctx, db.FailJobParams{
+			MaxAttempts: c.cfg.MaxAttempts,
+			Backoff:     pgtype.Interval{Microseconds: c.cfg.Backoff(j.Attempts).Microseconds(), Valid: true},
+			TenantID:    j.TenantID,
+			ID:          j.ID,
+			Worker:      pgtype.Text{String: c.cfg.Worker, Valid: true},
+		})
+		return err
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		log.Warn("queue: job failed after lease was lost", "err", cause)
+	case err != nil:
+		log.Error("queue: could not record failure; claim will expire", "err", err, "cause", cause)
+	case status == "dead":
+		log.Error("queue: job dead-lettered", "err", cause)
+	default:
+		log.Warn("queue: job failed; retrying", "err", cause)
+	}
+}
+
+// heartbeat extends the lease of every still-unfinished job of a batch every
+// Lease/3 until stopped, so slow handlers are not reclaimed by other consumers.
+func (c *Consumer) heartbeat(jobs []Job) *beat {
+	b := &beat{pending: map[int64]Job{}, quit: make(chan struct{}), stopped: make(chan struct{})}
+	for _, j := range jobs {
+		b.pending[j.ID] = j
+	}
+	go func() {
+		defer close(b.stopped)
+		t := time.NewTicker(c.cfg.Lease / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-b.quit:
+				return
+			case <-t.C:
+				for _, j := range b.snapshot() {
+					c.extend(j)
+				}
+			}
+		}
+	}()
+	return b
+}
+
+func (c *Consumer) extend(j Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Lease/3)
+	defer cancel()
+	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := store.WithTenant(ctx, tx, j.TenantID); err != nil {
+			return err
+		}
+		_, err := db.New(tx).HeartbeatJob(ctx, db.HeartbeatJobParams{
+			TenantID: j.TenantID, ID: j.ID, LockedBy: pgtype.Text{String: c.cfg.Worker, Valid: true},
+		})
+		return err
+	})
+	if err != nil {
+		c.cfg.Logger.Warn("queue: heartbeat failed", "job_id", j.ID, "err", err)
+	}
+}
+
+type beat struct {
+	mu      sync.Mutex
+	pending map[int64]Job
+	quit    chan struct{}
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func (b *beat) done(id int64) {
+	b.mu.Lock()
+	delete(b.pending, id)
+	b.mu.Unlock()
+}
+
+func (b *beat) snapshot() []Job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]Job, 0, len(b.pending))
+	for _, j := range b.pending {
+		out = append(out, j)
+	}
+	return out
+}
+
+// stop ends the heartbeat and waits for an in-flight extension to finish.
+func (b *beat) stop() {
+	b.once.Do(func() { close(b.quit) })
+	<-b.stopped
+}

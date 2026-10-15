@@ -7,7 +7,7 @@
 //
 //   - SuperuserOwner: owned by the admin itself (dev/CI default; bypasses RLS).
 //   - NonSuperuserOwner: owned by a NOSUPERUSER NOBYPASSRLS login role that is a
-//     member of orphis_app, with orphis_app pre-created by the admin — the
+//     member of orphis_app and orphis_system, both pre-created by the admin — the
 //     production model, where FORCE RLS binds the owner too.
 package storetest
 
@@ -123,8 +123,8 @@ func NewDB(t testing.TB, owner Owner) DB {
 	return db
 }
 
-// provisionTestOwner plays the DBA of the production model: the app role and a
-// non-superuser owner that may SET ROLE to it. Roles are cluster-global and test
+// provisionTestOwner plays the DBA of the production model: the app and definer
+// roles, and a non-superuser owner that may SET ROLE to both. Roles are cluster-global and test
 // packages run in parallel, so every step tolerates a concurrent creator.
 func provisionTestOwner(t testing.TB, ctx context.Context, admin *pgx.Conn) {
 	t.Helper()
@@ -147,6 +147,20 @@ BEGIN
     IF NOT pg_has_role('`+testOwnerRole+`', 'orphis_app', 'SET') THEN
         BEGIN
             GRANT orphis_app TO `+testOwnerRole+`;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END;
+    END IF;
+    -- The SECURITY DEFINER owner (0003): BYPASSRLS can only be granted by a
+    -- superuser, and the owner must be able to SET ROLE to it to hand it functions.
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'orphis_system') THEN
+        BEGIN
+            CREATE ROLE orphis_system NOLOGIN NOSUPERUSER BYPASSRLS;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END;
+    END IF;
+    IF NOT pg_has_role('`+testOwnerRole+`', 'orphis_system', 'SET') THEN
+        BEGIN
+            GRANT orphis_system TO `+testOwnerRole+`;
         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
         END;
     END IF;

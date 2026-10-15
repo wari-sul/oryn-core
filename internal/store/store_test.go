@@ -243,7 +243,7 @@ func schemaSnapshot(t *testing.T, ctx context.Context, conn *pgx.Conn) string {
 		`SELECT coalesce(string_agg(defaclrole::regrole||':'||defaclnamespace::regnamespace||':'||defaclobjtype::text||':'||defaclacl::text, ',' ORDER BY 1), '')
 		   FROM pg_default_acl`,
 		`SELECT string_agg(rolname||':'||rolsuper||rolinherit||rolcreaterole||rolcreatedb||rolcanlogin||rolreplication||rolbypassrls, ',' ORDER BY rolname)
-		   FROM pg_roles WHERE rolname = 'orphis_app'`,
+		   FROM pg_roles WHERE rolname IN ('orphis_app', 'orphis_system')`,
 		`SELECT coalesce(string_agg(p.oid::regprocedure||':'||p.prosecdef||':'||coalesce(p.proconfig::text,'')||':'||coalesce(p.proacl::text,'')||':'||md5(p.prosrc), ',' ORDER BY 1), '')
 		   FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace`,
 		`SELECT coalesce(string_agg(tgrelid::regclass||':'||pg_get_triggerdef(oid), ',' ORDER BY 1), '')
@@ -814,6 +814,88 @@ func TestWithTenantSurvivesDiscardAll(t *testing.T) {
 			if n := count(t, e.ctx, tx, fmt.Sprintf("SELECT count(*) FROM %s WHERE %s <> $1", table, tenantCol(table)), tenantA); n != 0 {
 				t.Errorf("after DISCARD ALL, tenant A tx sees %d foreign rows in %s", n, table)
 			}
+		}
+	})
+}
+
+// definerFunctions is every SECURITY DEFINER function (§6 A3-4). The test
+// requires the catalog to match it exactly, so a new one forces a review here.
+var definerFunctions = []string{"orphis_claim_jobs(text,text,integer,interval)"}
+
+// TestSecurityDefinerFunctions enforces the A3-4 spec on the only cross-tenant
+// path: owner orphis_system (NOLOGIN NOSUPERUSER BYPASSRLS), pinned search_path,
+// not executable by PUBLIC, executable by orphis_app.
+func TestSecurityDefinerFunctions(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		var login, super, bypass bool
+		if err := e.owner.QueryRow(e.ctx, `SELECT rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'orphis_system'`).
+			Scan(&login, &super, &bypass); err != nil {
+			t.Fatalf("orphis_system: %v", err)
+		}
+		if login || super || !bypass {
+			t.Errorf("orphis_system login=%v super=%v bypassrls=%v, want false/false/true", login, super, bypass)
+		}
+
+		rows, err := e.owner.Query(e.ctx, `
+			SELECT replace(p.oid::regprocedure::text, ' ', ''), p.proowner::regrole::text, coalesce(array_to_string(p.proconfig, ';'), ''),
+			       coalesce(p.proacl::text, '<default: PUBLIC>'),
+			       has_function_privilege('orphis_app', p.oid, 'EXECUTE')
+			FROM pg_proc p
+			WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
+			ORDER BY 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for rows.Next() {
+			var sig, owner, config, acl string
+			var appExec bool
+			if err := rows.Scan(&sig, &owner, &config, &acl, &appExec); err != nil {
+				t.Fatal(err)
+			}
+			found = append(found, sig)
+			if owner != "orphis_system" {
+				t.Errorf("%s: owner %s, want orphis_system", sig, owner)
+			}
+			if config != "search_path=pg_catalog, pg_temp" {
+				t.Errorf("%s: proconfig %q, want search_path=pg_catalog, pg_temp", sig, config)
+			}
+			// PUBLIC appears in an ACL as an entry with an empty grantee ("=X/...");
+			// a NULL ACL means the default, which includes PUBLIC EXECUTE.
+			if strings.HasPrefix(acl, "<default") || strings.Contains(acl, "{=") || strings.Contains(acl, ",=") {
+				t.Errorf("%s: executable by PUBLIC (acl %s)", sig, acl)
+			}
+			if !appExec {
+				t.Errorf("%s: orphis_app cannot execute it", sig)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(found, definerFunctions) {
+			t.Errorf("SECURITY DEFINER functions = %v, want %v", found, definerFunctions)
+		}
+
+		// No other function in public may be SECURITY DEFINER-adjacent: any
+		// function executable by PUBLIC must not be a definer (checked above), and
+		// the app role must not be able to execute anything else in public.
+		var others []string
+		rows, err = e.owner.Query(e.ctx, `
+			SELECT replace(p.oid::regprocedure::text, ' ', '') FROM pg_proc p
+			WHERE p.pronamespace = 'public'::regnamespace AND NOT p.prosecdef
+			  AND has_function_privilege('orphis_app', p.oid, 'EXECUTE')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var sig string
+			if err := rows.Scan(&sig); err != nil {
+				t.Fatal(err)
+			}
+			others = append(others, sig)
+		}
+		if len(others) != 0 {
+			t.Errorf("orphis_app can execute non-definer functions in public: %v", others)
 		}
 	})
 }
