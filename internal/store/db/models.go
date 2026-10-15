@@ -51,6 +51,7 @@ type Job struct {
 	LockedAt   pgtype.Timestamptz
 	CreatedAt  pgtype.Timestamptz
 	LeaseUntil pgtype.Timestamptz
+	ClaimToken uuid.NullUUID
 }
 
 type Message struct {

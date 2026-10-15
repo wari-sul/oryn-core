@@ -14,11 +14,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
 )
 
@@ -242,6 +244,13 @@ func TestExactlyOnce(t *testing.T) {
 		if n := scopeErrors.Load(); n != 0 {
 			t.Errorf("%d handler transactions were not scoped to the job's tenant", n)
 		}
+		// Every job was claimed exactly once: a job stranded by a spurious "lease
+		// lost" (and reclaimed after its lease) would show attempts = 2.
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			if n := ownerCount(t, e, tenant, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'work' AND attempts <> 1`, tenant); n != 0 {
+				t.Errorf("tenant %s: %d jobs needed more than one claim", tenant, n)
+			}
+		}
 		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
 			if n := ownerCount(t, e, tenant, `SELECT count(*) FROM jobs WHERE kind = 'effect' AND tenant_id = $1`, tenant); n != total/2 {
 				t.Errorf("tenant %s: %d committed effects, want %d", tenant, n, total/2)
@@ -351,91 +360,6 @@ func TestCrashLoopIsDeadLettered(t *testing.T) {
 	})
 }
 
-// TestLeaseLostRollsBack: a consumer that stalls past its lease while another
-// reclaims and completes the job must not commit its own effects.
-func TestLeaseLostRollsBack(t *testing.T) {
-	eachOwner(t, func(t *testing.T, e env) {
-		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		release := make(chan struct{})
-		entered := make(chan struct{})
-		stalled := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			close(entered)
-			<-release
-			_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
-			return err
-		}
-		a := consumer(t, e, queue.Config{Worker: "stalled", Lease: time.Hour})
-		done := make(chan error, 1)
-		go func() { _, err := a.RunOnce(e.ctx, "work", stalled); done <- err }()
-		<-entered
-
-		// Simulate a stall past the lease (A's heartbeat is 20 minutes away).
-		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
-			_, err := tx.Exec(e.ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2`, tenantA, id)
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		b := consumer(t, e, queue.Config{Worker: "rescuer", Lease: time.Second})
-		h := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
-			return err
-		}
-		if n, err := b.RunOnce(e.ctx, "work", h); err != nil || n != 1 {
-			t.Fatalf("rescuer claimed %d, err=%v", n, err)
-		}
-		close(release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-
-		r := ownerJob(t, e, tenantA, id)
-		if r.status != "done" || r.lockedBy == nil || *r.lockedBy != "rescuer" {
-			t.Fatalf("job: %+v, want done by rescuer", r)
-		}
-		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 1 {
-			t.Fatalf("%d committed effects, want exactly 1 (stalled consumer must roll back)", n)
-		}
-	})
-}
-
-// TestHeartbeatKeepsLease: a handler slower than the lease is not reclaimed
-// while its consumer is alive and heartbeating.
-func TestHeartbeatKeepsLease(t *testing.T) {
-	eachOwner(t, func(t *testing.T, e env) {
-		id, _ := enqueue(t, e, tenantA, "slow", "", time.Time{})
-		const lease = 600 * time.Millisecond
-		var calls atomic.Int32
-		running := make(chan struct{})
-		slow := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			if calls.Add(1) == 1 {
-				close(running)
-			}
-			time.Sleep(3 * lease)
-			return nil
-		}
-		a := consumer(t, e, queue.Config{Worker: "slow", Lease: lease})
-		done := make(chan error, 1)
-		go func() { _, err := a.RunOnce(e.ctx, "slow", slow); done <- err }()
-		<-running // A holds the claim; from here only an expired lease could free it
-
-		b := consumer(t, e, queue.Config{Worker: "thief", Lease: lease})
-		deadline := time.Now().Add(3 * lease)
-		for time.Now().Before(deadline) {
-			if n, err := b.RunOnce(e.ctx, "slow", slow); err != nil || n != 0 {
-				t.Fatalf("job reclaimed while its consumer was heartbeating (n=%d err=%v)", n, err)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 1 || calls.Load() != 1 {
-			t.Fatalf("job: %+v after %d calls, want done once", r, calls.Load())
-		}
-	})
-}
-
 func TestStatusIsChecked(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
@@ -531,85 +455,6 @@ func TestShutdownReleasesUnstartedClaims(t *testing.T) {
 	})
 }
 
-// Review round 2: a reclaim by the same worker name (another goroutine of one
-// Consumer, or a restarted process) must still fence out the stalled claim.
-func TestSameWorkerReclaimIsFenced(t *testing.T) {
-	eachOwner(t, func(t *testing.T, e env) {
-		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		release := make(chan struct{})
-		entered := make(chan struct{})
-		effect := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
-			return err
-		}
-		stalled := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			close(entered)
-			<-release
-			return effect(ctx, tx, j)
-		}
-		c := consumer(t, e, queue.Config{Worker: "same-name", Lease: time.Hour})
-		done := make(chan error, 1)
-		go func() { _, err := c.RunOnce(e.ctx, "work", stalled); done <- err }()
-		<-entered
-		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
-			_, err := tx.Exec(e.ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2`, tenantA, id)
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		// Same Consumer, same worker name, second goroutine.
-		if n, err := c.RunOnce(e.ctx, "work", effect); err != nil || n != 1 {
-			t.Fatalf("reclaim: n=%d err=%v", n, err)
-		}
-		close(release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 2 {
-			t.Fatalf("job: %+v, want done after 2 claims", r)
-		}
-		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 1 {
-			t.Fatalf("%d committed effects, want 1 — the superseded claim must roll back", n)
-		}
-	})
-}
-
-// A handler interrupted by shutdown rolled back: its job is requeued at once
-// (no lease wait, no backoff), and the attempt counts — so a job that hangs until
-// it is killed on every run still reaches the dead-letter limit (round 3 + 4).
-func TestInterruptedHandlerIsRequeuedAndCounted(t *testing.T) {
-	eachOwner(t, func(t *testing.T, e env) {
-		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		hang := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			if _, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{}); err != nil {
-				return err
-			}
-			<-ctx.Done() // hangs until the process shuts down
-			return ctx.Err()
-		}
-		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 2})
-		for run := 1; run <= 2; run++ {
-			ctx, cancel := context.WithCancel(e.ctx)
-			time.AfterFunc(100*time.Millisecond, cancel) // "SIGTERM"
-			if n, err := c.RunOnce(ctx, "work", hang); err != nil || n != 1 {
-				t.Fatalf("run %d: n=%d err=%v", run, n, err)
-			}
-			cancel()
-			r := ownerJob(t, e, tenantA, id)
-			want := "queued"
-			if run == 2 {
-				want = "dead"
-			}
-			if r.status != want || r.attempts != int32(run) || r.lockedBy != nil {
-				t.Fatalf("after interrupted run %d: %+v, want %s with %d attempts, unlocked", run, r, want, run)
-			}
-		}
-		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 0 {
-			t.Fatalf("%d effects from interrupted handlers, want 0", n)
-		}
-	})
-}
-
 func TestEmptyPayloadIsEmptyObject(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
@@ -663,6 +508,273 @@ func TestClaimOrdersAcrossBranches(t *testing.T) {
 		var later int64
 		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'w2', 10, '1 minute')`).Scan(&later); err != nil || later != 0 {
 			t.Fatalf("second claim got %d jobs (err=%v), want 0", later, err)
+		}
+	})
+}
+
+func expireLease(t *testing.T, e env, tenant uuid.UUID, id int64) {
+	t.Helper()
+	if err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(e.ctx, `UPDATE jobs SET lease_until = now() - interval '1 second' WHERE tenant_id = $1 AND id = $2`, tenant, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A live handler is never run twice: its transaction holds the job's row lock,
+// so even after its lease lapses no claim — by another worker or by the same
+// worker name — can take the job (review round 5).
+func TestLiveHandlerIsNeverStolen(t *testing.T) {
+	for _, thiefName := range []string{"other-worker", "same-name"} {
+		t.Run(thiefName, func(t *testing.T) {
+			eachOwner(t, func(t *testing.T, e env) {
+				id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+				release := make(chan struct{})
+				entered := make(chan struct{})
+				var calls atomic.Int32
+				effect := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+					calls.Add(1)
+					_, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{})
+					return err
+				}
+				stalled := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+					close(entered)
+					<-release
+					return effect(ctx, tx, j)
+				}
+				// A running job is not heartbeated (its row lock protects it), so a
+				// handler that outlives the lease leaves an expired lease behind.
+				a := consumer(t, e, queue.Config{Worker: "same-name", Lease: queue.MinLease})
+				done := make(chan error, 1)
+				go func() { _, err := a.RunOnce(e.ctx, "work", stalled); done <- err }()
+				<-entered
+				time.Sleep(queue.MinLease + 200*time.Millisecond)
+				var expired bool
+				if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error { // plain SELECT: not blocked by the row lock
+					return tx.QueryRow(e.ctx, `SELECT lease_until < now() FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&expired)
+				}); err != nil || !expired {
+					t.Fatalf("test premise: lease should have lapsed (expired=%v err=%v)", expired, err)
+				}
+				thief := consumer(t, e, queue.Config{Worker: thiefName})
+				if n, err := thief.RunOnce(e.ctx, "work", effect); err != nil || n != 0 {
+					t.Fatalf("a live handler's job was claimed again: n=%d err=%v", n, err)
+				}
+				close(release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 1 {
+					t.Fatalf("job: %+v, want done after 1 claim", r)
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("handler ran %d times, want 1", calls.Load())
+				}
+				if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 1 {
+					t.Fatalf("%d committed effects, want 1", n)
+				}
+			})
+		})
+	}
+}
+
+// A superseded claim token matches nothing: after a crashed claim is reclaimed
+// (under the same worker name), its old token can neither load, complete, fail,
+// renew nor release the job.
+func TestSupersededTokenIsFenced(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		var old uuid.UUID
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_claim_token FROM orphis_claim_jobs('work', 'w', 1, '300 milliseconds')`).Scan(&old); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(400 * time.Millisecond)
+		var current uuid.UUID
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_claim_token FROM orphis_claim_jobs('work', 'w', 1, '1 hour')`).Scan(&current); err != nil || current == old {
+			t.Fatalf("reclaim: token %v (old %v), err=%v", current, old, err)
+		}
+		stale := uuid.NullUUID{UUID: old, Valid: true}
+		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			q := db.New(tx)
+			if _, err := q.LoadClaimedJob(e.ctx, db.LoadClaimedJobParams{TenantID: tenantA, ID: id, ClaimToken: stale}); !errors.Is(err, pgx.ErrNoRows) {
+				t.Errorf("stale token loaded the job (err=%v)", err)
+			}
+			if n, err := q.CompleteJob(e.ctx, db.CompleteJobParams{TenantID: tenantA, ID: id, ClaimToken: stale}); err != nil || n != 0 {
+				t.Errorf("stale token completed the job: n=%d err=%v", n, err)
+			}
+			if _, err := q.FailJob(e.ctx, db.FailJobParams{MaxAttempts: 5, TenantID: tenantA, ID: id, ClaimToken: stale}); !errors.Is(err, pgx.ErrNoRows) {
+				t.Errorf("stale token failed the job (err=%v)", err)
+			}
+			if ids, err := q.HeartbeatJobs(e.ctx, db.HeartbeatJobsParams{Lease: pgtype.Interval{Microseconds: 60e6, Valid: true}, TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || len(ids) != 0 {
+				t.Errorf("stale token renewed the lease: %v err=%v", ids, err)
+			}
+			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
+				t.Errorf("stale token released the job: n=%d err=%v", n, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "running" || r.attempts != 2 {
+			t.Fatalf("job after stale-token attempts: %+v, want still running under the new claim", r)
+		}
+	})
+}
+
+// Heartbeats keep the not-yet-started jobs of a batch leased while an earlier
+// job of the batch runs longer than the lease.
+func TestHeartbeatKeepsBatchLeased(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		first, _ := enqueue(t, e, tenantA, "slow", "", time.Now().Add(-time.Minute))
+		second, _ := enqueue(t, e, tenantB, "slow", "", time.Now().Add(-time.Second))
+		const lease = 600 * time.Millisecond
+		running := make(chan struct{})
+		h := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			if j.ID == first {
+				close(running)
+				time.Sleep(3 * lease)
+			}
+			return nil
+		}
+		a := consumer(t, e, queue.Config{Worker: "a", BatchSize: 2, Lease: lease})
+		done := make(chan error, 1)
+		go func() { _, err := a.RunOnce(e.ctx, "slow", h); done <- err }()
+		<-running
+		thief := consumer(t, e, queue.Config{Worker: "thief", Lease: lease})
+		deadline := time.Now().Add(3 * lease)
+		for time.Now().Before(deadline) {
+			if n, err := thief.RunOnce(e.ctx, "slow", h); err != nil || n != 0 {
+				t.Fatalf("claimed-but-unstarted job was taken while its consumer heartbeated (n=%d err=%v)", n, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, first); r.status != "done" || r.attempts != 1 {
+			t.Fatalf("first job: %+v, want done once", r)
+		}
+		if r := ownerJob(t, e, tenantB, second); r.status != "done" || r.attempts != 1 {
+			t.Fatalf("second job: %+v, want done once", r)
+		}
+	})
+}
+
+// A claimed-but-unstarted job lost to a reclaim (missed renewals) is never run
+// by its original consumer.
+func TestLostBatchJobIsSkipped(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		first, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-time.Minute))
+		second, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-time.Second))
+		const lease = 600 * time.Millisecond
+		running := make(chan struct{})
+		var mu sync.Mutex
+		calls := map[int64][]string{}
+		handler := func(name string) queue.Handler {
+			return func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+				mu.Lock()
+				calls[j.ID] = append(calls[j.ID], name)
+				mu.Unlock()
+				if name == "a" && j.ID == first {
+					close(running)
+					time.Sleep(2 * lease)
+				}
+				return nil
+			}
+		}
+		a := consumer(t, e, queue.Config{Worker: "a", BatchSize: 2, Lease: lease})
+		done := make(chan error, 1)
+		go func() { _, err := a.RunOnce(e.ctx, "work", handler("a")); done <- err }()
+		<-running
+		expireLease(t, e, tenantA, second)
+		if n, err := consumer(t, e, queue.Config{Worker: "b"}).RunOnce(e.ctx, "work", handler("b")); err != nil || n != 1 {
+			t.Fatalf("b reclaimed %d (err=%v), want the expired second job", n, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if got := calls[second]; len(got) != 1 || got[0] != "b" {
+			t.Fatalf("second job handled by %v, want only b", got)
+		}
+		if r := ownerJob(t, e, tenantA, second); r.status != "done" {
+			t.Fatalf("second job: %+v", r)
+		}
+	})
+}
+
+// A handler interrupted by shutdown (it returns the cancellation) rolled back:
+// the job is handed back at once and the attempt refunded — a deploy must not
+// push a healthy job toward the dead-letter limit (review round 5; hangs are
+// bounded by Config.Timeout instead).
+func TestInterruptedHandlerIsReleased(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		ctx, cancel := context.WithCancel(e.ctx)
+		c := consumer(t, e, queue.Config{Worker: "w"})
+		if n, err := c.RunOnce(ctx, "work", func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			if _, _, err := queue.Enqueue(ctx, tx, "effect", nil, "", time.Time{}); err != nil {
+				return err
+			}
+			cancel()
+			<-ctx.Done()
+			return ctx.Err()
+		}); err != nil || n != 1 {
+			t.Fatalf("n=%d err=%v", n, err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+			t.Fatalf("interrupted job: %+v, want queued, 0 attempts, unlocked", r)
+		}
+		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'effect'`, tenantA); n != 0 {
+			t.Fatalf("%d effects from the interrupted handler, want 0", n)
+		}
+	})
+}
+
+// A handler that hangs is bounded by Config.Timeout; a timeout is a failure that
+// counts, so the job is eventually dead-lettered.
+func TestHungHandlerTimesOutAndDeadLetters(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		hang := func(ctx context.Context, tx pgx.Tx, j queue.Job) error { <-ctx.Done(); return ctx.Err() }
+		c := consumer(t, e, queue.Config{Worker: "w", Timeout: 100 * time.Millisecond, MaxAttempts: 2, Backoff: func(int32) time.Duration { return 0 }})
+		for range 2 {
+			if n, err := c.RunOnce(e.ctx, "work", hang); err != nil || n != 1 {
+				t.Fatalf("n=%d err=%v", n, err)
+			}
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "dead" || r.attempts != 2 {
+			t.Fatalf("hung job: %+v, want dead after 2 timed-out attempts", r)
+		}
+	})
+}
+
+// A real error that happens to coincide with shutdown is a failure (counted,
+// backed off), not an interruption.
+func TestErrorDuringShutdownIsAFailure(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		ctx, cancel := context.WithCancel(e.ctx)
+		c := consumer(t, e, queue.Config{Worker: "w", Backoff: func(int32) time.Duration { return time.Hour }})
+		if _, err := c.RunOnce(ctx, "work", func(context.Context, pgx.Tx, queue.Job) error {
+			cancel()
+			return errors.New("validation failed")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 1 {
+			t.Fatalf("job: %+v, want queued with the attempt counted", r)
+		}
+		var backedOff bool
+		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(e.ctx, `SELECT run_at > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&backedOff)
+		}); err != nil || !backedOff {
+			t.Fatalf("failure during shutdown skipped the backoff (err=%v)", err)
 		}
 	})
 }

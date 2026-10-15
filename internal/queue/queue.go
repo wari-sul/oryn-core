@@ -24,19 +24,19 @@ type Job struct {
 	TenantID uuid.UUID
 	Kind     string
 	Payload  json.RawMessage
-	// Attempts counts claims including this one. It is also the claim's fencing
-	// token: every later statement on the job must match it.
-	Attempts int32
+	Attempts int32 // counted claims including this one (refunded on shutdown)
+	token    uuid.UUID
 }
 
 // Handler processes one job inside tx, which is already scoped to the job's
-// tenant (WithTenant). Everything it writes through tx commits together with the
-// job's completion, or not at all: a returned error rolls tx back and schedules
-// a retry. Handlers must not commit or roll back tx themselves.
+// tenant (WithTenant) and holds the job's row lock. Everything it writes through
+// tx commits together with the job's completion, or not at all: a returned
+// error rolls tx back and schedules a retry. Handlers must not commit or roll
+// back tx themselves, and must return when ctx is done (shutdown or timeout).
 type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 
-// ErrLeaseLost means the job was reclaimed (this claim stalled past its lease);
-// this consumer's handler effects were rolled back.
+// ErrLeaseLost means the claim was superseded (it stalled past its lease before
+// its handler started); nothing was run or committed under it.
 var ErrLeaseLost = errors.New("queue: lease lost")
 
 // Enqueue inserts a job in tx, which must be a WithTenant transaction: the job
@@ -73,10 +73,14 @@ type Config struct {
 	// handler delays the rest of its batch — use larger batches only for fast,
 	// bounded handlers.
 	BatchSize int
-	Lease     time.Duration // claim validity without a heartbeat; default 30s, minimum MinLease
+	Lease     time.Duration // claim validity before its handler starts; default 30s, minimum MinLease
 	Poll      time.Duration // idle wait between empty claims; default 200ms
+	// Timeout bounds one handler run; default 5m. A run that times out is a
+	// failure like any other (it counts toward MaxAttempts), so a handler that
+	// hangs is eventually dead-lettered.
+	Timeout time.Duration
 	// MaxAttempts before dead-lettering; default 5. It is decided by whichever
-	// consumer claims the job, so every consumer of a kind must use the same value.
+	// consumer handles the failure, so every consumer of a kind must use the same value.
 	MaxAttempts int32
 	// Backoff is the delay before retry after the given failed attempt (1-based);
 	// default 1s·2^(attempt-1), capped at 5m.
@@ -93,6 +97,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Poll <= 0 {
 		c.Poll = 200 * time.Millisecond
+	}
+	if c.Timeout <= 0 {
+		c.Timeout = 5 * time.Minute
 	}
 	if c.MaxAttempts <= 0 {
 		c.MaxAttempts = 5
@@ -118,14 +125,18 @@ const MinLease = 300 * time.Millisecond
 const claimTimeout = 10 * time.Second
 
 // Consumer claims and processes jobs. It needs an app pool (store.NewPool). One
-// Consumer may run Consume on several goroutines: claims are fenced per claim,
-// not per worker name. Size the pool for the concurrent handlers plus heartbeat
-// headroom (one connection per tenant of an in-flight batch): if heartbeats
-// cannot get a connection within Lease/3, leases lapse under live handlers.
+// Consumer may run Consume on several goroutines.
+//
+// Exactly-once rests on two mechanisms. A running handler's transaction holds
+// the job's row lock, so no claim can take a job whose handler is alive — even
+// past its lease (a crashed consumer's lock dies with its connection). And every
+// statement on a claimed job presents the claim's token, so a superseded claim
+// can never act on the job. Size the pool for the concurrent handlers plus
+// heartbeat headroom for claimed-but-unstarted jobs (one connection per tenant
+// of a batch).
 type Consumer struct {
-	pool   *pgxpool.Pool
-	cfg    Config
-	worker pgtype.Text
+	pool *pgxpool.Pool
+	cfg  Config
 }
 
 // NewConsumer returns a consumer for pool.
@@ -137,12 +148,12 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	if cfg.Lease < MinLease {
 		return nil, fmt.Errorf("queue: Config.Lease %s is below MinLease %s", cfg.Lease, MinLease)
 	}
-	// A running handler holds one connection for its transaction; heartbeats need
-	// another, or leases expire under live handlers.
+	// A running handler holds one connection; heartbeats for the rest of its
+	// batch need another.
 	if pool.Config().MaxConns < 2 {
 		return nil, fmt.Errorf("queue: pool MaxConns %d leaves no connection for heartbeats (need >= 2)", pool.Config().MaxConns)
 	}
-	return &Consumer{pool: pool, cfg: cfg, worker: pgtype.Text{String: cfg.Worker, Valid: true}}, nil
+	return &Consumer{pool: pool, cfg: cfg}, nil
 }
 
 // Consume processes jobs of kind until ctx is cancelled, then returns nil.
@@ -180,17 +191,17 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 	defer hb.stop()
 	for i, j := range jobs {
 		if ctx.Err() != nil {
-			// Shutting down: hand back the jobs not started yet, without counting
-			// an attempt. (A job interrupted mid-handler is requeued by process,
-			// and that attempt does count.)
-			for _, r := range jobs[i:] {
-				hb.done(r.ID)
-			}
-			c.release(jobs[i:])
+			// Shutting down: hand back the jobs not started yet, refunding the
+			// claim's attempt.
+			c.release(hb.take(jobs[i:]))
 			break
 		}
+		// From here the handler's row lock protects the job; it no longer needs
+		// heartbeats. A job the heartbeat found lost is skipped.
+		if !hb.start(j.ID) {
+			continue
+		}
 		c.process(ctx, j, h)
-		hb.done(j.ID)
 	}
 	return len(jobs), nil
 }
@@ -199,14 +210,14 @@ func (c *Consumer) RunOnce(ctx context.Context, kind string, h Handler) (int, er
 func (c *Consumer) claim(ctx context.Context, kind string) ([]Job, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
 	defer cancel()
-	rows, err := c.pool.Query(ctx, `SELECT job_id, job_tenant_id, job_attempts FROM orphis_claim_jobs($1, $2, $3, $4)`,
+	rows, err := c.pool.Query(ctx, `SELECT job_id, job_tenant_id, job_attempts, job_claim_token FROM orphis_claim_jobs($1, $2, $3, $4)`,
 		kind, c.cfg.Worker, c.cfg.BatchSize, interval(c.cfg.Lease))
 	if err != nil {
 		return nil, fmt.Errorf("queue: claim: %w", err)
 	}
 	jobs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Job, error) {
 		j := Job{Kind: kind}
-		return j, r.Scan(&j.ID, &j.TenantID, &j.Attempts)
+		return j, r.Scan(&j.ID, &j.TenantID, &j.Attempts, &j.token)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("queue: claim: %w", err)
@@ -214,8 +225,8 @@ func (c *Consumer) claim(ctx context.Context, kind string) ([]Job, error) {
 	return jobs, nil
 }
 
-// process runs one claimed job: handler + completion in one tenant-scoped
-// transaction, or the failure path in a separate one.
+// process runs one claimed job: handler + completion in one tenant-scoped,
+// row-locked transaction, or the failure/release path afterwards.
 func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	log := c.cfg.Logger.With("job_id", j.ID, "tenant_id", j.TenantID, "kind", j.Kind, "attempt", j.Attempts, "worker", c.cfg.Worker)
 	if j.Attempts > c.cfg.MaxAttempts {
@@ -228,13 +239,14 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case err == nil:
 		return
 	case errors.Is(err, ErrLeaseLost):
-		log.Warn("queue: lease lost; effects rolled back")
-	case ctx.Err() != nil:
-		// Shutting down mid-job: the handler's transaction rolled back. Requeue now
-		// (no backoff) instead of waiting out the lease — but the attempt counts,
-		// so a job that hangs until it is killed still reaches the dead-letter limit.
-		c.failAfter(ctx, j, log, fmt.Errorf("interrupted by shutdown: %w", err), 0)
+		log.Warn("queue: claim superseded before the handler ran")
+	case ctx.Err() != nil && errors.Is(err, context.Canceled):
+		// Interrupted by shutdown (not a failure of the job): the handler's
+		// transaction rolled back, so hand the job back now and refund the attempt.
+		c.release([]Job{j})
 	default:
+		// Any other error — including the handler Timeout — is a failure that
+		// counts toward MaxAttempts.
 		c.fail(ctx, j, log, err)
 	}
 }
@@ -249,7 +261,7 @@ func (c *Consumer) runHandler(ctx context.Context, j Job, h Handler) (err error)
 		return err
 	}
 	q := db.New(tx)
-	payload, err := q.LoadClaimedJob(ctx, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, LockedBy: c.worker, Attempts: j.Attempts})
+	payload, err := q.LoadClaimedJob(ctx, db.LoadClaimedJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrLeaseLost
 	}
@@ -258,19 +270,19 @@ func (c *Consumer) runHandler(ctx context.Context, j Job, h Handler) (err error)
 	}
 	j.Payload = payload
 
-	if err := callHandler(ctx, tx, j, h); err != nil {
+	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	if err := callHandler(hctx, tx, j, h); err != nil {
 		return err
 	}
 	// The handler succeeded: finish even if shutdown began meanwhile, rather than
-	// throwing the work away and burning an attempt.
+	// throwing the work away.
 	fin := context.WithoutCancel(ctx)
-	// Completion is fenced by this claim's token: a consumer whose claim was
-	// superseded rolls back its handler's effects instead of committing them twice.
-	n, err := q.CompleteJob(fin, db.CompleteJobParams{TenantID: j.TenantID, ID: j.ID, LockedBy: c.worker, Attempts: j.Attempts})
+	n, err := q.CompleteJob(fin, db.CompleteJobParams{TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
 	if err != nil {
 		return err
 	}
-	if n != 1 {
+	if n != 1 { // cannot happen while we hold the row lock; fail safe regardless
 		return ErrLeaseLost
 	}
 	return tx.Commit(fin)
@@ -286,11 +298,6 @@ func callHandler(ctx context.Context, tx pgx.Tx, j Job, h Handler) (err error) {
 }
 
 func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause error) {
-	c.failAfter(ctx, j, log, cause, c.cfg.Backoff(j.Attempts))
-}
-
-// failAfter requeues j after backoff, or dead-letters it at MaxAttempts.
-func (c *Consumer) failAfter(ctx context.Context, j Job, log *slog.Logger, cause error, backoff time.Duration) {
 	ctx = context.WithoutCancel(ctx)
 	var status string
 	err := pgx.BeginFunc(ctx, c.pool, func(tx pgx.Tx) error {
@@ -299,18 +306,17 @@ func (c *Consumer) failAfter(ctx context.Context, j Job, log *slog.Logger, cause
 		}
 		var err error
 		status, err = db.New(tx).FailJob(ctx, db.FailJobParams{
-			MaxAttempts:     c.cfg.MaxAttempts,
-			Backoff:         interval(backoff),
-			TenantID:        j.TenantID,
-			ID:              j.ID,
-			Worker:          c.worker,
-			ClaimedAttempts: j.Attempts,
+			MaxAttempts: c.cfg.MaxAttempts,
+			Backoff:     interval(c.cfg.Backoff(j.Attempts)),
+			TenantID:    j.TenantID,
+			ID:          j.ID,
+			ClaimToken:  token(j),
 		})
 		return err
 	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		log.Warn("queue: job failed after lease was lost", "err", cause)
+		log.Warn("queue: job failed after its claim was superseded", "err", cause)
 	case err != nil:
 		log.Error("queue: could not record failure; claim will expire", "err", err, "cause", cause)
 	case status == "dead":
@@ -323,27 +329,17 @@ func (c *Consumer) failAfter(ctx context.Context, j Job, log *slog.Logger, cause
 // forEachTenant runs fn once per tenant of jobs, concurrently, each in its own
 // WithTenant transaction with its own timeout, so one slow tenant cannot delay
 // the rest.
-func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.Duration, fn func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, attempts []int32) error) map[uuid.UUID]error {
-	type claims struct {
-		ids      []int64
-		attempts []int32
-	}
-	byTenant := map[uuid.UUID]*claims{}
+func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.Duration, fn func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error) map[uuid.UUID]error {
+	byTenant := map[uuid.UUID][]uuid.UUID{}
 	for _, j := range jobs {
-		cl := byTenant[j.TenantID]
-		if cl == nil {
-			cl = &claims{}
-			byTenant[j.TenantID] = cl
-		}
-		cl.ids = append(cl.ids, j.ID)
-		cl.attempts = append(cl.attempts, j.Attempts)
+		byTenant[j.TenantID] = append(byTenant[j.TenantID], j.token)
 	}
 	var (
 		mu   sync.Mutex
 		wg   sync.WaitGroup
 		errs = map[uuid.UUID]error{}
 	)
-	for tenant, cl := range byTenant {
+	for tenant, tokens := range byTenant {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -353,7 +349,7 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 				if err := store.WithTenant(tctx, tx, tenant); err != nil {
 					return err
 				}
-				return fn(tctx, db.New(tx), tenant, cl.ids, cl.attempts)
+				return fn(tctx, db.New(tx), tenant, tokens)
 			})
 			if err != nil {
 				mu.Lock()
@@ -366,25 +362,42 @@ func (c *Consumer) forEachTenant(ctx context.Context, jobs []Job, timeout time.D
 	return errs
 }
 
-// extend renews the lease of this consumer's still-pending claims.
-func (c *Consumer) extend(ctx context.Context, jobs []Job) {
-	errs := c.forEachTenant(ctx, jobs, c.cfg.Lease/3, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, attempts []int32) error {
-		_, err := q.HeartbeatJobs(ctx, db.HeartbeatJobsParams{
-			Lease: interval(c.cfg.Lease), TenantID: tenant, Worker: c.worker, Ids: ids, Attempts: attempts,
-		})
+// extend renews the lease of claimed, unstarted jobs and returns those it no
+// longer holds (reclaimed after a missed renewal).
+func (c *Consumer) extend(ctx context.Context, jobs []Job) (lost []int64) {
+	var mu sync.Mutex
+	held := map[int64]bool{}
+	errs := c.forEachTenant(ctx, jobs, c.cfg.Lease/3, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
+		ids, err := q.HeartbeatJobs(ctx, db.HeartbeatJobsParams{Lease: interval(c.cfg.Lease), TenantID: tenant, Tokens: tokens})
+		mu.Lock()
+		for _, id := range ids {
+			held[id] = true
+		}
+		mu.Unlock()
 		return err
 	})
+	failed := map[uuid.UUID]bool{}
 	for tenant, err := range errs {
+		failed[tenant] = true
 		if ctx.Err() == nil {
 			c.cfg.Logger.Warn("queue: heartbeat failed", "tenant_id", tenant, "err", err)
 		}
 	}
+	for _, j := range jobs {
+		if !held[j.ID] && !failed[j.TenantID] { // a failed renewal is unknown, not lost
+			lost = append(lost, j.ID)
+		}
+	}
+	return lost
 }
 
-// release returns claimed, unstarted jobs to the queue without an attempt.
+// release hands back claimed jobs that did not complete, refunding the attempt.
 func (c *Consumer) release(jobs []Job) {
-	errs := c.forEachTenant(context.Background(), jobs, 5*time.Second, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, attempts []int32) error {
-		_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Worker: c.worker, Ids: ids, Attempts: attempts})
+	if len(jobs) == 0 {
+		return
+	}
+	errs := c.forEachTenant(context.Background(), jobs, 5*time.Second, func(ctx context.Context, q *db.Queries, tenant uuid.UUID, tokens []uuid.UUID) error {
+		_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Tokens: tokens})
 		return err
 	})
 	for tenant, err := range errs {
@@ -392,15 +405,17 @@ func (c *Consumer) release(jobs []Job) {
 	}
 }
 
+func token(j Job) uuid.NullUUID { return uuid.NullUUID{UUID: j.token, Valid: true} }
+
 func interval(d time.Duration) pgtype.Interval {
 	return pgtype.Interval{Microseconds: d.Microseconds(), Valid: true}
 }
 
-// heartbeat renews the lease of every still-unfinished job of a batch every
-// Lease/3 until stopped, so slow handlers are not reclaimed by other consumers.
+// heartbeat renews, every Lease/3 until stopped, the lease of the batch's jobs
+// that have not started yet (a started job is protected by its row lock).
 func (c *Consumer) heartbeat(jobs []Job) *beat {
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &beat{pending: map[int64]Job{}, cancel: cancel, stopped: make(chan struct{})}
+	b := &beat{pending: map[int64]Job{}, lost: map[int64]bool{}, cancel: cancel, stopped: make(chan struct{})}
 	for _, j := range jobs {
 		b.pending[j.ID] = j
 	}
@@ -413,7 +428,9 @@ func (c *Consumer) heartbeat(jobs []Job) *beat {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				c.extend(ctx, b.snapshot())
+				if pending := b.snapshot(); len(pending) > 0 {
+					b.markLost(c.extend(ctx, pending))
+				}
 			}
 		}
 	}()
@@ -423,14 +440,40 @@ func (c *Consumer) heartbeat(jobs []Job) *beat {
 type beat struct {
 	mu      sync.Mutex
 	pending map[int64]Job
+	lost    map[int64]bool
 	cancel  context.CancelFunc
 	stopped chan struct{}
 }
 
-func (b *beat) done(id int64) {
+// start removes id from the heartbeat set; false if the heartbeat found it lost.
+func (b *beat) start(id int64) bool {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	delete(b.pending, id)
-	b.mu.Unlock()
+	return !b.lost[id]
+}
+
+// take removes jobs from the heartbeat set and returns those not lost.
+func (b *beat) take(jobs []Job) []Job {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []Job
+	for _, j := range jobs {
+		delete(b.pending, j.ID)
+		if !b.lost[j.ID] {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+func (b *beat) markLost(ids []int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, id := range ids {
+		b.lost[id] = true
+		delete(b.pending, id)
+	}
 }
 
 func (b *beat) snapshot() []Job {
@@ -443,8 +486,7 @@ func (b *beat) snapshot() []Job {
 	return out
 }
 
-// stop ends the heartbeat, cancelling an in-flight extension instead of waiting
-// for it (it only touches claims this batch no longer needs).
+// stop ends the heartbeat, cancelling an in-flight renewal instead of waiting.
 func (b *beat) stop() {
 	b.cancel()
 	<-b.stopped
