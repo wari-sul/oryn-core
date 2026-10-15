@@ -187,7 +187,7 @@ func (c *Consumer) Consume(ctx context.Context, kind string, h Handler) error {
 		case err != nil:
 			// Claims keep failing (DB down, bad migration): back off, don't spin.
 			failures++
-			wait = min(c.cfg.Poll<<min(failures, 8), maxClaimBackoff)
+			wait = min(c.cfg.Poll<<min(failures, 8), max(maxClaimBackoff, c.cfg.Poll))
 			c.cfg.Logger.Error("queue: claim failed", "kind", kind, "worker", c.cfg.Worker, "err", err, "retry_in", wait)
 		case n == 0:
 			failures = 0
@@ -283,10 +283,12 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 	case err == nil:
 		return
 	case errors.Is(err, errAbandoned):
-		// The server's idle timeout ends the abandoned session at about the same
-		// moment (both fire Timeout+Lease after the handler started), releasing
-		// the row lock: record a counted failure now (waiting at most
-		// lock_timeout for that lock) instead of waiting out the run lease.
+		// Try to record a counted failure now. This succeeds when the server has
+		// already ended the abandoned session (idle for Timeout+Lease since the
+		// handler's last statement). If the handler is still issuing statements,
+		// its session keeps the row lock: the attempt times out (lock_timeout) and
+		// the job stays held until that handler returns. Handlers must honour
+		// their context; Abandoned() is the alert.
 		c.abandoned.Add(1)
 		c.fail(ctx, j, log, err)
 		return
@@ -431,16 +433,18 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	if err := sp.Rollback(fin); err != nil {
 		return r, err
 	}
-	if ctx.Err() != nil && errors.Is(herr, context.Canceled) {
-		// Interrupted by shutdown (not a failure of the job): hand it back now
-		// and refund the attempt.
+	if ctx.Err() != nil {
+		// Shutting down: the same rule as settle — hand the job back and refund
+		// the attempt, whatever the handler returned (errors during shutdown
+		// cannot be told apart reliably; a persistent error recurs outside
+		// shutdown and is counted there).
 		if _, err := q.ReleaseJobs(fin, db.ReleaseJobsParams{TenantID: j.TenantID, Tokens: []uuid.UUID{j.token}}); err != nil {
 			return r, err
 		}
 		return r, tx.Commit(fin)
 	}
-	// Any other error — including the handler Timeout or a statement_timeout — is
-	// a failure that counts toward MaxAttempts.
+	// Any error outside shutdown — including the handler Timeout or a
+	// statement_timeout — is a failure that counts toward MaxAttempts.
 	status, err := c.recordFailure(fin, q, j)
 	if err != nil {
 		return r, err
@@ -453,11 +457,13 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 }
 
 // callWithWatchdog runs the handler with its Timeout. A handler that ignores its
-// context is abandoned after Timeout+Lease — when its start lease also expires —
-// without this goroutine touching the transaction again (pgx connections are not
-// safe for concurrent use): the handler's goroutine rolls back and releases the
-// connection itself if it ever returns, and the server-side idle timeout releases
-// the row lock meanwhile, so the job is reclaimed.
+// context is abandoned after Timeout+Lease, so the consumer moves on, without this
+// goroutine touching the transaction again (pgx connections are not safe for
+// concurrent use): the handler's goroutine rolls back and releases the connection
+// itself if it ever returns. Meanwhile the server-side idle timeout ends the
+// session once it has been idle for Timeout+Lease — which frees the job only if
+// the handler stopped issuing statements; one that keeps querying holds the job
+// until it returns.
 func (c *Consumer) callWithWatchdog(ctx context.Context, tx, sp pgx.Tx, j Job, h Handler) (err error, abandoned bool) {
 	hctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	var (

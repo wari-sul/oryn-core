@@ -765,9 +765,10 @@ func TestHungHandlerTimesOutAndDeadLetters(t *testing.T) {
 	})
 }
 
-// A real error that happens to coincide with shutdown is a failure (counted,
-// backed off), not an interruption.
-func TestErrorDuringShutdownIsAFailure(t *testing.T) {
+// During shutdown the one rule applies whatever the handler returned: the job is
+// released and the attempt refunded (round 10; errors during shutdown cannot be
+// told apart reliably — a persistent one recurs outside shutdown and is counted).
+func TestErrorDuringShutdownIsReleased(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
 		ctx, cancel := context.WithCancel(e.ctx)
@@ -778,14 +779,8 @@ func TestErrorDuringShutdownIsAFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 1 {
-			t.Fatalf("job: %+v, want queued with the attempt counted", r)
-		}
-		var backedOff bool
-		if err := ownerScoped(e, tenantA, func(tx pgx.Tx) error {
-			return tx.QueryRow(e.ctx, `SELECT run_at > now() + interval '30 minutes' FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&backedOff)
-		}); err != nil || !backedOff {
-			t.Fatalf("failure during shutdown skipped the backoff (err=%v)", err)
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+			t.Fatalf("job: %+v, want released with the attempt refunded", r)
 		}
 	})
 }

@@ -4,8 +4,9 @@
 -- tenants. The only cross-tenant path is orphis_claim_jobs: a SECURITY DEFINER
 -- function owned by orphis_system (NOLOGIN NOSUPERUSER BYPASSRLS — BYPASSRLS is what
 -- lets it see past forced RLS), with a pinned search_path, EXECUTE revoked from
--- PUBLIC and granted to orphis_app only. It returns ids, tenant ids and attempt
--- counts only; payloads are read afterwards under WithTenant(tenant_id).
+-- PUBLIC and granted to orphis_app only. It returns ids, tenant ids, attempt
+-- counts and claim tokens only — never payload, which is read afterwards under
+-- WithTenant(tenant_id).
 
 -- +goose Up
 
