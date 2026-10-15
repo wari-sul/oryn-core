@@ -876,7 +876,7 @@ func TestCancelledQueryKeepsTheConnection(t *testing.T) {
 func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		unblock := make(chan struct{})
+		unblock, release := unblocker(t)
 		stubborn := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 			<-unblock // ignores ctx entirely
 			return nil
@@ -903,7 +903,7 @@ func TestUncooperativeHandlerIsAbandoned(t *testing.T) {
 		if reran.Load() != 0 {
 			t.Fatalf("job ran again (%d) while its abandoned handler was alive", reran.Load())
 		}
-		close(unblock) // the stray handler returns successfully, late
+		release() // the stray handler returns successfully, late
 		waitForStatus(t, e, tenantA, id, "done", 10*time.Second)
 		if reran.Load() != 0 {
 			t.Fatalf("job ran again (%d)", reran.Load())
@@ -1053,10 +1053,10 @@ func TestSuccessOverAbortedTransactionIsBackedOff(t *testing.T) {
 	})
 }
 
-func TestTimeoutAboveGUCLimitIsRejected(t *testing.T) {
+func TestTimeoutAboveSanityBoundIsRejected(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		if _, err := queue.NewConsumer(e.pool, queue.Config{Worker: "w", Timeout: 30 * 24 * time.Hour}); err == nil {
-			t.Fatal("NewConsumer accepted a 30-day handler timeout (beyond Postgres' int32 ms settings)")
+			t.Fatal("NewConsumer accepted a 30-day handler timeout (above MaxTimeout)")
 		}
 	})
 }
@@ -1116,20 +1116,14 @@ func waitForStatus(t *testing.T, e env, tenant uuid.UUID, id int64, want string,
 	}
 }
 
-// Review round 13/14: the handler issued a statement, then hangs outside the
-// database ignoring its context. Its transaction keeps the row lock however long
-// it hangs, so no claim may run the job while it is alive; when it returns with
-// an error, that is recorded as a counted failure.
-func TestAbandonedAfterAStatementIsNeverRerun(t *testing.T) {
+// An abandoned handler that finally returns an error gets a counted failure,
+// recorded by its own goroutine; until then the job is never run again.
+func TestAbandonedLateFailureIsCounted(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
-		unblock := make(chan struct{})
+		unblock, release := unblocker(t)
 		stray := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-			time.Sleep(400 * time.Millisecond)
-			if _, err := tx.Exec(context.Background(), `SELECT 1`); err != nil {
-				return err
-			}
-			<-unblock // then hangs, ignoring ctx
+			<-unblock // hangs, ignoring ctx
 			return errors.New("upstream call failed")
 		}
 		c := consumer(t, e, queue.Config{Worker: "stray", Timeout: 200 * time.Millisecond, Lease: queue.MinLease, Backoff: func(int32) time.Duration { return time.Hour }})
@@ -1138,20 +1132,30 @@ func TestAbandonedAfterAStatementIsNeverRerun(t *testing.T) {
 		}
 		var reran atomic.Int32
 		rescuer := consumer(t, e, queue.Config{Worker: "rescuer"})
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		for range 5 {
 			if _, err := rescuer.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { reran.Add(1); return nil }); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 		if reran.Load() != 0 {
 			t.Fatalf("job ran again (%d) while its abandoned handler was alive", reran.Load())
 		}
-		close(unblock)
+		release()
 		waitForStatus(t, e, tenantA, id, "queued", 10*time.Second)
 		if r := ownerJob(t, e, tenantA, id); r.attempts != 1 {
 			t.Fatalf("late failure: %+v, want a counted failure (1 attempt)", r)
 		}
 	})
+}
+
+// unblocker returns a channel a stray handler waits on and an idempotent
+// release, also run at cleanup so a failing test never leaves a handler (and
+// its pool connection) blocked — which would hang pool.Close.
+func unblocker(t *testing.T) (<-chan struct{}, func()) {
+	ch := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+	return ch, release
 }

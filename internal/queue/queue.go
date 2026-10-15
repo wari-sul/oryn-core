@@ -125,7 +125,7 @@ func (c Config) withDefaults() Config {
 // MinLease leaves each heartbeat (every Lease/3) a usable time budget.
 const MinLease = 300 * time.Millisecond
 
-// MaxTimeout bounds Config.Timeout+Lease.
+// MaxTimeout bounds Config.Timeout+Lease (sanity bound).
 const MaxTimeout = 24 * time.Hour
 
 // claimTimeout bounds a claim, which runs without the caller's cancellation so
@@ -166,7 +166,7 @@ func NewConsumer(pool *pgxpool.Pool, cfg Config) (*Consumer, error) {
 	if cfg.Lease < MinLease {
 		return nil, fmt.Errorf("queue: Config.Lease %s is below MinLease %s", cfg.Lease, MinLease)
 	}
-	// Postgres timeout settings are int32 milliseconds (~24.8 days).
+	// Sanity bound: a run lease of more than a day is a configuration error.
 	if cfg.Timeout+cfg.Lease > MaxTimeout {
 		return nil, fmt.Errorf("queue: Config.Timeout+Lease %s exceeds MaxTimeout %s", cfg.Timeout+cfg.Lease, MaxTimeout)
 	}
@@ -415,9 +415,11 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 			conn.Release()
 		}
 	}()
-	// No server idle timeout on purpose: the row lock must outlive a handler
-	// that ignores its deadline, or the job could be claimed and run again while
-	// that handler is still executing.
+	// The queue sets no idle-in-transaction timeout on purpose: the row lock
+	// must outlive a handler that ignores its deadline, or the job could be
+	// claimed and run again while that handler is still executing. A role-level
+	// idle_in_transaction_session_timeout set by operations (far above Timeout)
+	// still applies and is the last-resort backstop; see the T3 card.
 	if err := c.scope(fin, tx, j.TenantID); err != nil {
 		return r, err
 	}
@@ -443,12 +445,20 @@ func (c *Consumer) run(ctx context.Context, j Job, h Handler, log *slog.Logger) 
 	r.ran = true
 	herr, abandoned := c.callWithWatchdog(ctx, sp, j, h, func(herr error) {
 		// The abandoned handler returned at last: record its outcome now, in its
-		// own still-locked transaction, as if it had been on time (not a shutdown).
+		// own still-locked transaction, under the same rules as an on-time run
+		// (ctx tells whether the consumer is shutting down by now).
 		fctx, cancel := context.WithTimeout(context.Background(), bookkeepingTimeout)
 		defer cancel()
-		if err := c.finish(fctx, context.Background(), tx, sp, q, j, herr, log); err != nil {
-			log.Error("queue: could not record the late outcome of an abandoned run", "err", err, "handler_err", herr)
+		if err := c.finish(fctx, ctx, tx, sp, q, j, herr, log); err != nil {
 			tx.Rollback(fctx)
+			conn.Release()
+			cause := herr
+			if cause == nil {
+				cause = err
+			}
+			log.Warn("queue: recording the late outcome in a fresh transaction", "err", err)
+			c.settle(ctx, j, log, cause) // same fallback as an on-time run
+			return
 		}
 		conn.Release()
 	})
