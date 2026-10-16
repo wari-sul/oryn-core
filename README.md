@@ -35,8 +35,10 @@ make down              # stop the services (data persists in the pgdata volume)
 | Target | What it does | Lands in |
 |---|---|---|
 | `make run-gateway` / `make run-core` | run the two service binaries | T4 / T6 |
+| `make ack-smoke` | CP1: 300 req/s signed webhooks against a running gateway (no core) → `artifacts/cp1_ack.json` | T5 |
 | `make burst` | stock-race test: exactly 20 of 100 commits | T8 |
 | `make simulate` | 300-customer flash-sale simulation → `artifacts/report.json` | T11 |
 | `make smoke-live` | optional real-model smoke (needs `DEEPSEEK_API_KEY`) | T13 |
+| `make demo` / `make demo-check` | the test-inbox demo / its scripted check (fake provider, CI) | T14 |
 
 CI (`.github/workflows/ci.yml`) runs `make test` against a postgres:16 service on every push and pull request, then fails if `make sqlc` changes the committed generated code.
