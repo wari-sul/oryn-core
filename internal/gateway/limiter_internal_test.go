@@ -170,8 +170,9 @@ func TestRateLimiterBacklogWithLateReturns(t *testing.T) {
 			t.Errorf("sends %d and %d are %s apart: over the limit", i-perSecond, i, d)
 		}
 	}
-	// Each send within a second of its ideal turn (i/perSecond s), however late
-	// the callers ahead of it came back.
+	// Each send within a bounded drift of its ideal turn (i/perSecond s): at most
+	// one late return (≤ 200ms here, plus margin) per window ahead of it — the
+	// throughput cost of late returns tracked in #27, not unbounded.
 	for i, at := range times {
 		ideal := t0.Add(time.Duration(i/perSecond) * time.Second)
 		if late := at.Sub(ideal); late > time.Duration(i/perSecond+1)*250*time.Millisecond {
@@ -194,7 +195,7 @@ func TestRateLimiterVanishedWaiter(t *testing.T) {
 	if w := l.Reserve(acct, "m3"); w == 0 {
 		t.Fatal("m3 went ahead of a waiter still within its grace")
 	}
-	clock.now = t0.Add(time.Second + minWaiterGrace + time.Millisecond)
+	clock.now = t0.Add(time.Second + waiterGrace + time.Millisecond)
 	if w := l.Reserve(acct, "m3"); w != 0 {
 		t.Fatalf("m3 still waits %s after the vanished waiter's grace", w)
 	}
@@ -216,5 +217,31 @@ func TestRateLimiterSweep(t *testing.T) {
 	// The expired key is a newcomer again: it gets a fresh slot, now.
 	if w := l.Reserve(a, "gone"); w != 0 {
 		t.Errorf("expired reservation still held: waits %s", w)
+	}
+}
+
+// A vanished waiter that had a long wait holds the line for waiterGrace past
+// its turn, not for as long again as it had waited.
+func TestRateLimiterVanishedLongWaiter(t *testing.T) {
+	acct := uuid.New()
+	t0 := time.Unix(1_000_000, 0)
+	clock := &fakeClock{now: t0}
+	l := NewRateLimiter(1, clock)
+	l.Reserve(acct, "m0") // sent at t0
+	for i := 1; i <= 15; i++ {
+		l.Reserve(acct, fmt.Sprint("a", i)) // turns t0+1s … t0+15s
+	}
+	if w := l.Reserve(acct, "gone"); w != 16*time.Second { // turn t0+16s, never returns
+		t.Fatalf("gone waits %s, want 16s", w)
+	}
+	for i := 1; i <= 15; i++ { // everyone ahead sends on time
+		clock.now = t0.Add(time.Duration(i) * time.Second)
+		if w := l.Reserve(acct, fmt.Sprint("a", i)); w != 0 {
+			t.Fatalf("a%d waits %s at its turn", i, w)
+		}
+	}
+	clock.now = t0.Add(16*time.Second + waiterGrace + time.Millisecond)
+	if w := l.Reserve(acct, "late"); w != 0 {
+		t.Fatalf("newcomer waits %s: the vanished waiter still holds the line past its grace", w)
 	}
 }

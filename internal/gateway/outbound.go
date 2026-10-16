@@ -36,9 +36,10 @@ var RealClock Clock = realClock{}
 // When a window has room for r more sends, the first r callers in line may
 // send; a newcomer never goes ahead of a caller already waiting, so none
 // starves. Within one window those r may send in any order (as concurrent
-// consumers would). A caller that does not come back within max(10s, its wait)
-// of the time it was given is presumed gone and loses its place, so a vanished
-// job cannot hold up the line. The limit is enforced on the recorded sends.
+// consumers would). A caller that does not come back within waiterGrace of the
+// time it was given is presumed gone and loses its place (it rejoins at the
+// back), so a vanished job holds up the line for waiterGrace at most. The limit
+// is enforced on the recorded sends.
 type RateLimiter struct {
 	perSecond int
 	clock     Clock
@@ -55,14 +56,15 @@ type acctLimit struct {
 }
 
 type waiter struct {
-	key   string
-	due   time.Time     // when it was told to come back
-	grace time.Duration // how late it may be before it is presumed gone
+	key string
+	due time.Time // when it was told to come back
 }
 
-// minWaiterGrace is the least time a waiter may be late (queue poll delay,
-// busy consumers) before it loses its place in line.
-const minWaiterGrace = 10 * time.Second
+// waiterGrace is how late a waiter may come back (queue poll delay, busy
+// consumers) before it loses its place in line. Fixed, not scaled by the wait:
+// lateness does not grow with the wait, and a vanished waiter far back in a long
+// line must not hold the line for as long as it had waited.
+const waiterGrace = 10 * time.Second
 
 // NewRateLimiter returns a limiter of perSecond (>= 1) sends per account.
 func NewRateLimiter(perSecond int, clock Clock) *RateLimiter {
@@ -103,7 +105,7 @@ func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration
 	}
 	at := l.turn(a.sent, now, room, pos)
 	wait = at.Sub(now)
-	a.line[pos].due, a.line[pos].grace = at, max(minWaiterGrace, wait)
+	a.line[pos].due = at
 	return wait
 }
 
@@ -142,7 +144,7 @@ func (l *RateLimiter) push(log []time.Time, t time.Time) []time.Time {
 
 // expire drops waiters that stopped coming back.
 func (a *acctLimit) expire(now time.Time) {
-	a.line = slices.DeleteFunc(a.line, func(w waiter) bool { return now.After(w.due.Add(w.grace)) })
+	a.line = slices.DeleteFunc(a.line, func(w waiter) bool { return now.After(w.due.Add(waiterGrace)) })
 }
 
 // sweep, at most once a minute, forgets accounts with nobody in line that have

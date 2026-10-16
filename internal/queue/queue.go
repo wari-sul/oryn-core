@@ -43,7 +43,8 @@ type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 // toward MaxAttempts, so the handler must only snooze for a wait that ends (such
 // as a rate-limit slot it has reserved) — a condition that may never clear is a
 // failure. If the outcome cannot be written in the run transaction, the
-// fallback releases the job (attempt refunded, due at once) rather than count it.
+// fallback writes the same snooze (requeued after d, attempt refunded) in a
+// fresh transaction; during shutdown the job is released instead.
 func Snooze(d time.Duration) error { return &snoozeError{d: min(max(d, time.Millisecond), time.Hour)} }
 
 type snoozeError struct{ d time.Duration }
@@ -414,7 +415,8 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 // shutdown the job is released and the attempt refunded; otherwise it is a
 // counted failure with backoff — so a persistent error (before, in or after the
 // handler) is backed off and eventually dead-lettered, never retried in a loop.
-// The one explicit exception is a handler's Snooze, which is released uncounted.
+// The one explicit exception is a handler's Snooze, requeued after its delay
+// uncounted.
 func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause error, deadline time.Time) {
 	if !deadline.IsZero() && time.Until(deadline) <= 0 {
 		// Past the run lease another consumer may already hold the job: don't race
@@ -442,11 +444,7 @@ func (c *Consumer) snooze(j Job, log *slog.Logger, d time.Duration, deadline tim
 	ctx, cancel := boundedCtx(context.Background(), bookkeepingTimeout, deadline)
 	defer cancel()
 	err := c.tenantTx(ctx, j.TenantID, func(q *db.Queries) error {
-		n, err := q.SnoozeJob(ctx, db.SnoozeJobParams{Delay: interval(d), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
-		if err == nil && n != 1 {
-			return ErrLeaseLost
-		}
-		return err
+		return snoozeIn(ctx, q, j, d)
 	})
 	if err != nil {
 		log.Warn("queue: could not record snooze; claim will expire", "err", err)
@@ -720,12 +718,8 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 		return tx.Commit(fin)
 	}
 	if s, ok := errors.AsType[*snoozeError](herr); ok {
-		n, err := q.SnoozeJob(fin, db.SnoozeJobParams{Delay: interval(s.d), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
-		if err != nil {
+		if err := snoozeIn(fin, q, j, s.d); err != nil {
 			return err
-		}
-		if n != 1 { // cannot happen while we hold the row lock; fail safe regardless
-			return ErrLeaseLost
 		}
 		return tx.Commit(fin)
 	}
@@ -991,6 +985,17 @@ func (c *Consumer) release(jobs []Job, deadline time.Time) {
 // queued, attempt refunded.
 func releaseIn(ctx context.Context, q *db.Queries, tenant uuid.UUID, ids []int64, tokens []uuid.UUID) error {
 	_, err := q.ReleaseJobs(ctx, db.ReleaseJobsParams{TenantID: tenant, Ids: ids, Tokens: tokens})
+	return err
+}
+
+// snoozeIn is the one snooze statement: requeued after d, attempt refunded,
+// fenced by the claim token (n != 1 cannot happen under the run transaction's
+// row lock; fail safe regardless).
+func snoozeIn(ctx context.Context, q *db.Queries, j Job, d time.Duration) error {
+	n, err := q.SnoozeJob(ctx, db.SnoozeJobParams{Delay: interval(d), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+	if err == nil && n != 1 {
+		return ErrLeaseLost
+	}
 	return err
 }
 
