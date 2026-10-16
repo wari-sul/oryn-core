@@ -4,7 +4,7 @@
 
 ## What this repo is
 
-**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 in progress (T1–T3 landed; plan v1.6 — ends in a test inbox + admin console)**. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
+**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 in progress (T1–T4 landed; plan v1.6 — ends in a test inbox + admin console)**. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
 
 > **Predecessors (obsolete — do not use):** `wari-sul/orphis-ai-agent`, `wari-sul/orphis-web`, and `wari-sul/orphis-integration-engine` (planning/scaffold only, Sep 2026) are abandoned, unfinished earlier attempts. This project is a **fresh build** — never extend, import, or copy from the predecessor repos. Reference them only if the human explicitly asks for a historical comparison.
 
