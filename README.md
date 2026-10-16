@@ -2,15 +2,15 @@
 
 Multi-tenant AI sales & support agent platform for social-commerce merchants — Bangladesh pilot, Facebook Messenger first.
 
-**Status: Sprint 1 in progress (T1–T2 landed).** The spec set is complete and audited.
+**Status: Sprint 1 in progress (T1–T5 landed).** Sprint 1 ends in a test inbox + admin console (BUILD-PLAN v1.6); live progress is the GitHub project “Orphis v2 · Sprint 1”.
 
 ## Start here
 
 - **`AGENTS.md`** — instructions for AI agents working in this repo (rules, dispatch protocol, evidence bar)
 - **`docs/CONCEPT.md`** — master concept + decision ledger (wins on conflicts)
-- **`docs/BUILD-PLAN.md`** — Sprint 1: task cards T1–T14, frozen interfaces, acceptance tests
+- **`docs/BUILD-PLAN.md`** — task cards (Sprint 1: T1–T9, T14–T18; Sprint 2: §8b), frozen interfaces, acceptance tests
 - **`docs/AUDIT.md`** — project audit + resolution addendum + build-plan audit
-- **`docs/FRONTEND.md`** — frontend capability map (Tabler) for the UI phase
+- **`docs/FRONTEND.md`** — frontend capability map (Tabler); the T17/T18 test console uses part of it
 - **`docs/COMPETITORS.md`** — competitive landscape & watchlist
 
 ## Run locally
@@ -30,13 +30,15 @@ make down              # stop the services (data persists in the pgdata volume)
 
 **Database access model:** app code and tests run as the `orphis_app` role (RLS enforced, set on every pool connection); `make migrate` and `make seed` are admin ops that use the DSN owner directly. Every tenant query goes through `store.WithTenant`.
 
-`make help` lists every target. Some are stubs until their Sprint 1 task lands (they exit 1 with "not implemented"):
+`make help` lists every target. Until its task lands, a target (or the binary it runs) exits 1 with "not implemented — lands in T<n>"; the column below says which task (the status line above says which have landed). T11 and T13 are Sprint 2:
 
 | Target | What it does | Lands in |
 |---|---|---|
 | `make run-gateway` / `make run-core` | run the two service binaries | T4 / T6 |
+| `make ack-smoke` | CP1: 300 req/s signed webhooks against a running gateway (no core) → `artifacts/cp1_ack.json` | T5 |
 | `make burst` | stock-race test: exactly 20 of 100 commits | T8 |
 | `make simulate` | 300-customer flash-sale simulation → `artifacts/report.json` | T11 |
 | `make smoke-live` | optional real-model smoke (needs `DEEPSEEK_API_KEY`) | T13 |
+| `make demo` / `make demo-check` | the test-inbox demo / its scripted check (fake provider, CI) | T14 |
 
 CI (`.github/workflows/ci.yml`) runs `make test` against a postgres:16 service on every push and pull request, then fails if `make sqlc` changes the committed generated code.

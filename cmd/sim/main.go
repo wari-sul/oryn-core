@@ -27,7 +27,7 @@ func main() {
 		}
 		return
 	}
-	fmt.Fprintln(os.Stderr, "sim: not implemented — lands in T11")
+	fmt.Fprintln(os.Stderr, "sim: commands: seed, ack-smoke (the simulator itself lands in T11)")
 	os.Exit(1)
 }
 

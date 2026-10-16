@@ -11,7 +11,7 @@ define stub
 	@echo "$@: not implemented — lands in $(1)" >&2; exit 1
 endef
 
-.PHONY: help up down migrate seed sqlc test run-gateway run-core ack-smoke simulate burst smoke-live
+.PHONY: help up down migrate seed sqlc test run-gateway run-core ack-smoke simulate burst smoke-live demo demo-check
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -52,3 +52,9 @@ burst: ## stock-race test (must pass: exactly 20 of 100 commits)
 
 smoke-live: ## OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY)
 	$(call stub,T13)
+
+demo: ## gateway + core (core serves the console / test inbox)
+	$(call stub,T14)
+
+demo-check: ## scripted demo walk-through, fake provider (CI)
+	$(call stub,T14)
