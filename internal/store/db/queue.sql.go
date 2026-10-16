@@ -180,7 +180,7 @@ func (q *Queries) ReleaseJobs(ctx context.Context, arg ReleaseJobsParams) (int64
 }
 
 const snoozeJob = `-- name: SnoozeJob :execrows
-UPDATE jobs SET status = 'queued', attempts = attempts - 1, run_at = now() + $1::interval,
+UPDATE jobs SET status = 'queued', attempts = attempts - 1, run_at = clock_timestamp() + $1::interval,
     locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
 WHERE tenant_id = $2 AND id = $3 AND claim_token = $4 AND status = 'running'
 `
@@ -193,7 +193,8 @@ type SnoozeJobParams struct {
 }
 
 // SnoozeJob requeues a job whose handler asked to run later (queue.Snooze): not
-// a failure, so the attempt is refunded.
+// a failure, so the attempt is refunded. The delay runs from now, not from the
+// run transaction's start (now()).
 func (q *Queries) SnoozeJob(ctx context.Context, arg SnoozeJobParams) (int64, error) {
 	result, err := q.db.Exec(ctx, snoozeJob,
 		arg.Delay,

@@ -39,10 +39,11 @@ type Handler func(ctx context.Context, tx pgx.Tx, job Job) error
 
 // Snooze returns an error a Handler can return to run its job again after d
 // (clamped to [1ms, 1h]) instead of failing: the handler's writes are rolled
-// back, the job is requeued with the attempt refunded, so a job may snooze any
-// number of times — for waits that are not failures, such as a rate limit. (If
-// the outcome cannot be written in the run transaction, the fallback records an
-// ordinary failure.)
+// back and the job is requeued with the attempt refunded. A snooze never counts
+// toward MaxAttempts, so the handler must only snooze for a wait that ends (such
+// as a rate-limit slot it has reserved) — a condition that may never clear is a
+// failure. If the outcome cannot be written in the run transaction, the
+// fallback releases the job (attempt refunded, due at once) rather than count it.
 func Snooze(d time.Duration) error { return &snoozeError{d: min(max(d, time.Millisecond), time.Hour)} }
 
 type snoozeError struct{ d time.Duration }
@@ -413,6 +414,7 @@ func (c *Consumer) process(ctx context.Context, j Job, h Handler) {
 // shutdown the job is released and the attempt refunded; otherwise it is a
 // counted failure with backoff — so a persistent error (before, in or after the
 // handler) is backed off and eventually dead-lettered, never retried in a loop.
+// The one explicit exception is a handler's Snooze, which is released uncounted.
 func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause error, deadline time.Time) {
 	if !deadline.IsZero() && time.Until(deadline) <= 0 {
 		// Past the run lease another consumer may already hold the job: don't race
@@ -420,7 +422,8 @@ func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause er
 		log.Warn("queue: run lease expired before the outcome could be recorded; leaving the job to be reclaimed", "cause", cause)
 		return
 	}
-	if releaseOnFailure(ctx) {
+	if _, snoozed := errors.AsType[*snoozeError](cause); snoozed || releaseOnFailure(ctx) {
+		// A snooze is a wait, not a failure: hand the job back uncounted.
 		c.release([]Job{j}, deadline)
 		return
 	}

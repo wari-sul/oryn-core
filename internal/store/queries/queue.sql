@@ -53,9 +53,10 @@ WHERE tenant_id = sqlc.arg(tenant_id) AND id = ANY(sqlc.arg(ids)::bigint[])
   AND status = 'running' AND claim_token = ANY(sqlc.arg(tokens)::uuid[]);
 
 -- SnoozeJob requeues a job whose handler asked to run later (queue.Snooze): not
--- a failure, so the attempt is refunded.
+-- a failure, so the attempt is refunded. The delay runs from now, not from the
+-- run transaction's start (now()).
 -- name: SnoozeJob :execrows
-UPDATE jobs SET status = 'queued', attempts = attempts - 1, run_at = now() + sqlc.arg(delay)::interval,
+UPDATE jobs SET status = 'queued', attempts = attempts - 1, run_at = clock_timestamp() + sqlc.arg(delay)::interval,
     locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
 WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id) AND claim_token = sqlc.arg(claim_token) AND status = 'running';
 

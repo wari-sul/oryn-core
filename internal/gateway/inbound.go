@@ -125,6 +125,9 @@ func (in *Inbound) MockHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		status, outcome := in.serveMock(r)
+		if status == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", http.MethodPost)
+		}
 		w.WriteHeader(status)
 		in.ack.Observe(time.Since(start).Seconds())
 		in.outcomes.Inc(outcome)

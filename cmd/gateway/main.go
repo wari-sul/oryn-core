@@ -92,6 +92,15 @@ func run(log *slog.Logger) error {
 	}
 	out := gateway.NewOutbound(sink, gateway.NewRateLimiter(rate, gateway.RealClock), gateway.RealClock)
 
+	// waitHandlers lets outbound handlers abandoned at shutdown finish and record
+	// their outcome before the deferred pool.Close (T3 shutdown contract).
+	waitHandlers := func() {
+		waitCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := consumer.Wait(waitCtx); err != nil {
+			log.Warn("gateway: outbound handlers still running at exit", "err", err)
+		}
+	}
 	consumed := make(chan error, 1)
 	go func() { consumed <- consumer.Consume(ctx, gateway.KindMessageOut, out.Handle) }()
 	served := make(chan error, 1)
@@ -104,6 +113,7 @@ func run(log *slog.Logger) error {
 	case err := <-served:
 		stop()
 		<-consumed
+		waitHandlers()
 		return err
 	case <-ctx.Done():
 	}
@@ -112,11 +122,7 @@ func run(log *slog.Logger) error {
 	defer cancel()
 	srvErr := srv.Shutdown(shutdownCtx)
 	<-consumed
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Minute)
-	defer cancelWait()
-	if err := consumer.Wait(waitCtx); err != nil {
-		log.Warn("gateway: outbound handlers still running at exit", "err", err)
-	}
+	waitHandlers()
 	return srvErr
 }
 

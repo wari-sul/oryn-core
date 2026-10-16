@@ -627,6 +627,9 @@ func TestSupersededTokenIsFenced(t *testing.T) {
 			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Ids: []int64{id}, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
 				t.Errorf("stale token released the job: n=%d err=%v", n, err)
 			}
+			if n, err := q.SnoozeJob(e.ctx, db.SnoozeJobParams{Delay: pgtype.Interval{Microseconds: 1e6, Valid: true}, TenantID: tenantA, ID: id, ClaimToken: stale}); err != nil || n != 0 {
+				t.Errorf("stale token snoozed the job: n=%d err=%v", n, err)
+			}
 			return nil
 		})
 		if err != nil {

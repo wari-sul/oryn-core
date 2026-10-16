@@ -275,8 +275,8 @@ func TestAckMetricsAreExported(t *testing.T) {
 	post(t, e, b, gateway.Sign(secret, b))
 	post(t, e, b, gateway.Sign(secret, b))
 	post(t, e, b, "")
-	if resp, err := e.srv.Client().Get(e.srv.URL + "/webhooks/mock"); err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET webhook = %v, %v; want 405", resp, err)
+	if resp, err := e.srv.Client().Get(e.srv.URL + "/webhooks/mock"); err != nil || resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodPost {
+		t.Fatalf("GET webhook = %v, %v; want 405 with Allow: POST", resp, err)
 	} else {
 		resp.Body.Close()
 	}

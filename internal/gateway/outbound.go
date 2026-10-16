@@ -26,56 +26,117 @@ func (realClock) Now() time.Time { return time.Now() }
 var RealClock Clock = realClock{}
 
 // RateLimiter allows at most perSecond sends per channel account in any
-// one-second window: a sliding log of each account's last perSecond send times.
-// It never blocks — a caller over budget is told how long to wait, so one busy
-// account cannot hold up the others.
+// one-second window. It never blocks: a caller over budget is told how long to
+// wait, so one busy account cannot hold up the others.
+//
+// Callers name what they send (key, e.g. the event id). A caller that has to
+// wait is given a reserved slot, and slots are handed out in arrival order, so a
+// caller that comes back for its slot is not overtaken by a later one and no
+// caller waits forever behind newcomers (first come, first served per account).
+// The limit itself is enforced on actual send times: a caller that returns late
+// for its slot may wait again, but two sends never share a window over budget.
 type RateLimiter struct {
 	perSecond int
 	clock     Clock
 
 	mu        sync.Mutex
-	sent      map[uuid.UUID][]time.Time // per account, oldest first, at most perSecond
+	accts     map[uuid.UUID]*acctLimit
 	lastSweep time.Time
 }
+
+type acctLimit struct {
+	slots   []time.Time          // last perSecond slots handed out (sent or reserved), ascending
+	sent    []time.Time          // last perSecond actual sends, ascending
+	pending map[string]time.Time // reserved, not yet used: key -> slot
+	last    time.Time            // last Reserve call
+}
+
+// reservationTTL is how long an unused reservation is kept: a caller that does
+// not come back by then (its job failed, was dead-lettered or deleted) loses it.
+const reservationTTL = time.Minute
 
 // NewRateLimiter returns a limiter of perSecond (>= 1) sends per account.
 func NewRateLimiter(perSecond int, clock Clock) *RateLimiter {
 	if perSecond < 1 {
 		panic("gateway: rate limit must be at least 1 per second")
 	}
-	return &RateLimiter{perSecond: perSecond, clock: clock, sent: map[uuid.UUID][]time.Time{}}
+	return &RateLimiter{perSecond: perSecond, clock: clock, accts: map[uuid.UUID]*acctLimit{}}
 }
 
-// Reserve takes a send slot for account if one is free now (wait = 0), or
-// returns how long until one frees up, taking nothing.
-func (l *RateLimiter) Reserve(account uuid.UUID) (wait time.Duration) {
+// Reserve asks to send key through account now. wait = 0: send now (the slot
+// is used). Otherwise come back after wait; key keeps its place in line.
+func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock.Now()
 	l.sweep(now)
-	log := l.sent[account]
-	if len(log) < l.perSecond {
-		l.sent[account] = append(log, now)
+	a := l.accts[account]
+	if a == nil {
+		a = &acctLimit{pending: map[string]time.Time{}}
+		l.accts[account] = a
+	}
+	a.last = now
+	if slot, ok := a.pending[key]; ok {
+		if slot.After(now) {
+			return slot.Sub(now)
+		}
+		if free := l.nextFree(a.sent, now); free.After(now) {
+			return free.Sub(now) // came back late; the window is full of other sends
+		}
+		delete(a.pending, key)
+		a.sent = l.push(a.sent, now)
 		return 0
 	}
-	// Full: the oldest send must leave the window first.
-	if wait := log[0].Add(time.Second).Sub(now); wait > 0 {
-		return wait
+	slot := l.nextFree(a.slots, now)
+	if free := l.nextFree(a.sent, now); free.After(slot) {
+		slot = free
 	}
-	l.sent[account] = append(log[1:], now)
+	a.slots = l.push(a.slots, slot)
+	if slot.After(now) {
+		a.pending[key] = slot
+		return slot.Sub(now)
+	}
+	a.sent = l.push(a.sent, now)
 	return 0
 }
 
-// sweep forgets accounts idle for over a second, at most once a minute, so the
-// log does not grow with every account ever seen.
+// nextFree is the first time at or after now when log (the last perSecond
+// times) leaves room for one more within a one-second window.
+func (l *RateLimiter) nextFree(log []time.Time, now time.Time) time.Time {
+	if len(log) < l.perSecond {
+		return now
+	}
+	if free := log[0].Add(time.Second); free.After(now) {
+		return free
+	}
+	return now
+}
+
+// push appends t, keeping the last perSecond entries.
+func (l *RateLimiter) push(log []time.Time, t time.Time) []time.Time {
+	log = append(log, t)
+	if len(log) > l.perSecond {
+		log = append(log[:0], log[len(log)-l.perSecond:]...)
+	}
+	return log
+}
+
+// sweep, at most once a minute, drops reservations older than reservationTTL
+// and forgets accounts with none left that have been idle past their window,
+// so state does not grow with every account or job ever seen.
 func (l *RateLimiter) sweep(now time.Time) {
 	if now.Sub(l.lastSweep) < time.Minute {
 		return
 	}
 	l.lastSweep = now
-	for a, log := range l.sent {
-		if now.Sub(log[len(log)-1]) > time.Second {
-			delete(l.sent, a)
+	for id, a := range l.accts {
+		for k, slot := range a.pending {
+			if now.Sub(slot) > reservationTTL {
+				delete(a.pending, k)
+			}
+		}
+		if len(a.pending) == 0 && now.Sub(a.last) > time.Second && (len(a.slots) == 0 || now.Sub(a.slots[len(a.slots)-1]) > time.Second) {
+			delete(l.accts, id)
 		}
 	}
 }
@@ -84,7 +145,7 @@ func (l *RateLimiter) sweep(now time.Time) {
 func (l *RateLimiter) accounts() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.sent)
+	return len(l.accts)
 }
 
 // SinkRecord is one line the mock channel's sink receives per sent message.
@@ -149,9 +210,9 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 	if p.ConversationRef == "" || p.Text == "" {
 		return errors.New("message.out without conversation_ref or text")
 	}
-	// Over the account's budget: run again when a slot frees up, without
-	// counting an attempt or holding up other accounts' sends.
-	if wait := o.limiter.Reserve(ev.ChannelAccountID); wait > 0 {
+	// Over the account's budget: run again at the slot reserved for this event,
+	// without counting an attempt or holding up other accounts' sends.
+	if wait := o.limiter.Reserve(ev.ChannelAccountID, ev.EventID.String()); wait > 0 {
 		return queue.Snooze(wait)
 	}
 	line, err := json.Marshal(SinkRecord{
