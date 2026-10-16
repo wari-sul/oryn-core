@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -404,24 +405,30 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 	}
 	// Account B has its own budget and is not held up behind A's throttled
 	// backlog: both B sends go out before A's last (a shared budget, or a
-	// consumer blocked on A, would put them after), and all 8 fit in about one
-	// second.
-	first, last := recs[0].SentAt, recs[0].SentAt
-	for _, r := range recs {
-		if r.SentAt.Before(first) {
-			first = r.SentAt
-		}
-		if r.SentAt.After(last) {
-			last = r.SentAt
-		}
-	}
+	// consumer blocked on A, would put them after), and more than 3 sends land
+	// in one second — impossible under one shared 3/s budget. (Counting sends in
+	// a window does not depend on how fast the machine is, unlike a bound on the
+	// total span, which flaked on a loaded CI runner.)
 	for _, b := range byAccount[chanB] {
 		if !b.Before(a[len(a)-1]) {
 			t.Errorf("account B sent at %s, after A's last send %s: held up behind A", b, a[len(a)-1])
 		}
 	}
-	if span := last.Sub(first); span >= 1800*time.Millisecond {
-		t.Errorf("8 sends over two accounts took %s: accounts share a budget", span)
+	all := make([]time.Time, 0, len(recs))
+	for _, r := range recs {
+		all = append(all, r.SentAt)
+	}
+	slices.SortFunc(all, time.Time.Compare)
+	most := 0
+	for i := range all {
+		n := 0
+		for j := i; j < len(all) && all[j].Sub(all[i]) < time.Second; j++ {
+			n++
+		}
+		most = max(most, n)
+	}
+	if most <= 3 {
+		t.Errorf("at most %d sends in any one second across two accounts at 3/s each: accounts share a budget", most)
 	}
 }
 
