@@ -20,7 +20,7 @@
 
 ## How work is dispatched
 
-1. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8 (Sprint 1: T1–T9, T15–T18, T14; Sprint 2 in §8b). One task per session, one commit. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card).
+1. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8 (Sprint 1: T1 → T2 → T3 → T4 → T5 → T6 → T15 → T7 → T8 → T9 → T16 → T17 → T18 → T14; Sprint 2 in §8b). One task per session, one commit. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card).
 2. **Do not start tasks out of order** or combine tasks.
 3. Before coding: re-read the task card, §4 ground rules, and §7 frozen interfaces.
 4. Done = the task's acceptance test(s) pass + `make test` green + a PR note (changed / tested / what to review / open questions).
