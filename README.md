@@ -2,15 +2,15 @@
 
 Multi-tenant AI sales & support agent platform for social-commerce merchants — Bangladesh pilot, Facebook Messenger first.
 
-**Status: Sprint 1 in progress (T1–T2 landed).** The spec set is complete and audited.
+**Status: Sprint 1 in progress (T1–T5 landed).** Sprint 1 ends in a test inbox + admin console (BUILD-PLAN v1.6); live progress is the GitHub project “Orphis v2 · Sprint 1”.
 
 ## Start here
 
 - **`AGENTS.md`** — instructions for AI agents working in this repo (rules, dispatch protocol, evidence bar)
 - **`docs/CONCEPT.md`** — master concept + decision ledger (wins on conflicts)
-- **`docs/BUILD-PLAN.md`** — Sprint 1: task cards T1–T14, frozen interfaces, acceptance tests
+- **`docs/BUILD-PLAN.md`** — task cards (Sprint 1: T1–T9, T14–T18; Sprint 2: §8b), frozen interfaces, acceptance tests
 - **`docs/AUDIT.md`** — project audit + resolution addendum + build-plan audit
-- **`docs/FRONTEND.md`** — frontend capability map (Tabler) for the UI phase
+- **`docs/FRONTEND.md`** — frontend capability map (Tabler); the T17/T18 test console uses part of it
 - **`docs/COMPETITORS.md`** — competitive landscape & watchlist
 
 ## Run locally
