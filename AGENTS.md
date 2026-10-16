@@ -30,7 +30,7 @@
 
 - **`docs/` changes only through an audited PR** (see dispatch step 5). A PR that touches the spec must say so in its body; a PR that changes a frozen interface must name each change under "Frozen interfaces touched". Audit records (`docs/AUDIT.md` findings, executed briefs such as `R1-BRIEF.md`) are never reworded — append, don't edit.
 - **Frozen interfaces** (`BUILD-PLAN.md` §7): event schema, tool JSON contracts, state-machine names, table/column names — changes require human approval.
-- **Non-goals** (`BUILD-PLAN.md` §2): no UI beyond the test console (T17/T18), no real channel integration before T19 (Sprint 2), no auth beyond a static token, no credits/billing, no ASR — do not build them.
+- **Non-goals** (`BUILD-PLAN.md` §2): no UI beyond the test console (T17/T18), no real channel integration before T19 (Sprint 2), no auth beyond a static token (and the console session derived from it, T17), no credits/billing, no ASR — do not build them.
 - **Dumb pipes:** the gateway contains no domain logic and no LLM calls.
 - **The state machine owns commerce state;** the LLM never decides order state; stock/price/order facts may come only from tool results.
 - **Every query is tenant-scoped:** it runs under `store.WithTenant` (RLS) and names its `tenant_id` explicitly. The only cross-tenant path is the named SECURITY DEFINER functions of `BUILD-PLAN.md` §6.
