@@ -1,7 +1,7 @@
-# BUILD-PLAN — Sprint 1: Vertical Spine + Simulator
+# BUILD-PLAN — Sprint 1: Vertical Spine + Test Inbox
 
-> v1.5 · Oct 2026 · Companion to `CONCEPT.md` (v0.6), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit, §13–§14 T2 audits).
-> Changelog: **v1.5** — T3 (PR #3): claim function returns ids and claim metadata only (never payload); global default-privileges revoke in `0003`; `jobs.lease_until`; dedupe per tenant (`unique(tenant_id, dedupe_key)` replaces `unique(dedupe_key)`); `(kind, status, run_at, id)` + partial `(kind, lease_until, id) WHERE status='running'` replace `(status, run_at)`; claim leases capped at 1 day server-side; claims fenced by `claim_token` + handler row lock + handler timeout; data-migration rule under FORCE RLS. **v1.4** — pre-T3 refinements (PR #2): `orphis_system` provisioning + definer `search_path` (§6); T3/T4 cards name their definer functions; §7.1 `message.out` payload + per-type dedupe keys; §7.2 idempotency key `order:<conversation_id>` + LLM-visible tool set; §7.3 `payment_route` branches; T10 resized [M]. **v1.3** — `c238d6c` (A3-1 Option A: §7.3 order, T9/T10; step-7 items A3-4/A3-6/A3-8/A3-9/A3-11 in §6/§7.1/§7.2/T5/T12/T13) was applied by another agent without a ruling, then **ratified by the human on 2026-10-15 after review** ("go with your recommendation"); `orhis_` role-name typos in §6 fixed; §6 definer-ownership sentence aligned with the A3-4 spec. **v1.2** — retro-bump for the unversioned access-model edits in `0d0c510` and `d520257`, plus R1 (AUDIT §13/§14): §4.6 rule wording, §5 tool count + Makefile targets, §6 constraints back-documented and access model updated, T2 acceptance "0 rows", §7.2 tool-name mapping, §11 `ADMIN_TOKEN`.
+> v1.6 · Oct 2026 · Companion to `CONCEPT.md` (v0.6), `AUDIT.md` (§10 addendum, §11 plan audit, §12 repo-state audit, §13–§14 T2 audits).
+> Changelog: **v1.6** — sprint restructured by the human (2026-10-16: "get the backend and an inbox integration for an eval or demo … with a wired inventory and some configuration for the agent"): Sprint 1 now ends in a **test inbox + admin console** (§1, §2, §3, §5) driven by DeepSeek with the fake provider for tests; agent config v1 defined (§7.4) and new tables `tenant_config_versions`, `agent_turns` (§6); new cards T15–T18, T7/T9/T14 amended; T10–T13 moved to Sprint 2 with a new T19 (real Messenger) (§8b); dispatch order and checkpoints (§8, §9); env (§11). Task ids are never reused or renumbered. **v1.5** — T3 (PR #3): claim function returns ids and claim metadata only (never payload); global default-privileges revoke in `0003`; `jobs.lease_until`; dedupe per tenant (`unique(tenant_id, dedupe_key)` replaces `unique(dedupe_key)`); `(kind, status, run_at, id)` + partial `(kind, lease_until, id) WHERE status='running'` replace `(status, run_at)`; claim leases capped at 1 day server-side; claims fenced by `claim_token` + handler row lock + handler timeout; data-migration rule under FORCE RLS. **v1.4** — pre-T3 refinements (PR #2): `orphis_system` provisioning + definer `search_path` (§6); T3/T4 cards name their definer functions; §7.1 `message.out` payload + per-type dedupe keys; §7.2 idempotency key `order:<conversation_id>` + LLM-visible tool set; §7.3 `payment_route` branches; T10 resized [M]. **v1.3** — `c238d6c` (A3-1 Option A: §7.3 order, T9/T10; step-7 items A3-4/A3-6/A3-8/A3-9/A3-11 in §6/§7.1/§7.2/T5/T12/T13) was applied by another agent without a ruling, then **ratified by the human on 2026-10-15 after review** ("go with your recommendation"); `orhis_` role-name typos in §6 fixed; §6 definer-ownership sentence aligned with the A3-4 spec. **v1.2** — retro-bump for the unversioned access-model edits in `0d0c510` and `d520257`, plus R1 (AUDIT §13/§14): §4.6 rule wording, §5 tool count + Makefile targets, §6 constraints back-documented and access model updated, T2 acceptance "0 rows", §7.2 tool-name mapping, §11 `ADMIN_TOKEN`.
 > **This document is written to be executed by AI coding agents under 1 human reviewer.** Task cards are independent units of work with explicit acceptance tests. Frozen interfaces may not be changed without human approval.
 > Target: **1–2 focused human-days** (agents generate; human reviews invariants + runs acceptance). Realistic elapsed: 2–3 days (see AUDIT §11).
 
@@ -9,15 +9,19 @@
 
 ## 1. Mission
 
-Build the **vertical spine** of Orphis, driven end-to-end by a **simulator**: a flash-sale scenario with hundreds of synthetic customers flowing through the real code path (HTTP webhook → gateway → queue → orchestrator → agent → tools → Postgres) with a **mock channel** and a **fake LLM provider** by default.
+Build the **vertical spine** of Orphis — the real code path (HTTP webhook → gateway → queue → orchestrator → agent → tools → Postgres) on a **mock channel** — exercised end-to-end through a **test inbox** in Sprint 1 and by a **simulator** (a flash-sale scenario with hundreds of synthetic customers) in Sprint 2. Tests and CI use a **fake LLM provider**.
 
-**What success looks like on day 2:** `make burst && make simulate` produce a JSON report showing the §8.7 pass lines met on the skeleton, with full conversation transcripts on disk. No UI. No real Meta. No real money. Just the spine, proven.
+**Sprint 1 target (v1.6):** the spine plus a **test inbox** a person can use to talk to the agent as a customer, with the **inventory wired** (editable products, variants and stock that the agent's tools read) and a **per-tenant agent configuration** (persona, language, business info, payment and delivery rules, handover) that shapes every reply. Replies come from DeepSeek in the demo and from the fake provider in tests.
+
+**What success looks like at the end of Sprint 1:** `make demo` starts the stack; in the console a person picks a tenant, edits its config and stock, opens the test inbox, chats as a new customer, gets replies in the configured persona and language, completes a COD order, and sees the stock drop in the inventory page and the agent's tool calls in the debug pane. `make burst` still proves the stock race. No real Meta and no real money yet — those are Sprint 2 (§8b).
+
+The simulator mission (hundreds of synthetic customers through the full path, JSON report) moves to Sprint 2 (T11).
 
 ## 2. Non-goals (explicit — agents must NOT build these)
 
-- UI/dashboards of any kind (no Tabler, no HTML) — v1 later
-- Real channel integrations (Meta/WhatsApp/Telegram) — mock channel only; App Review happens in parallel off-code
-- Auth/login/sessions — a single static admin token for simulator endpoints is enough
+- UI/dashboards beyond the **test console** (T17/T18: test inbox, inventory page, agent-config form — server-rendered, Tabler CSS, no build step). No analytics, staff inbox/takeover, verification queue or tenant dashboard — v1 later. The test inbox is a dev/eval tool, not CONCEPT §4.6's staff inbox.
+- Real channel integrations in Sprint 1 — mock channel only; **real Messenger is Sprint 2's first card (T19)**; WhatsApp/Telegram later. App Review happens in parallel off-code
+- Auth/login/sessions — a single static admin token (`ADMIN_TOKEN`) guards the console and admin API; the console binds to localhost by default
 - Credits/billing/metering dashboards — schema hooks only (`usage_events` table may be omitted entirely in sprint)
 - ASR, voice notes (text-only sprint), vision/image SKU lookup (text SKU only)
 - Negotiation/bargaining flow (tool-level price floor placeholder only)
@@ -29,13 +33,13 @@ Build the **vertical spine** of Orphis, driven end-to-end by a **simulator**: a 
 All commands run from repo root, `make test` green:
 
 1. **Burst stock test**: `make burst` → 100 parallel checkout commits vs stock 20 → **exactly 20 successes, 80 clean `sold_out` rejections, 0 errors, commit p99 < 1s**.
-2. **Full simulation**: `make simulate` → 300 concurrent synthetic customers, flash-sale scenario → 100% of conversations reach a terminal state (`confirmed` / `closed_soldout` / `escalated` / `closed_timeout` — the frozen set in §7.3), **oversell = 0**, transcripts in `artifacts/transcripts/`, metrics in `artifacts/report.json`.
-3. **Webhook ACK**: under simulation load, webhook ACK p99 **< 500 ms** (measured at gateway HTTP layer).
+2. **Test inbox demo** (CP3, §9): the end-to-end walk-through of §1 passes as a scripted check (`make demo-check`, fake provider, CI) and once by hand with DeepSeek (`LLM_PROVIDER=deepseek`, recorded in the PR note): reply in the configured language/persona; a config edit changes the next reply; COD order reaches `confirmed`; stock decrements; the debug pane shows the turn's tool calls and config version. *(Full 300-customer simulation moved to Sprint 2, T11.)*
+3. **Webhook ACK**: at a 300 req/s webhook smoke (CP1), webhook ACK p99 **< 500 ms** (measured at gateway HTTP layer).
 4. **Dedupe**: replayed webhook (same message id) → single processing, single reply (test asserts).
 5. **Idempotent commit**: replaying `order_commit` with the same idempotency key → exactly one order.
-6. **Crash-resume** (stretch): kill core mid-conversation, restart → conversation resumes from DB and completes.
-7. **Isolation**: cross-tenant test — tenant B's customer query can never see tenant A's products/stock/orders (RLS smoke test must fail closed).
-8. `README.md`: how to `make up`, migrate, simulate, burst, and run live-smoke; `.env.example` complete.
+6. ~~Crash-resume~~ — moved to Sprint 2 (T12).
+7. **Isolation**: cross-tenant test — tenant B's customer query can never see tenant A's products/stock/orders (RLS smoke test must fail closed); the same holds for every console/admin endpoint (T9, T15–T17).
+8. `README.md`: how to `make up`, migrate, seed, run the stack and console (`make demo`), burst; `.env.example` complete.
 
 ## 4. Ground rules for agents (read before any task)
 
@@ -55,14 +59,17 @@ orhis-agent-v2-backend/     # repo root (= working directory)
 ├─ cmd/
 │  ├─ gateway/main.go        # HTTP webhook in + outbound sender
 │  ├─ core/main.go           # workers + agent runtime + orchestrator
+│  ├─ console/main.go        # admin API + test inbox UI (T15–T18; Sprint 1 v1.6)
 │  └─ sim/main.go            # simulator driver (MAKE targets call this)
 ├─ internal/
 │  ├─ events/                # versioned event schema + codec (FROZEN)
 │  ├─ queue/                 # jobs table: enqueue-in-tx, SKIP LOCKED consumers
 │  ├─ store/                 # sqlc output + repos + RLS session helper
 │  ├─ orchestrator/          # state machine, per-conversation serialization, debounce
-│  ├─ agent/                 # runtime loop, guardrails
-│  │  └─ providers/          # fake/ (default), deepseek/ (flag: live smoke)
+│  ├─ agent/                 # runtime loop, guardrails, prompt from agent config
+│  │  └─ providers/          # fake/ (tests, CI), deepseek/ (demo; LLM_PROVIDER=deepseek)
+│  ├─ agentcfg/              # agent config v1 (§7.4): types, defaults, validation, versioned store
+│  ├─ console/               # admin API handlers + embedded templates/static (Tabler CSS vendored)
 │  ├─ tools/                 # tool registry + 5 sprint tools (§7.2)
 │  ├─ gateway/               # channel adapters: mock/ first; hmac, dedupe, throttle
 │  ├─ sim/                   # scenarios, personas, driver, metrics, transcripts
@@ -72,7 +79,7 @@ orhis-agent-v2-backend/     # repo root (= working directory)
 ├─ artifacts/                # gitignored: transcripts/, report.json
 ├─ docs/                     # this doc set (CONCEPT, AUDIT, BUILD-PLAN, COMPETITORS, FRONTEND)
 ├─ docker-compose.yml        # postgres:16, redis:7
-├─ Makefile                  # up/down/migrate/seed/sqlc/test/run-*/simulate/burst/smoke-live
+├─ Makefile                  # up/down/migrate/seed/sqlc/test/run-*/burst/demo/demo-check/simulate/smoke-live
 └─ .env.example
 ```
 
@@ -97,6 +104,8 @@ All tenant-scoped tables: `tenant_id uuid NOT NULL` + **RLS enabled and forced**
 | order_items | order_id, variant_id, qty, unit_price | pk(order_id, variant_id); qty > 0; unit_price >= 0 |
 | payment_verifications | id pk, order_id, txn_id, amount, proof_ref, status(pending/confirmed/rejected) | amount >= 0 |
 | pending_news | id pk, customer_id, channel_account_id, kind, payload jsonb, status(armed/delivered) | P0-2 safeguard stub |
+| tenant_config_versions *(v1.6, T15)* | version int, config jsonb, created_at, created_by text | pk(tenant_id, version); append-only; `tenant_settings.version` = the active (latest) version |
+| agent_turns *(v1.6, T7)* | id pk, conversation_id, in_message_id, config_version, provider, model, state_before, state_after, tool_calls jsonb `[{name,args,result,ms}]`, guardrail jsonb, reply_text, latency_ms, prompt_tokens, completion_tokens, created_at | idx(tenant_id, conversation_id, created_at); one row per agent turn — the debug pane and eval record |
 
 **Access model (decided, T2):**
 - The compose DSN user is a superuser → it bypasses RLS entirely. Therefore: migration 0001 creates a **`NOLOGIN NOBYPASSRLS` role `orphis_app`** with table/sequence grants plus `ALTER DEFAULT PRIVILEGES` (so future tables/sequences are covered); the app pool does **`SET ROLE orphis_app` on connect**. `make migrate` / `make seed` (admin ops) connect as the owner without the role switch — seeding tenant bootstrap rows needs owner rights.
@@ -151,18 +160,39 @@ Naming: tool names are snake_case because function-calling APIs do not allow `.`
 
 `new → greeting → product_lookup → variant_select → availability → checkout_collect → order_committed → payment_route → awaiting_verification → confirmed`
 Branches: `sold_out → waitlist_offer → closed_soldout` · `escalated` (any state) · `closed_timeout` (TTL).
-Terminal set (for simulator reporting, §3.2): `{confirmed, closed_soldout, escalated, closed_timeout}`.
+Terminal set (for simulator reporting, T11): `{confirmed, closed_soldout, escalated, closed_timeout}`.
 `payment_route` branches on the tenant config for the chosen method: **no prepayment required** (plain COD) → `confirmed`; **prepayment required** (prepay, or COD with a prepaid delivery charge) → `awaiting_verification`.
 
 > **A3-1 ruling (Option A, applied):** the order is created and **stock committed at `order_committed`** — i.e. at checkout completion, before payment verification. This follows CONCEPT locked decision #11 and §8.2 (burst FCFS: "first commit wins"), matches the shipped DDL (`payment_verifications.order_id NOT NULL`), and is the only ordering under which FCFS is meaningful. Verification then runs *against* the existing order; an expiry/rejection path releases stock to the waitlist (T3+ expiry job). Names unchanged from the original freeze — only the order moved.
 
 Transitions are **explicit code** (table-driven), triggered by (a) tool results, (b) classified customer intents (greeting/affirm/deny/variant_answer/checkout_field/order_status…), (c) staff actions, (d) timers. The LLM proposes phrasing and tool calls; it never moves states.
 
-### 7.4 Config hooks (used, not designed, in sprint)
+### 7.4 Agent configuration v1 — `internal/agentcfg` (frozen from T15)
 
-`tenant_settings.config`: persona tone, language, payment methods, delivery charge, required fields. Sprint ships **one seeded default config per tenant**.
+`tenant_settings.config` holds the tenant's **active** agent config; every save writes a new `tenant_config_versions` row and bumps `tenant_settings.version` in the same transaction (optimistic: the save names the version it edited; a stale one → 409). The seed ships one default per tenant. Decoding is strict (unknown fields rejected), the document ≤ 64 KiB, each text field length-capped.
+
+```json
+{
+  "schema": 1,
+  "agent":    { "name": "Rina", "disclosure": "ami Dhaka Threads er AI assistant", "tone": "friendly|formal|playful",
+                "emoji": "none|light|rich", "language": "auto|bn|banglish|en", "greeting": "...", "max_reply_chars": 600 },
+  "business": { "store_name": "...", "about": "...", "hours": "...", "service_area": "...", "delivery_time": "..." },
+  "commerce": { "payment_methods": [ { "method": "cod|bkash|nagad|bank", "prepay": "none|delivery_charge|full", "instructions": "..." } ],
+                "delivery_charge": { "flat": 60 }, "max_qty_per_order": 5 },
+  "knowledge":{ "policies": { "returns": "...", "exchange": "...", "warranty": "..." }, "faq": [ { "q": "...", "a": "..." } ] },
+  "handover": { "keywords": ["manager", "human"], "message": "..." },
+  "guardrails": { "banned_topics": ["politics"], "unknown_answer": "say_not_listed|escalate" }
+}
+```
+
+**Who enforces what** (§4 rule 5 — config never lets the LLM decide commerce state): `commerce.*` and `handover.keywords` are enforced **in code** — `checkout_collect` accepts only listed methods and caps qty at `max_qty_per_order`; `payment_route` branches on the chosen method's `prepay` (`none` → `confirmed`, otherwise → `awaiting_verification`); `order_commit` adds `delivery_charge` to `orders.totals`; a keyword match moves the conversation to `escalated` and sends `handover.message`. `agent.*`, `business.*`, `knowledge.*` and `guardrails.*` shape the **system prompt** only; tenant text is placed in the prompt as data, customer text is never merged into it. The guardrail of T7 (numeric stock/price claims must come from a tool result) applies whatever the config says. Delivery charge is **flat** in Sprint 1; zone-based charges need the address zone from `checkout_collect`, which is a §7.2 contract change (Sprint 2, human approval).
 
 ## 8. Task cards (dispatch in order)
+
+**Sprint 1 dispatch order (v1.6):** T1 → T2 → T3 → T4 → T5 (CP1) → T6 → **T15** → T7 → T8 (CP2) → T9 → **T16** → **T17** → **T18** → T14 (CP3). Cards are listed by id below; the order above wins. T10–T13 and T19 are Sprint 2 (§8b). Ids are never reused or renumbered (audit records cite them).
+
+| Size weight (progress tracking) | S = 1 · M = 2 · L = 3 — Sprint 1 total 27 |
+|---|---|
 
 **T1 · Repo scaffold, CI, compose** — [S]
 Deliverable: layout §5, **on top of the existing git repo — already initialized with remote `origin` (`wari-sul/orhis-agent-v2-backend`) and commit `97f69e4`; do NOT re-init.** Keep existing `AGENTS.md`, `CLAUDE.md`, `docs/`, `.gitignore`, `README.md`; `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §5 (layout) + `AGENTS.md`, with `migrate`/`simulate`/`burst`/`smoke-live` as stubs (each prints "not implemented — lands in T<n>" and **exits 1**; a stub must never look like success); `.env.example`; extend README with run instructions.
@@ -199,6 +229,7 @@ Acceptance: burst of 5 messages → single batched turn; interleaved messages ac
 **T7 · Agent runtime + fake provider** — [M]
 Deliverable: provider interface `Complete(ctx, msgs, tools) -> (text, toolcalls)`; `providers/fake` scripted deterministically from scenario directives; `providers/deepseek` (OpenAI-compatible, env-gated); tool-call loop with max-steps; **guardrail hook**: any numeric stock/price claim must appear in the last tool result, else replace with safe fallback text.
 Acceptance: fake-provider conversation unit tests; guardrail blocks fabricated price test; max-steps cutoff test.
+*v1.6 additions:* `providers/deepseek` is the **demo provider**, not only the live smoke: OpenAI-compatible chat completions with tools, `DEEPSEEK_MODEL`, a per-call timeout and one retry on timeout/5xx; `LLM_PROVIDER=deepseek` without a key fails at startup. The fake provider stays the default for tests and CI — no test touches the network. The system prompt is built per turn from the **active agent config** (§7.4) and the turn records its `config_version`. Every turn writes an **`agent_turns`** row (§6; migration in this task) in the same transaction as the turn's state update. Acceptance adds: prompt-builder golden tests for two configs (persona, language, greeting present; tenant text quoted as data, never as instructions); an `agent_turns` row with the turn's tool calls; the deepseek provider tested against an `httptest` server (tool-call parsing, error and timeout mapping).
 
 **T8 · Core tools** — [L]
 Deliverable: registry + the five tools (§7.2). `order_commit` = **one micro-transaction**: atomic conditional decrement `UPDATE stock_levels SET qty = qty - $n WHERE variant_id=$v AND qty >= $n` (0-or-1 row) + `stock_movements` insert + `orders`/`order_items` insert + `jobs` enqueue (follow-up) + idempotency unique check. Multi-SKU: sprint supports single-variant orders only (assert).
@@ -207,6 +238,35 @@ Acceptance: **`make burst` passes** (§3.1); idempotency replay test; sold_out p
 **T9 · Minimal flows through the machine** — [M]
 Deliverable: wire tools into the state machine for Flow A (inquiry → variant → checkout → **`order_committed` (stock committed)** → payment_route → verification → `confirmed`), Flow B status inquiry (read-only), sold-out → waitlist stub. Flow B: a new message after a terminal state opens a **new conversation**.
 Acceptance: scripted end-to-end tests per flow; transcript JSONL written per conversation.
+*v1.6 additions:* core persists every inbound and outbound message in `messages` (the test inbox reads them); a reply writes its outbound `messages` row and enqueues `message.out` (dedupe `out:<message_id>`) in **one** transaction. The §7.4 code-enforced config lands here: allowed payment methods, qty cap, `prepay` branch at `payment_route`, flat delivery charge in totals, handover keywords → `escalated` + handover message. The **isolation scenario moves here from T11**: tenant B's customer asking for tenant A's SKU gets not-found, and a direct RLS smoke fails closed. Acceptance adds: COD `prepay:none` → `confirmed`; bKash `prepay:full` → `awaiting_verification` (verification itself is Sprint 2, T10); handover keyword test; isolation scenario.
+
+**T15 · Agent config v1 + console skeleton** — [M]
+Deliverable: migration `tenant_config_versions` (§6); `internal/agentcfg` — the §7.4 types, defaults, strict validation with field-level errors, `Load` / `Save(expectedVersion)` under `WithTenant` (save = history row + `tenant_settings` update in one tx; stale version → conflict); the seed rewritten to v1 configs (the two tenants get visibly different personas/languages); `cmd/console` skeleton on `CONSOLE_ADDR` (default `127.0.0.1:8082`): `Authorization: Bearer ADMIN_TOKEN` (constant-time compare) on all `/api/*`, `GET /api/tenants`, `GET`/`PUT /api/tenants/{tenant}/config`, `GET /api/tenants/{tenant}/config/versions`, `/healthz`. Every tenant request runs under `WithTenant` for the path tenant. Listing tenants is cross-tenant, so it goes through a new definer function **`orphis_list_tenant_ids()`** returning ids only (names read afterwards under `WithTenant`) — A3-4 hygiene as in `0003`/`0004`; `orphis_system` gains column-level `SELECT (id)` on `tenants`, extending §6's privilege list; `TestSecurityDefinerFunctions` lists it.
+Acceptance: config round-trip; unknown field / over-long text / bad enum rejected with the field named; stale version → 409 and nothing written; one history row per save; missing or wrong token → 401; a path tenant never reads or writes another tenant's config (RLS test); catalog test covers the new function.
+
+**T16 · Inventory admin API + CSV import** — [M]
+Deliverable: console endpoints under `/api/tenants/{tenant}/`: list/create/update **products**; create/update **variants** (sku, attrs, price, sale_price, sale_window); **stock adjustments** `POST /variants/{id}/stock-adjustments {delta, reason}` → one tx: conditional `UPDATE stock_levels SET qty = qty + $d WHERE … AND qty + $d >= 0` (0 rows → 409, nothing written) + a `stock_movements` row — stock is never set as a bare number (CONCEPT §4.2 ledger); **CSV import** with a forced schema (`product_title, description, sku, attrs, price, sale_price, stock, specs`; `attrs`/`specs` as `k=v;k=v`): upsert by sku, stock moved to the file's value through a movement for the difference, **all-or-nothing** with a per-row error list (row, column, message). No deletes in Sprint 1 (qty 0 = out of stock).
+Acceptance: CRUD tests; negative adjust → 409 with stock unchanged; adjustments racing the T8 burst keep `qty >= 0` and every qty change matched by movements; a valid CSV imports; a CSV with one bad row imports nothing and names the row and column; tenant B's path gets 404 for tenant A's product/variant ids.
+
+**T17 · Test inbox (console UI)** — [L]
+Deliverable: server-rendered pages (`html/template` + `embed`), **Tabler CSS vendored** at a pinned version (MIT — listed as a dependency in the PR note), a little vanilla JS, no build step. Login page takes `ADMIN_TOKEN` → `HttpOnly; SameSite=Strict` cookie; state-changing requests also need a custom header (CSRF). Tenant picker. **Inbox:** conversation list (customer, state, last message, time); "new test customer" (`psid` `test-<random>`); chat pane from `messages`, polled every second; the composer posts to the console, which builds the mock webhook for the tenant's mock channel account, **signs it with that account's secret (`secret_ref`) and POSTs it to `GATEWAY_URL/webhooks/mock`** — the real path, never a shortcut into the queue or the DB. **Debug pane** per turn from `agent_turns`: state before → after, tool calls (args, result, ms), guardrail trips, config version, model, latency, tokens; plus the conversation's order and totals if one exists.
+Acceptance: every page and API needs the token (redirect / 401); POST without the CSRF header rejected; an integration test (gateway + core + console in-process, fake provider) sends from the inbox and sees the signed webhook accepted and the reply listed; the debug endpoint returns the turn's tool calls; tenant B's conversation ids 404 under tenant A; customer text is HTML-escaped (a `<script>` message renders inert).
+
+**T18 · Console pages: inventory + agent config** — [M]
+Deliverable: pages on the T15/T16 APIs: product/variant/stock table with edit and stock adjust (reason required), CSV upload with the per-row error report, the **agent-config form** (every §7.4 field; repeatable payment-method and FAQ rows) showing validation errors per field, and the version history list. A saved config applies from the **next** agent turn (T7 reads the active config per turn).
+Acceptance: form round-trip (render → submit → stored config equals input); stale-version save shows the conflict without losing the edits; CSV error report rendered; a config edit changes the next fake-provider turn's prompt (asserted on the recorded `agent_turns`).
+
+**T14 · README + demo script** — [S]
+Deliverable: README (run book) + **`make demo`** = migrate + seed + start gateway, core and console (DeepSeek when `DEEPSEEK_API_KEY` is set, else the fake provider) and print the console URL and token hint; **`make demo-check`** = the scripted §3.2 walk-through with the fake provider (CI runs it). This is the **management/agent demo artifact**. *(v1.6: was burst + simulate; the simulator report is Sprint 2.)*
+Acceptance: `make demo-check` green in CI; the manual DeepSeek walk-through recorded in the PR note (screenshots or transcript). **Checkpoint CP3.**
+
+## 8b. Sprint 2 (planned — cards re-reviewed when Sprint 2 is dispatched)
+
+Carried over from v1.5 unchanged (ids kept); nothing in Sprint 1 depends on them. Sprint 2 order (draft): **T19** → T10 → T11 → T12 → T13. T11's isolation scenario already ran in T9; T11 keeps it in its report.
+
+**T19 · Messenger channel (dev-mode Meta app)** — [L]
+Deliverable: a `messenger` adapter in the gateway: webhook verification (`GET` `hub.challenge` with a verify token), `X-Hub-Signature-256` with the app secret via `secret_ref`, normalisation to `message.in` (dedupe `messenger:<channel_account_id>:msg:<mid>`), outbound through the Send API with the Page token via `secret_ref`, the 24-hour window respected (outside it → the `pending_news` path). Development mode only (page admins/testers; no App Review). The test inbox keeps working on the mock channel.
+Acceptance: recorded-fixture tests for verification, signature, normalisation and send; a manual run against a dev-mode Page recorded in the PR note.
 
 **T10 · Payment verification stub + pending_news** — [M]
 Deliverable: `payment_verifications` created **against the existing order** (A3-1 Option A — the order already exists at `order_committed`) on the prepay/COD-deposit route; add partial `unique(tenant_id, txn_id) WHERE txn_id IS NOT NULL` (CONCEPT §8.3 txn-ID uniqueness); `staff.action` event confirms/rejects (simulator injects); on confirm → `payment_state = payment_confirmed` → resume conversation → `confirmed`; on reject or expiry → **release the committed stock to the waitlist** (expiry = a queue job enqueued when the conversation enters `awaiting_verification` — plain-COD orders never expire — with `run_at` = now + the tenant's payment TTL, sprint default 30 min); if the customer's window is closed (mock flag) → arm `pending_news`, deliver on next inbound message.
@@ -224,18 +284,17 @@ Acceptance: scripted kill **in state** `checkout_collect` → resume → confirm
 Deliverable: `make smoke-live` runs 20–30 simulator conversations against `providers/deepseek` with a tiny real catalog (mix: ~25 text + **~5 image-SKU cases** from `fixtures/product_posts/*.png` — vision is on the flagship path); writes a quality snapshot (tool-call correctness count, guardrail trips, latency). **A3-11 routing:** image cases go provider-vision → extracted SKU → `catalog_lookup{query_type:"sku"}`. That is **no contract change** and no exception to the §2 non-goal, which covers the *tool contract* (text/SKU in), not the provider's vision step. Create `fixtures/product_posts/` for these.
 Acceptance: runs to completion; snapshot saved. (This is the only **model validation** artifact of the sprint — see AUDIT §11.)
 
-**T14 · README + demo script** — [S]
-Deliverable: README (run book) + `make demo` = burst + simulate + print report headline. This is the **management/agent demo artifact**.
-
 ## 9. Checkpoints & cut list
 
 | Checkpoint | After | Gate |
 |---|---|---|
 | CP1 | T5 | ACK p99 < 500ms at 300/s smoke |
 | CP2 | T8 | burst test passes exactly-20 |
-| CP3 | T11 | full simulation + report vs §3 |
+| CP3 | T14 | `make demo-check` green + manual DeepSeek walk-through (§3.2) |
 
-**Pre-agreed cut order if time blows out** (human decides, at checkpoints): T13 → T12 → T10 pending_news delivery (keep arming only) → T9 Flow B. Never cut: T8 burst test, T11 isolation scenario, T3 queue correctness tests.
+*(v1.5's CP3 — full simulation — moves with T11 to Sprint 2.)*
+
+**Pre-agreed cut order if time blows out** (human decides, at checkpoints): T9 Flow B → T18 inventory page (keep the T16 API) → T16 CSV import. Never cut: T8 burst test, T9 isolation scenario, T3 queue correctness tests, T17 test inbox, §7.4 code-enforced config.
 
 ## 10. Review protocol (human)
 
@@ -246,3 +305,5 @@ Deliverable: README (run book) + `make demo` = burst + simulate + print report h
 ## 11. Env
 
 `.env.example`: `DATABASE_URL`, `REDIS_URL`, `GATEWAY_PORT=8081`, `OUTBOUND_RATE_PER_SEC=10` (mock channel sends per account per second, T4), `MOCK_SINK_PATH=artifacts/mock_sink.jsonl` (T4), `CORE_METRICS_PORT=9090`, `HMAC_MOCK_SECRET`, `LLM_PROVIDER=fake|deepseek`, `DEEPSEEK_API_KEY=`, `DEEPSEEK_BASE_URL=`, `SIM_CONCURRENCY=300`, `SIM_SEED=42`, `ADMIN_TOKEN` (the single static admin token for simulator endpoints, §2).
+
+*v1.6 (T7, T15–T18):* `CONSOLE_ADDR=127.0.0.1:8082`, `GATEWAY_URL=http://localhost:8081`, `DEEPSEEK_MODEL=`; `LLM_PROVIDER` defaults to `fake` (`make demo` picks `deepseek` when `DEEPSEEK_API_KEY` is set); `ADMIN_TOKEN` also guards the console and admin API (§2).
