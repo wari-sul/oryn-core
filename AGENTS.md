@@ -49,7 +49,7 @@ make test        # all tests — must be green before any commit
 make simulate    # 300-customer flash-sale simulation → artifacts/report.json (Sprint 2, T11)
 make burst       # stock-race test (must pass: exactly 20 of 100 commits)
 make smoke-live  # OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY) (Sprint 2, T13)
-make demo        # (T14) gateway + core (core serves the console / test inbox); DeepSeek if DEEPSEEK_API_KEY set
+make demo        # (T14) gateway + core (core serves the console / test inbox); DeepSeek if DEEPSEEK_API_KEY set and LLM_PROVIDER unset
 make demo-check  # (T14) scripted demo walk-through, fake provider (CI)
 ```
 
