@@ -92,30 +92,115 @@ func TestRateLimiterFirstComeFirstServed(t *testing.T) {
 	}
 }
 
-// The limit holds on actual sends: a caller back late for its slot does not
-// send in a window another caller already filled.
-func TestRateLimiterLateReturnKeepsLimit(t *testing.T) {
+// A caller back late for its turn keeps its place: one that came on time but
+// is behind it in line waits, and the limit still holds.
+func TestRateLimiterLateReturnKeepsPlace(t *testing.T) {
 	acct := uuid.New()
 	t0 := time.Unix(1_000_000, 0)
 	clock := &fakeClock{now: t0}
 	l := NewRateLimiter(1, clock)
 	l.Reserve(acct, "m1") // sent at t0
-	l.Reserve(acct, "m2") // slot t0+1s
-	l.Reserve(acct, "m3") // slot t0+2s
+	l.Reserve(acct, "m2") // turn t0+1s
+	l.Reserve(acct, "m3") // turn t0+2s
 	clock.now = t0.Add(2 * time.Second)
-	if w := l.Reserve(acct, "m3"); w != 0 { // on time
-		t.Fatalf("m3 waits %s", w)
+	if w := l.Reserve(acct, "m3"); w != time.Second { // on time, but m2 is ahead
+		t.Fatalf("m3 waits %s, want 1s behind m2", w)
 	}
-	if w := l.Reserve(acct, "m2"); w != time.Second { // late, and m3 just sent
-		t.Fatalf("late m2 waits %s, want 1s", w)
+	if w := l.Reserve(acct, "m2"); w != 0 { // late, still first
+		t.Fatalf("late m2 waits %s", w)
+	}
+	if w := l.Reserve(acct, "m3"); w != time.Second { // the window holds m2's send
+		t.Fatalf("m3 waits %s after m2 sent, want 1s", w)
 	}
 	clock.now = t0.Add(3 * time.Second)
-	if w := l.Reserve(acct, "m2"); w != 0 {
-		t.Fatalf("m2 waits %s after the window cleared", w)
+	if w := l.Reserve(acct, "m3"); w != 0 {
+		t.Fatalf("m3 waits %s once the window cleared", w)
 	}
 }
 
-// Unused reservations expire and idle accounts are forgotten.
+// As the queue behaves: every snoozed caller returns some time after its turn
+// (poll delay). Sends still go in arrival order (window by window), never over
+// the limit, and each within a bounded time of its ideal turn.
+func TestRateLimiterBacklogWithLateReturns(t *testing.T) {
+	const perSecond, jobs = 3, 30
+	acct := uuid.New()
+	t0 := time.Unix(1_000_000, 0)
+	clock := &fakeClock{now: t0}
+	l := NewRateLimiter(perSecond, clock)
+	type ret struct {
+		at time.Time
+		id int
+	}
+	var due []ret // callers waiting to come back
+	for id := range jobs {
+		due = append(due, ret{t0, id})
+	}
+	var order []int
+	var times []time.Time
+	for steps := 0; len(due) > 0; steps++ {
+		if steps > 100*jobs {
+			t.Fatalf("no progress: %d callers still waiting after %d calls", len(due), steps)
+		}
+		// The earliest return next (ties: earlier arrival first).
+		i := 0
+		for k, r := range due {
+			if r.at.Before(due[i].at) || r.at.Equal(due[i].at) && r.id < due[i].id {
+				i = k
+			}
+		}
+		r := due[i]
+		due = append(due[:i], due[i+1:]...)
+		clock.now = r.at
+		if w := l.Reserve(acct, fmt.Sprint(r.id)); w > 0 {
+			delay := time.Duration(50+37*r.id%150) * time.Millisecond // 50–200ms late
+			due = append(due, ret{r.at.Add(w + delay), r.id})
+			continue
+		}
+		order, times = append(order, r.id), append(times, r.at)
+	}
+	// Arrival order across windows; within one window (perSecond places) the
+	// callers may send in whichever order they come back.
+	for i, id := range order {
+		if id/perSecond != i/perSecond {
+			t.Fatalf("send order %v: %d left its window", order, id)
+		}
+	}
+	for i := perSecond; i < len(times); i++ {
+		if d := times[i].Sub(times[i-perSecond]); d < time.Second {
+			t.Errorf("sends %d and %d are %s apart: over the limit", i-perSecond, i, d)
+		}
+	}
+	// Each send within a second of its ideal turn (i/perSecond s), however late
+	// the callers ahead of it came back.
+	for i, at := range times {
+		ideal := t0.Add(time.Duration(i/perSecond) * time.Second)
+		if late := at.Sub(ideal); late > time.Duration(i/perSecond+1)*250*time.Millisecond {
+			t.Errorf("send %d at +%s, ideal +%s", i, at.Sub(t0), ideal.Sub(t0))
+		}
+	}
+}
+
+// A caller that stops coming back loses its place, so it holds up the line
+// for no longer than its grace.
+func TestRateLimiterVanishedWaiter(t *testing.T) {
+	acct := uuid.New()
+	t0 := time.Unix(1_000_000, 0)
+	clock := &fakeClock{now: t0}
+	l := NewRateLimiter(1, clock)
+	l.Reserve(acct, "m1")   // sent
+	l.Reserve(acct, "gone") // turn t0+1s, never returns
+	l.Reserve(acct, "m3")   // turn t0+2s
+	clock.now = t0.Add(5 * time.Second)
+	if w := l.Reserve(acct, "m3"); w == 0 {
+		t.Fatal("m3 went ahead of a waiter still within its grace")
+	}
+	clock.now = t0.Add(time.Second + minWaiterGrace + time.Millisecond)
+	if w := l.Reserve(acct, "m3"); w != 0 {
+		t.Fatalf("m3 still waits %s after the vanished waiter's grace", w)
+	}
+}
+
+// Waiters that stop coming back and idle accounts are forgotten.
 func TestRateLimiterSweep(t *testing.T) {
 	a, b := uuid.New(), uuid.New()
 	t0 := time.Unix(1_000_000, 0)

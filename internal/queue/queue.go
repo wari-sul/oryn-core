@@ -422,12 +422,35 @@ func (c *Consumer) settle(ctx context.Context, j Job, log *slog.Logger, cause er
 		log.Warn("queue: run lease expired before the outcome could be recorded; leaving the job to be reclaimed", "cause", cause)
 		return
 	}
-	if _, snoozed := errors.AsType[*snoozeError](cause); snoozed || releaseOnFailure(ctx) {
-		// A snooze is a wait, not a failure: hand the job back uncounted.
+	if releaseOnFailure(ctx) {
 		c.release([]Job{j}, deadline)
 		return
 	}
+	if s, ok := errors.AsType[*snoozeError](cause); ok {
+		// A snooze is a wait, not a failure: requeue it after its delay, uncounted.
+		// Not a plain release — that makes the job due at once, so a run
+		// transaction that keeps failing would spin it with no delay at all.
+		c.snooze(j, log, s.d, deadline)
+		return
+	}
 	c.fail(ctx, j, log, cause, deadline)
+}
+
+// snooze writes a handler's Snooze in a fresh token-fenced transaction (the
+// fallback for a run transaction that could not record it).
+func (c *Consumer) snooze(j Job, log *slog.Logger, d time.Duration, deadline time.Time) {
+	ctx, cancel := boundedCtx(context.Background(), bookkeepingTimeout, deadline)
+	defer cancel()
+	err := c.tenantTx(ctx, j.TenantID, func(q *db.Queries) error {
+		n, err := q.SnoozeJob(ctx, db.SnoozeJobParams{Delay: interval(d), TenantID: j.TenantID, ID: j.ID, ClaimToken: token(j)})
+		if err == nil && n != 1 {
+			return ErrLeaseLost
+		}
+		return err
+	})
+	if err != nil {
+		log.Warn("queue: could not record snooze; claim will expire", "err", err)
+	}
 }
 
 // releaseOnFailure is the one outcome rule for a run that did not succeed: during

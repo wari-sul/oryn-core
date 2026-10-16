@@ -126,15 +126,16 @@ func TestHandlerNotStartedWithoutBudget(t *testing.T) {
 	}
 }
 
-// A snooze whose outcome falls to the fresh-transaction fallback is released
-// uncounted, not recorded as a failure (T4 round 2).
-func TestSnoozeFallbackIsReleasedUncounted(t *testing.T) {
+// A snooze whose outcome falls to the fresh-transaction fallback is requeued
+// after its delay, uncounted — not recorded as a failure (T4 round 2), and not
+// released to run again at once (T4 round 3).
+func TestSnoozeFallbackRequeuesUncounted(t *testing.T) {
 	for _, owner := range storetest.Owners() {
 		t.Run(string(owner), func(t *testing.T) {
 			c, j, read := startedJob(t, owner)
 			c.settle(context.Background(), j, c.cfg.Logger, Snooze(time.Minute), time.Now().Add(time.Minute))
-			if s, want := read(), (jobState{status: "queued"}); s != want {
-				t.Fatalf("job: %+v, want %+v (released, attempt refunded, no backoff)", s, want)
+			if s, want := read(), (jobState{status: "queued", backoff: true}); s != want {
+				t.Fatalf("job: %+v, want %+v (requeued after the delay, attempt refunded)", s, want)
 			}
 		})
 	}

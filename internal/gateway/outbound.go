@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -29,12 +31,14 @@ var RealClock Clock = realClock{}
 // one-second window. It never blocks: a caller over budget is told how long to
 // wait, so one busy account cannot hold up the others.
 //
-// Callers name what they send (key, e.g. the event id). A caller that has to
-// wait is given a reserved slot, and slots are handed out in arrival order, so a
-// caller that comes back for its slot is not overtaken by a later one and no
-// caller waits forever behind newcomers (first come, first served per account).
-// The limit itself is enforced on actual send times: a caller that returns late
-// for its slot may wait again, but two sends never share a window over budget.
+// Callers that have to wait queue per account in arrival order and keep their
+// place while they keep coming back (key names the caller, e.g. its job id).
+// When a window has room for r more sends, the first r callers in line may
+// send; a newcomer never goes ahead of a caller already waiting, so none
+// starves. Within one window those r may send in any order (as concurrent
+// consumers would). A caller that does not come back within max(10s, its wait)
+// of the time it was given is presumed gone and loses its place, so a vanished
+// job cannot hold up the line. The limit is enforced on the recorded sends.
 type RateLimiter struct {
 	perSecond int
 	clock     Clock
@@ -45,15 +49,20 @@ type RateLimiter struct {
 }
 
 type acctLimit struct {
-	slots   []time.Time          // last perSecond slots handed out (sent or reserved), ascending
-	sent    []time.Time          // last perSecond actual sends, ascending
-	pending map[string]time.Time // reserved, not yet used: key -> slot
-	last    time.Time            // last Reserve call
+	sent []time.Time // the last perSecond sends, ascending
+	line []waiter    // callers waiting, in arrival order
+	last time.Time   // last Reserve call
 }
 
-// reservationTTL is how long an unused reservation is kept: a caller that does
-// not come back by then (its job failed, was dead-lettered or deleted) loses it.
-const reservationTTL = time.Minute
+type waiter struct {
+	key   string
+	due   time.Time     // when it was told to come back
+	grace time.Duration // how late it may be before it is presumed gone
+}
+
+// minWaiterGrace is the least time a waiter may be late (queue poll delay,
+// busy consumers) before it loses its place in line.
+const minWaiterGrace = 10 * time.Second
 
 // NewRateLimiter returns a limiter of perSecond (>= 1) sends per account.
 func NewRateLimiter(perSecond int, clock Clock) *RateLimiter {
@@ -72,44 +81,54 @@ func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration
 	l.sweep(now)
 	a := l.accts[account]
 	if a == nil {
-		a = &acctLimit{pending: map[string]time.Time{}}
+		a = &acctLimit{}
 		l.accts[account] = a
 	}
 	a.last = now
-	if slot, ok := a.pending[key]; ok {
-		if slot.After(now) {
-			return slot.Sub(now)
+	a.expire(now)
+	room := l.room(a.sent, now)
+	pos := slices.IndexFunc(a.line, func(w waiter) bool { return w.key == key })
+	if pos < 0 {
+		if len(a.line) == 0 && room > 0 {
+			a.sent = l.push(a.sent, now)
+			return 0
 		}
-		if free := l.nextFree(a.sent, now); free.After(now) {
-			return free.Sub(now) // came back late; the window is full of other sends
-		}
-		delete(a.pending, key)
+		a.line = append(a.line, waiter{key: key})
+		pos = len(a.line) - 1
+	}
+	if pos < room {
+		a.line = slices.Delete(a.line, pos, pos+1)
 		a.sent = l.push(a.sent, now)
 		return 0
 	}
-	slot := l.nextFree(a.slots, now)
-	if free := l.nextFree(a.sent, now); free.After(slot) {
-		slot = free
-	}
-	a.slots = l.push(a.slots, slot)
-	if slot.After(now) {
-		a.pending[key] = slot
-		return slot.Sub(now)
-	}
-	a.sent = l.push(a.sent, now)
-	return 0
+	at := l.turn(a.sent, now, room, pos)
+	wait = at.Sub(now)
+	a.line[pos].due, a.line[pos].grace = at, max(minWaiterGrace, wait)
+	return wait
 }
 
-// nextFree is the first time at or after now when log (the last perSecond
-// times) leaves room for one more within a one-second window.
-func (l *RateLimiter) nextFree(log []time.Time, now time.Time) time.Time {
-	if len(log) < l.perSecond {
-		return now
+// room is how many more sends the window ending now allows.
+func (l *RateLimiter) room(sent []time.Time, now time.Time) int {
+	n := 0
+	for _, t := range sent {
+		if t.Add(time.Second).After(now) {
+			n++
+		}
 	}
-	if free := log[0].Add(time.Second); free.After(now) {
-		return free
+	return l.perSecond - n
+}
+
+// turn is when the caller at pos in line (pos >= room) may send, if those ahead
+// send at their turns: the window's sends and the room left now repeat each
+// second, one per place in line.
+func (l *RateLimiter) turn(sent []time.Time, now time.Time, room, pos int) time.Time {
+	in := sent[len(sent)-(l.perSecond-room):] // the sends still in the window
+	m := len(in) + pos
+	base := now
+	if i := m % l.perSecond; i < len(in) {
+		base = in[i]
 	}
-	return now
+	return base.Add(time.Duration(m/l.perSecond) * time.Second)
 }
 
 // push appends t, keeping the last perSecond entries.
@@ -121,21 +140,20 @@ func (l *RateLimiter) push(log []time.Time, t time.Time) []time.Time {
 	return log
 }
 
-// sweep, at most once a minute, drops reservations older than reservationTTL
-// and forgets accounts with none left that have been idle past their window,
-// so state does not grow with every account or job ever seen.
+// expire drops waiters that stopped coming back.
+func (a *acctLimit) expire(now time.Time) {
+	a.line = slices.DeleteFunc(a.line, func(w waiter) bool { return now.After(w.due.Add(w.grace)) })
+}
+
+// sweep, at most once a minute, forgets accounts with nobody in line that have
+// been idle past their window, so state does not grow with every account seen.
 func (l *RateLimiter) sweep(now time.Time) {
 	if now.Sub(l.lastSweep) < time.Minute {
 		return
 	}
 	l.lastSweep = now
 	for id, a := range l.accts {
-		for k, slot := range a.pending {
-			if now.Sub(slot) > reservationTTL {
-				delete(a.pending, k)
-			}
-		}
-		if len(a.pending) == 0 && now.Sub(a.last) > time.Second && (len(a.slots) == 0 || now.Sub(a.slots[len(a.slots)-1]) > time.Second) {
+		if a.expire(now); len(a.line) == 0 && now.Sub(a.last) > time.Second {
 			delete(l.accts, id)
 		}
 	}
@@ -210,9 +228,9 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 	if p.ConversationRef == "" || p.Text == "" {
 		return errors.New("message.out without conversation_ref or text")
 	}
-	// Over the account's budget: run again at the slot reserved for this event,
-	// without counting an attempt or holding up other accounts' sends.
-	if wait := o.limiter.Reserve(ev.ChannelAccountID, ev.EventID.String()); wait > 0 {
+	// Over the account's budget: run again at this job's turn in the account's
+	// line, without counting an attempt or holding up other accounts' sends.
+	if wait := o.limiter.Reserve(ev.ChannelAccountID, strconv.FormatInt(j.ID, 10)); wait > 0 {
 		return queue.Snooze(wait)
 	}
 	line, err := json.Marshal(SinkRecord{
