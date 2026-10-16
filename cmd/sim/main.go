@@ -20,6 +20,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "ack-smoke" {
+		if err := ackSmoke(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "sim ack-smoke:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	fmt.Fprintln(os.Stderr, "sim: not implemented — lands in T11")
 	os.Exit(1)
 }

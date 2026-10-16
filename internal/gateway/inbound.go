@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
@@ -26,8 +27,8 @@ import (
 
 // Job kinds are the §7.1 event types the gateway enqueues and consumes.
 const (
-	KindMessageIn  = "message.in"
-	KindMessageOut = "message.out"
+	KindMessageIn  = events.TypeMessageIn
+	KindMessageOut = events.TypeMessageOut
 )
 
 // SignatureHeader carries the webhook signature, "sha256=<hex HMAC-SHA256 of the
@@ -48,25 +49,6 @@ type MockWebhook struct {
 	MessageID string  `json:"message_id"` // unique within the account
 	Text      string  `json:"text"`
 	MediaRef  *string `json:"media_ref"`
-}
-
-// event is the §7.1 internal message event (v1, frozen). T5 moves the type and
-// its codec to internal/events; the wire format is the contract.
-type event struct {
-	EventID          uuid.UUID       `json:"event_id"`
-	SchemaVersion    int             `json:"schema_version"`
-	Type             string          `json:"type"`
-	TenantID         uuid.UUID       `json:"tenant_id"`
-	ChannelAccountID uuid.UUID       `json:"channel_account_id"`
-	DedupeKey        string          `json:"dedupe_key"`
-	ReceivedAt       time.Time       `json:"received_at"`
-	Payload          json.RawMessage `json:"payload"`
-}
-
-type messageInPayload struct {
-	ConversationRef string  `json:"conversation_ref"`
-	Text            string  `json:"text"`
-	MediaRef        *string `json:"media_ref"`
 }
 
 // SecretLookup returns the secret a channel account's secret_ref names.
@@ -173,21 +155,12 @@ func (in *Inbound) serveMock(r *http.Request) (status int, outcome string) {
 		return http.StatusBadRequest, OutcomeBadRequest
 	}
 
-	payload, err := json.Marshal(messageInPayload{ConversationRef: "psid:" + msg.SenderID, Text: msg.Text, MediaRef: msg.MediaRef})
+	ev, err := events.New(KindMessageIn, tenant, acct, events.MessageInKey("mock", acct, msg.MessageID), in.now(),
+		events.MessageIn{ConversationRef: "psid:" + msg.SenderID, Text: msg.Text, MediaRef: msg.MediaRef})
 	if err != nil {
 		return http.StatusInternalServerError, OutcomeError
 	}
-	ev := event{
-		EventID:          uuid.New(),
-		SchemaVersion:    1,
-		Type:             KindMessageIn,
-		TenantID:         tenant,
-		ChannelAccountID: acct,
-		DedupeKey:        fmt.Sprintf("mock:%s:msg:%s", acct, msg.MessageID),
-		ReceivedAt:       in.now().UTC(),
-		Payload:          payload,
-	}
-	raw, err := json.Marshal(ev)
+	raw, err := events.Encode(ev)
 	if err != nil {
 		return http.StatusInternalServerError, OutcomeError
 	}

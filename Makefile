@@ -11,7 +11,7 @@ define stub
 	@echo "$@: not implemented — lands in $(1)" >&2; exit 1
 endef
 
-.PHONY: help up down migrate seed sqlc test run-gateway run-core simulate burst smoke-live
+.PHONY: help up down migrate seed sqlc test run-gateway run-core ack-smoke simulate burst smoke-live
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -40,6 +40,9 @@ run-gateway: ## run the channel gateway
 
 run-core: ## run the core (workers + agent runtime + orchestrator)
 	go run ./cmd/core
+
+ack-smoke: ## CP1: 300 req/s signed webhooks against a running gateway → artifacts/cp1_ack.json (ACK p99 < 500ms)
+	go run ./cmd/sim ack-smoke
 
 simulate: ## 300-customer flash-sale simulation → artifacts/report.json
 	$(call stub,T11)
