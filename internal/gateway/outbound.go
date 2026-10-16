@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
 )
 
@@ -179,11 +179,6 @@ type SinkRecord struct {
 	SentAt           time.Time `json:"sent_at"`
 }
 
-type messageOutPayload struct {
-	ConversationRef string `json:"conversation_ref"`
-	Text            string `json:"text"`
-}
-
 // Outbound sends message.out events to the mock channel — a JSON-lines sink —
 // throttled per channel account. Delivery is at-least-once: the send happens
 // before the job's completion commits, so a crash or a failed commit in between
@@ -205,19 +200,16 @@ func NewOutbound(sink io.Writer, limiter *RateLimiter, clock Clock) *Outbound {
 
 // Handle is the queue.Handler for message.out jobs.
 func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
-	var ev event
-	if err := json.Unmarshal(j.Payload, &ev); err != nil {
-		return fmt.Errorf("decode message.out: %w", err)
+	ev, err := events.Decode(j.Payload)
+	if err != nil {
+		return err
 	}
-	if ev.SchemaVersion != 1 || ev.Type != KindMessageOut {
-		return fmt.Errorf("unsupported event %q v%d", ev.Type, ev.SchemaVersion)
+	p, err := ev.MessageOut() // also rejects any other event type
+	if err != nil {
+		return err
 	}
 	if ev.TenantID != j.TenantID {
 		return fmt.Errorf("event tenant %s does not match job tenant %s", ev.TenantID, j.TenantID)
-	}
-	var p messageOutPayload
-	if err := json.Unmarshal(ev.Payload, &p); err != nil {
-		return fmt.Errorf("decode message.out payload: %w", err)
 	}
 	// Send only through an account of the job's own tenant (tx is scoped to it).
 	var ok bool
@@ -226,9 +218,6 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 	}
 	if !ok {
 		return fmt.Errorf("channel account %s is not the tenant's", ev.ChannelAccountID)
-	}
-	if p.ConversationRef == "" || p.Text == "" {
-		return errors.New("message.out without conversation_ref or text")
 	}
 	// Over the account's budget: run again at this job's turn in the account's
 	// line, without counting an attempt or holding up other accounts' sends.
