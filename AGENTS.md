@@ -20,11 +20,11 @@
 
 ## How work is dispatched
 
-1. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8 (Sprint 1: T1 → T2 → T3 → T4 → T5 → T6 → T15 → T7 → T8 → T9 → T16 → T17 → T18 → T14; Sprint 2 in §8b). **One task = one PR**, on a branch `t<id>-<slug>`, squash-merged into one commit on `main`. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card; the PR body says `Closes #<issue>`).
+1. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8 (Sprint 1: T1 → T2 → T3 → T4 → T5 → T6 → T15 → T7 → T8 → T9 → T16 → T17 → T18 → T14; Sprint 2 in §8b). **One task = one PR**, on a branch `t<id>-<slug>`, squash-merged into one commit on `main`. Single writer, sequential (BUILD-PLAN §4.7): the next task starts only after the previous task's PR is merged. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card; the PR body says `Closes #<issue>`).
 2. **Do not start tasks out of order** or combine tasks.
 3. Before coding: re-read the task card, §4 ground rules, and §7 frozen interfaces.
-4. Done = the task's acceptance test(s) pass + `make test` green + a PR note (changed / tested / what to review / open questions).
-5. **Every change ships as a pull request** (human instruction, 2026-10-15): open the PR → audit it (code review + tests + CI) → fix findings on the branch → re-audit → when an audit round is clean, squash-merge with a comment summarising the audit rounds. Never commit straight to `main`. Details in *Audited PR workflow* below.
+4. Done = the task's acceptance test(s) pass + `make test` green + a PR body per the template in *Audited PR workflow*.
+5. **Every change ships as a pull request** (human instruction, 2026-10-15): open the PR → audit it (code review + tests + CI) → fix findings on the branch → re-audit → when a round meets the merge criterion below, squash-merge with a comment summarising the audit rounds. Never commit straight to `main`. Details in *Audited PR workflow* below.
 
 ## Hard rules (do not violate)
 
@@ -43,12 +43,15 @@
 - **PR body:** Changed · Spec touched (or "none") · Frozen interfaces touched (or "none") · New dependencies · Tested (raw evidence) · Audit rounds (one line per round, appended as rounds happen) · Review focus · Questions / decisions taken.
 - **Each audit round:** post the dispositions as a PR comment (fixed / accepted / follow-up, with the commit). Fix on the branch as one commit per round (`T<id>: review round N — …`).
 - **Merge criterion:** merge when a round has **no finding that threatens correctness** — exactly-once, tenant isolation, data loss, oversell, a broken documented guarantee or frozen interface. Cleanup, throughput and nice-to-haves go to issues labelled `follow-up` (added to the project board); fixes made after a clean round get a short confirmation round.
+- **Human gate:** a PR that changes a frozen interface (BUILD-PLAN §7, §6 tables/columns, the A3-4 definer functions) or the spec, or that adds or changes what BUILD-PLAN §10 has the human review in full (migrations, `order_commit` SQL, queue locking, RLS policies, the state-machine table, the event schema), waits for the human's explicit go before merging, even after a clean round. Record the approval in the merge comment.
+- **Squash message:** merge with `gh pr merge --squash --subject "<subject> (#<pr>)" --body ""` — never GitHub's default body, which lists every branch commit and can add `Co-authored-by` lines.
+- **Spec-only / repo-docs PRs:** branch `docs-<slug>`, title and round commits `docs: …` (`docs: … review round N — …`).
 - **CI on every pushed round** (`gh run list` / `gh run watch`), not just local `make test`: CI also checks sqlc drift, which local runs can miss.
 - **Guards get mutation checks:** break each new guard on purpose and confirm a test fails. A mutant must **compile** — a build error reports no failing test and looks like a survivor (or a kill) by accident.
 - **No tool branding:** commit messages, PR bodies and comments carry no "Generated with …" footers or `Co-Authored-By` trailers (human instruction, 2026-10-16).
 - **Board:** move the task issue and PR through Todo → In review → Done and record "Audit rounds" on merge.
 
-## Commands (exist after T1)
+## Commands
 
 ```
 make up          # start postgres + redis (docker compose)
@@ -58,16 +61,16 @@ make sqlc        # regenerate internal/store/db (committed; CI checks drift)
 make test        # all tests — must be green before any commit
 make down        # stop postgres + redis
 make run-gateway # channel gateway (needs DATABASE_URL, HMAC_MOCK_SECRET)
-make run-core    # core (workers + agent runtime + orchestrator; grows from T6)
+make run-core    # core (workers + agent runtime + orchestrator) (T6; until then only `make migrate` uses the core binary)
 make ack-smoke   # CP1: 300 req/s signed webhooks against a running gateway, no core → artifacts/cp1_ack.json
 make simulate    # 300-customer flash-sale simulation → artifacts/report.json (Sprint 2, T11)
 make burst       # stock-race test (must pass: exactly 20 of 100 commits) (T8)
 make smoke-live  # OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY) (Sprint 2, T13)
-make demo        # (T14) gateway + core (core serves the console / test inbox); DeepSeek if DEEPSEEK_API_KEY set and LLM_PROVIDER unset
+make demo        # (T14) gateway + core (core serves the console / test inbox); DeepSeek when DEEPSEEK_API_KEY is set and LLM_PROVIDER is empty (T14 empties it in .env.example — clear it in an older .env)
 make demo-check  # (T14) scripted demo walk-through, fake provider (CI)
 ```
 
-Targets marked with a task id print "not implemented — lands in T<n>" and exit 1 until that task lands.
+A target tagged with a task id is a stub until that task lands: it prints "not implemented — lands in T<n>" and exits non-zero — never use it as evidence before then. T11 and T13 are Sprint 2.
 
 ## Evidence bar
 
