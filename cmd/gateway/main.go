@@ -2,11 +2,133 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/gateway"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
 )
 
 func main() {
-	fmt.Fprintln(os.Stderr, "gateway: not implemented — lands in T4")
-	os.Exit(1)
+	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if err := run(log); err != nil {
+		log.Error("gateway: exiting", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return errors.New("DATABASE_URL is not set")
+	}
+	port := envOr("GATEWAY_PORT", "8081")
+	rate, err := strconv.Atoi(envOr("OUTBOUND_RATE_PER_SEC", "10"))
+	if err != nil || rate < 1 {
+		return fmt.Errorf("OUTBOUND_RATE_PER_SEC must be a positive integer")
+	}
+	sinkPath := envOr("MOCK_SINK_PATH", "artifacts/mock_sink.jsonl")
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.NewPool(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	if err := os.MkdirAll(filepath.Dir(sinkPath), 0o755); err != nil {
+		return err
+	}
+	sink, err := os.OpenFile(sinkPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer sink.Close()
+
+	reg := obs.NewRegistry()
+	in := gateway.NewInbound(pool, gateway.EnvSecrets, reg, log)
+	mux := http.NewServeMux()
+	mux.Handle("/webhooks/mock", in.MockHandler())
+	mux.Handle("GET /metrics", reg.Handler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if err := pool.Ping(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{
+		Addr:              net.JoinHostPort("", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	host, _ := os.Hostname()
+	consumer, err := queue.NewConsumer(pool, queue.Config{
+		Worker: fmt.Sprintf("gateway-%s-%d", host, os.Getpid()),
+		Logger: log,
+	})
+	if err != nil {
+		return err
+	}
+	out := gateway.NewOutbound(sink, gateway.NewRateLimiter(rate, gateway.RealClock), gateway.RealClock)
+
+	// waitHandlers lets outbound handlers abandoned at shutdown finish and record
+	// their outcome before the deferred pool.Close (T3 shutdown contract).
+	waitHandlers := func() {
+		waitCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := consumer.Wait(waitCtx); err != nil {
+			log.Warn("gateway: outbound handlers still running at exit", "err", err)
+		}
+	}
+	consumed := make(chan error, 1)
+	go func() { consumed <- consumer.Consume(ctx, gateway.KindMessageOut, out.Handle) }()
+	served := make(chan error, 1)
+	go func() {
+		log.Info("gateway: listening", "addr", srv.Addr, "outbound_rate_per_sec", rate, "sink", sinkPath)
+		served <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-served:
+		stop()
+		<-consumed
+		waitHandlers()
+		return err
+	case <-ctx.Done():
+	}
+	log.Info("gateway: shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srvErr := srv.Shutdown(shutdownCtx)
+	<-consumed
+	waitHandlers()
+	return srvErr
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }

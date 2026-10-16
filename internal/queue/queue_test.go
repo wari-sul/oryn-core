@@ -627,6 +627,9 @@ func TestSupersededTokenIsFenced(t *testing.T) {
 			if n, err := q.ReleaseJobs(e.ctx, db.ReleaseJobsParams{TenantID: tenantA, Ids: []int64{id}, Tokens: []uuid.UUID{old}}); err != nil || n != 0 {
 				t.Errorf("stale token released the job: n=%d err=%v", n, err)
 			}
+			if n, err := q.SnoozeJob(e.ctx, db.SnoozeJobParams{Delay: pgtype.Interval{Microseconds: 1e6, Valid: true}, TenantID: tenantA, ID: id, ClaimToken: stale}); err != nil || n != 0 {
+				t.Errorf("stale token snoozed the job: n=%d err=%v", n, err)
+			}
 			return nil
 		})
 		if err != nil {
@@ -1314,6 +1317,57 @@ func TestShutdownAbandonedThenOverdueCountsAsAbandoned(t *testing.T) {
 		defer wcancel()
 		if err := c.Wait(wctx); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// Snooze requeues without counting a failure: the handler's writes are rolled
+// back, the attempt is refunded and the job is due again after the delay — so a
+// job can snooze past MaxAttempts and still run.
+func TestSnoozeRequeuesWithoutCountingAttempts(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "snooze", "", time.Time{})
+		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 2})
+		var calls atomic.Int32
+		h := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			if calls.Add(1) <= 3 {
+				if _, err := tx.Exec(ctx, `UPDATE jobs SET payload = '{"written":true}' WHERE tenant_id = $1 AND id = $2`, j.TenantID, j.ID); err != nil {
+					return err
+				}
+				return queue.Snooze(time.Millisecond)
+			}
+			return nil
+		}
+		for range 3 {
+			if n, err := c.RunOnce(e.ctx, "snooze", h); err != nil || n != 1 {
+				t.Fatalf("RunOnce = %d, %v", n, err)
+			}
+			if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 0 || r.lockedBy != nil {
+				t.Fatalf("snoozed job: %+v, want queued, 0 attempts, unlocked", r)
+			}
+			if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND id = $2 AND payload ? 'written'`, tenantA, id); n != 0 {
+				t.Fatal("snoozed handler's writes were kept")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if n, err := c.RunOnce(e.ctx, "snooze", h); err != nil || n != 1 {
+			t.Fatalf("RunOnce = %d, %v", n, err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.attempts != 1 {
+			t.Fatalf("job: %+v, want done after 1 counted attempt", r)
+		}
+
+		// The delay is honoured.
+		id, _ = enqueue(t, e, tenantA, "snooze-long", "", time.Time{})
+		long := func(context.Context, pgx.Tx, queue.Job) error { return queue.Snooze(time.Hour) }
+		if n, _ := c.RunOnce(e.ctx, "snooze-long", long); n != 1 {
+			t.Fatal("first claim")
+		}
+		if n, _ := c.RunOnce(e.ctx, "snooze-long", long); n != 0 {
+			t.Fatal("job claimed again inside its snooze")
+		}
+		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND id = $2 AND run_at > now() + interval '50 minutes'`, tenantA, id); n != 1 {
+			t.Fatal("snooze delay not applied")
 		}
 	})
 }
