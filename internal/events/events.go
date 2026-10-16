@@ -176,7 +176,7 @@ func validKey(typ string, channelAccount uuid.UUID, key string) bool {
 	case TypeMessageIn:
 		channel, rest, ok := strings.Cut(key, ":")
 		id, ok2 := strings.CutPrefix(rest, channelAccount.String()+":msg:")
-		return ok && ok2 && validChannel(channel) && id != ""
+		return ok && ok2 && validName(channel) && id != ""
 	case TypeMessageOut:
 		return uuidSuffix(key, "out:")
 	case TypeStaffAction:
@@ -184,7 +184,7 @@ func validKey(typ string, channelAccount uuid.UUID, key string) bool {
 	case TypeDeliveryUpdate:
 		rest, ok := strings.CutPrefix(key, "delivery:")
 		order, state, ok2 := strings.Cut(rest, ":")
-		return ok && ok2 && canonicalUUID(order) && state != ""
+		return ok && ok2 && canonicalUUID(order) && validName(state)
 	}
 	return false
 }
@@ -202,13 +202,14 @@ func canonicalUUID(s string) bool {
 	return err == nil && u.String() == s
 }
 
-// validChannel: a lowercase channel name ("mock", "messenger"), one spelling.
-func validChannel(c string) bool {
+// validName: a channel or state name in its one spelling — lowercase letters,
+// digits and '_' ("mock", "messenger", "whatsapp_cloud", "shipped").
+func validName(c string) bool {
 	if c == "" {
 		return false
 	}
 	for _, r := range c {
-		if r < 'a' || r > 'z' {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
 			return false
 		}
 	}

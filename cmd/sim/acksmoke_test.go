@@ -73,9 +73,12 @@ func TestPercentile(t *testing.T) {
 	}
 }
 
-func TestAckSmokeRejectsTooFewRequests(t *testing.T) {
+func TestAckSmokeRejectsRequestCountOutOfRange(t *testing.T) {
 	t.Setenv("HMAC_MOCK_SECRET", "x")
-	if err := ackSmoke([]string{"-rate", "2", "-duration", "500ms", "-url", "http://127.0.0.1:1"}); err == nil || !strings.Contains(err.Error(), "at least 2") {
-		t.Fatalf("err = %v, want the at-least-2 refusal", err)
+	for _, args := range [][]string{{"-rate", "2", "-duration", "500ms"}, {"-rate", "10000", "-duration", "101s"}} {
+		err := ackSmoke(append(args, "-url", "http://127.0.0.1:1"))
+		if err == nil || !strings.Contains(err.Error(), "2 to 1,000,000 requests") {
+			t.Fatalf("%v: err = %v, want the request-count refusal", args, err)
+		}
 	}
 }

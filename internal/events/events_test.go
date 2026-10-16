@@ -244,17 +244,25 @@ func TestDedupeKeyValidation(t *testing.T) {
 		{"staff.action unhyphenated uuid", events.TypeStaffAction, uuid.Nil, "staff:" + strings.ReplaceAll(id.String(), "-", ""), staff},
 		{"delivery.update bad order id", events.TypeDeliveryUpdate, uuid.Nil, "delivery:x:shipped", deliv},
 		{"delivery.update empty state", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, ""), deliv},
+		{"delivery.update state spelled differently", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, "Shipped"), deliv},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := events.New(tc.typ, tenant, tc.acct, tc.key, at, tc.p)
 			if err == nil || !strings.Contains(err.Error(), "dedupe_key") {
 				t.Fatalf("key %q: err = %v, want a dedupe_key format error", tc.key, err)
 			}
+			// A consumer refuses it too: the same event decoded from a job payload.
+			raw, _ := json.Marshal(tc.p)
+			wire, _ := json.Marshal(events.Event{EventID: uuid.New(), SchemaVersion: 1, Type: tc.typ, TenantID: tenant,
+				ChannelAccountID: tc.acct, DedupeKey: tc.key, ReceivedAt: at, Payload: raw})
+			if _, err := events.Decode(wire); err == nil || !strings.Contains(err.Error(), "dedupe_key") {
+				t.Fatalf("Decode of key %q: err = %v, want a dedupe_key format error", tc.key, err)
+			}
 		})
 	}
 	// The builders' own keys are accepted.
 	for typ, key := range map[string]string{
-		events.TypeMessageIn:      events.MessageInKey("messenger", acct, "mid.$x"),
+		events.TypeMessageIn:      events.MessageInKey("whatsapp_cloud", acct, "mid.$x"),
 		events.TypeMessageOut:     events.MessageOutKey(id),
 		events.TypeStaffAction:    events.StaffActionKey(id),
 		events.TypeDeliveryUpdate: events.DeliveryUpdateKey(id, "shipped"),

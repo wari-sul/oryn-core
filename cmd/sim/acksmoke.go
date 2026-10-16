@@ -74,8 +74,8 @@ func ackSmoke(args []string) error {
 		return errors.New("rate must be 1–10000 and duration positive")
 	}
 	n := int(float64(*rate) * dur.Seconds())
-	if n < 2 {
-		return errors.New("rate × duration must give at least 2 requests")
+	if n < 2 || n > 1_000_000 {
+		return errors.New("rate × duration must give 2 to 1,000,000 requests")
 	}
 	secret := os.Getenv("HMAC_MOCK_SECRET")
 	if secret == "" {
@@ -144,7 +144,7 @@ func ackSmoke(args []string) error {
 	// scheduled): n starts span n-1 intervals.
 	first, last := slices.MinFunc(starts, time.Time.Compare), slices.MaxFunc(starts, time.Time.Compare)
 	window := last.Sub(first).Seconds()
-	achieved := math.Inf(1)
+	achieved := 0.0 // no measurable window: the rate is unproven, so the gate fails
 	if window > 0 {
 		achieved = float64(n-1) / window
 	}
@@ -172,7 +172,10 @@ func ackSmoke(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(rep, "", "  ")
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode report: %w", err)
+	}
 	if err := os.WriteFile(*out, append(b, '\n'), 0o644); err != nil {
 		return err
 	}
