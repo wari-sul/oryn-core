@@ -245,6 +245,8 @@ func TestDedupeKeyValidation(t *testing.T) {
 		{"delivery.update bad order id", events.TypeDeliveryUpdate, uuid.Nil, "delivery:x:shipped", deliv},
 		{"delivery.update empty state", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, ""), deliv},
 		{"delivery.update state spelled differently", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, "Shipped"), deliv},
+		{"delivery.update state not a fulfillment state", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, "deliverd"), deliv},
+		{"message.in channel not starting with a letter", events.TypeMessageIn, acct, events.MessageInKey("_mock", acct, "m-1"), in},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := events.New(tc.typ, tenant, tc.acct, tc.key, at, tc.p)

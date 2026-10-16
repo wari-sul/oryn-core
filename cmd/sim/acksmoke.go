@@ -44,7 +44,8 @@ type ackSmokeReport struct {
 	ClientP50Ms  float64        `json:"client_p50_ms"`
 	ClientP99Ms  float64        `json:"client_p99_ms"`
 	ServerCount  float64        `json:"server_count"`
-	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99
+	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99; -1 = beyond the largest bucket
+	ServerP99Inf bool           `json:"server_p99_beyond_buckets,omitempty"`
 	GateMs       float64        `json:"gate_ms"`
 	Pass         bool           `json:"pass"`
 	JobsRemoved  int64          `json:"jobs_removed"`
@@ -152,17 +153,18 @@ func ackSmoke(args []string) error {
 		Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: n, Statuses: map[string]int{},
 		SendSeconds: window, AchievedRate: achieved, Note: smokeNote,
 		ClientP50Ms: ms(percentile(lat, 0.50)), ClientP99Ms: ms(percentile(lat, 0.99)),
-		ServerCount: delta.count, ServerP99Ms: delta.quantile(0.99) * 1000, GateMs: ms(*gate),
+		ServerCount: delta.count, GateMs: ms(*gate),
 	}
 	for _, c := range codes {
 		rep.Statuses[strconv.Itoa(c)]++
 	}
+	rep.ServerP99Ms, rep.ServerP99Inf = serverP99(delta)
 	// Gate (§3.3 "< 500 ms"): the server histogram only bounds p99 by its bucket's
 	// inclusive upper edge, so that edge must be within the gate, and the exact
 	// client-side p99 (which includes the network) must be below it. The load
 	// must also really have been offered.
 	rep.Pass = rep.Statuses["200"] == n && delta.count >= float64(n) &&
-		rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
+		!rep.ServerP99Inf && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
 	cleaned = true
 	rep.JobsRemoved, err = removeSmokeJobs(*account, run)
 	if err != nil {
@@ -216,6 +218,17 @@ func removeSmokeJobs(account, run string) (int64, error) {
 		return err
 	})
 	return n, err
+}
+
+// serverP99 is the p99 bucket bound in ms, or (-1, true) when p99 lies beyond
+// the largest bucket: JSON has no +Inf, and a run that misses the gate must
+// still leave its report.
+func serverP99(h histogram) (ms float64, beyond bool) {
+	q := h.quantile(0.99)
+	if math.IsInf(q, 1) {
+		return -1, true
+	}
+	return q * 1000, false
 }
 
 // histogram is a scraped cumulative Prometheus histogram.

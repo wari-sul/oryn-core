@@ -184,7 +184,7 @@ func validKey(typ string, channelAccount uuid.UUID, key string) bool {
 	case TypeDeliveryUpdate:
 		rest, ok := strings.CutPrefix(key, "delivery:")
 		order, state, ok2 := strings.Cut(rest, ":")
-		return ok && ok2 && canonicalUUID(order) && validName(state)
+		return ok && ok2 && canonicalUUID(order) && fulfillmentStates[state]
 	}
 	return false
 }
@@ -202,10 +202,17 @@ func canonicalUUID(s string) bool {
 	return err == nil && u.String() == s
 }
 
-// validName: a channel or state name in its one spelling — lowercase letters,
-// digits and '_' ("mock", "messenger", "whatsapp_cloud", "shipped").
+// fulfillmentStates are orders.fulfillment_state's CHECK values (0001,
+// CONCEPT §4.3): a delivery.update key names one of them, in that spelling.
+var fulfillmentStates = map[string]bool{
+	"processing": true, "approved": true, "packaging": true, "shipped": true,
+	"delivered": true, "cancelled": true, "returned": true, "failed": true,
+}
+
+// validName: a channel name in its one spelling — a lowercase letter, then
+// lowercase letters, digits and '_' ("mock", "messenger", "whatsapp_cloud").
 func validName(c string) bool {
-	if c == "" {
+	if c == "" || c[0] < 'a' || c[0] > 'z' {
 		return false
 	}
 	for _, r := range c {

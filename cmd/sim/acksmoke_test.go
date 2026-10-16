@@ -54,6 +54,16 @@ func TestHistogramDeltaQuantile(t *testing.T) {
 	}
 }
 
+func TestServerP99BeyondBuckets(t *testing.T) {
+	before := histo(t, "0", "0", "0", "0")
+	if ms, beyond := serverP99(histo(t, "90", "95", "98", "100").minus(before)); !beyond || ms != -1 {
+		t.Fatalf("p99 in the overflow bucket = (%v, %v), want (-1, true)", ms, beyond)
+	}
+	if ms, beyond := serverP99(histo(t, "99", "100", "100", "100").minus(before)); beyond || ms != 5 {
+		t.Fatalf("p99 = (%v, %v), want (5, false)", ms, beyond)
+	}
+}
+
 func TestParseHistogramRejectsMissing(t *testing.T) {
 	if _, err := parseHistogram(strings.NewReader("other_metric 1\n"), ackHistogram); err == nil {
 		t.Fatal("parsed a histogram that is not there")
