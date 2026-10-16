@@ -29,7 +29,7 @@
 ## Hard rules (do not violate)
 
 - **`docs/` changes only through an audited PR** (see dispatch step 5). A PR that touches the spec must say so in its body; a PR that changes a frozen interface must name each change under "Frozen interfaces touched". Audit records (`docs/AUDIT.md` findings, executed briefs such as `R1-BRIEF.md`) are never reworded — append, don't edit.
-- **Frozen interfaces** (`BUILD-PLAN.md` §4.1 and §7): event schema (§7.1), tool JSON contracts (§7.2), state-machine names (§7.3), agent config v1 (§7.4, from T15), and table/column names of the tenant-scoped tables (§6) — changes require human approval.
+- **Frozen interfaces** (`BUILD-PLAN.md` §4 rule 1 and §7): event schema (§7.1), tool JSON contracts (§7.2), state-machine names (§7.3), agent config v1 (§7.4, from T15), and table/column names of the tenant-scoped tables (§6) — changes require human approval.
 - **Non-goals** (`BUILD-PLAN.md` §2): no UI beyond the test console (T17/T18), no real channel integration before T19 (Sprint 2), no auth beyond a static token (and the console session derived from it, T17), no credits/billing, no ASR — do not build them.
 - **Dumb pipes:** the gateway contains no domain logic and no LLM calls.
 - **The state machine owns commerce state;** the LLM never decides order state; stock/price/order facts may come only from tool results.
@@ -61,7 +61,7 @@ make sqlc        # regenerate internal/store/db (committed; CI checks drift)
 make test        # all tests — must be green before any commit
 make down        # stop postgres + redis
 make run-gateway # channel gateway (needs DATABASE_URL, HMAC_MOCK_SECRET)
-make run-core    # core (workers + agent runtime + orchestrator) (T6 — before it, the core binary only runs `make migrate`)
+make run-core    # core (workers + agent runtime + orchestrator) (T6 — before it, the core binary only serves `make migrate`)
 make ack-smoke   # CP1: 300 req/s signed webhooks against a running gateway, no core → artifacts/cp1_ack.json
 make simulate    # 300-customer flash-sale simulation → artifacts/report.json (Sprint 2, T11)
 make burst       # stock-race test (must pass: exactly 20 of 100 commits) (T8)

@@ -30,7 +30,7 @@ make down              # stop the services (data persists in the pgdata volume)
 
 **Database access model:** app code and tests run as the `orphis_app` role (RLS enforced, set on every pool connection); `make migrate` and `make seed` are admin ops that use the DSN owner directly. Every tenant query goes through `store.WithTenant`.
 
-`make help` lists every target. Until its task lands, a target (or the binary it runs) exits 1 with "not implemented — lands in T<n>"; the column below says which task. T11 and T13 are Sprint 2:
+`make help` lists every target. Until its task lands, a target (or the binary it runs) exits 1 with "not implemented — lands in T<n>"; the column below says which task (the status line above says which have landed). T11 and T13 are Sprint 2:
 
 | Target | What it does | Lands in |
 |---|---|---|
