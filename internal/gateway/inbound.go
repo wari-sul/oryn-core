@@ -160,7 +160,7 @@ func (in *Inbound) serveMock(r *http.Request) (status int, outcome string) {
 	if err != nil {
 		return http.StatusInternalServerError, OutcomeError
 	}
-	raw, err := events.Encode(ev)
+	raw, err := json.Marshal(ev) // New has validated it
 	if err != nil {
 		return http.StatusInternalServerError, OutcomeError
 	}

@@ -36,16 +36,22 @@ type ackSmokeReport struct {
 	Rate         int            `json:"rate_per_sec"`
 	Duration     string         `json:"duration"`
 	Sent         int            `json:"sent"`
+	SendSeconds  float64        `json:"send_seconds"`  // first send to last send
+	AchievedRate float64        `json:"achieved_rate"` // sent / send_seconds; must reach 95% of rate
 	Statuses     map[string]int `json:"statuses"`
 	ClientP50Ms  float64        `json:"client_p50_ms"`
 	ClientP99Ms  float64        `json:"client_p99_ms"`
 	ServerCount  float64        `json:"server_count"`
-	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound of the bucket holding p99
+	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99
 	GateMs       float64        `json:"gate_ms"`
 	Pass         bool           `json:"pass"`
 	JobsRemoved  int64          `json:"jobs_removed"`
 	CleanupError string         `json:"cleanup_error,omitempty"`
+	Note         string         `json:"note"`
 }
+
+// smokeNote is printed with every report: the cleanup removes job rows only.
+const smokeNote = "run with no core consuming message.in: jobs it handles during the run have effects this cleanup does not undo"
 
 // ackSmoke posts signed mock webhooks at a fixed rate (open loop: a slow
 // response does not slow the sender), then measures ACK p99 from the gateway's
@@ -62,8 +68,8 @@ func ackSmoke(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *rate < 1 || *dur <= 0 {
-		return errors.New("rate and duration must be positive")
+	if *rate < 1 || *rate > 10000 || *dur <= 0 {
+		return errors.New("rate must be 1–10000 and duration positive")
 	}
 	secret := os.Getenv("HMAC_MOCK_SECRET")
 	if secret == "" {
@@ -76,13 +82,27 @@ func ackSmoke(args []string) error {
 	}
 
 	run := "cp1-" + uuid.NewString()[:8]
+	// From the first send on, the run's jobs are removed whatever happens next.
+	var removed int64
+	var cleanupErr error
+	defer func() {
+		if removed == 0 && cleanupErr == nil {
+			removed, cleanupErr = removeSmokeJobs(*account, run)
+			fmt.Fprintf(os.Stderr, "ack-smoke: removed %d smoke jobs (err: %v)\n", removed, cleanupErr)
+		}
+	}()
 	n := int(float64(*rate) * dur.Seconds())
 	lat := make([]time.Duration, n)
 	codes := make([]int, n)
 	var wg sync.WaitGroup
 	tick := time.NewTicker(time.Second / time.Duration(*rate))
+	var first, last time.Time
 	for i := range n {
 		<-tick.C
+		if i == 0 {
+			first = time.Now()
+		}
+		last = time.Now()
 		wg.Go(func() {
 			body, _ := json.Marshal(gateway.MockWebhook{
 				AccountID: *account, SenderID: fmt.Sprintf("%s-c%d", run, i%300),
@@ -110,18 +130,31 @@ func ackSmoke(args []string) error {
 		return fmt.Errorf("scrape after: %w", err)
 	}
 	delta := after.minus(before)
+	window := last.Sub(first).Seconds()
+	achieved := float64(n)
+	if window > 0 {
+		achieved = float64(n-1) / window // n sends span n-1 intervals
+	}
 	rep := ackSmokeReport{
 		Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: n, Statuses: map[string]int{},
+		SendSeconds: window, AchievedRate: achieved, Note: smokeNote,
 		ClientP50Ms: ms(percentile(lat, 0.50)), ClientP99Ms: ms(percentile(lat, 0.99)),
 		ServerCount: delta.count, ServerP99Ms: delta.quantile(0.99) * 1000, GateMs: ms(*gate),
 	}
 	for _, c := range codes {
 		rep.Statuses[strconv.Itoa(c)]++
 	}
-	rep.Pass = rep.Statuses["200"] == n && delta.count >= float64(n) && rep.ServerP99Ms < rep.GateMs
-	rep.JobsRemoved, err = removeSmokeJobs(*account, run)
-	if err != nil {
-		rep.CleanupError = err.Error()
+	// Gate (§3.3 "< 500 ms"): the server histogram only bounds p99 by its bucket's
+	// inclusive upper edge, so that edge must be within the gate, and the exact
+	// client-side p99 (which includes the network) must be below it. The load
+	// must also really have been offered.
+	rep.Pass = rep.Statuses["200"] == n && delta.count >= float64(n) &&
+		rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
+	removed, cleanupErr = removeSmokeJobs(*account, run)
+	rep.JobsRemoved = removed
+	if cleanupErr != nil {
+		rep.CleanupError = cleanupErr.Error()
+		removed = -1 // reported; don't retry in the deferred cleanup
 	}
 
 	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {

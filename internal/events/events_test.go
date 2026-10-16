@@ -41,8 +41,12 @@ func TestRoundTripAllTypes(t *testing.T) {
 			events.StaffAction{Action: events.ActionConfirm, VerificationID: verID, StaffRef: "staff:7"},
 			func(e events.Event) (any, error) { return e.StaffAction() }},
 		{events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(orderID, "shipped"),
-			events.DeliveryUpdate{OrderID: orderID, FulfillmentState: "shipped"},
-			func(e events.Event) (any, error) { return e.DeliveryUpdate() }},
+			map[string]any{"order_id": orderID.String()}, // §7.1 leaves this payload open
+			func(e events.Event) (any, error) {
+				var m map[string]any
+				err := json.Unmarshal(e.Payload, &m)
+				return m, err
+			}},
 	} {
 		t.Run(tc.typ, func(t *testing.T) {
 			ev, err := events.New(tc.typ, tenant, tc.acct, tc.key, at, tc.payload)
@@ -112,7 +116,7 @@ func TestWireFormat(t *testing.T) {
 }
 
 func TestVersionGuard(t *testing.T) {
-	good, err := events.New(events.TypeMessageIn, tenant, acct, "k", at, events.MessageIn{ConversationRef: "psid:1"})
+	good, err := events.New(events.TypeMessageIn, tenant, acct, events.MessageInKey("mock", acct, "m-1"), at, events.MessageIn{ConversationRef: "psid:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +155,7 @@ func TestVersionGuard(t *testing.T) {
 
 func TestRejectsMalformed(t *testing.T) {
 	base := func() events.Event {
-		ev, err := events.New(events.TypeMessageOut, tenant, acct, "out:x", at, events.MessageOut{ConversationRef: "psid:1", Text: "hi"})
+		ev, err := events.New(events.TypeMessageOut, tenant, acct, events.MessageOutKey(uuid.New()), at, events.MessageOut{ConversationRef: "psid:1", Text: "hi"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,9 +171,16 @@ func TestRejectsMalformed(t *testing.T) {
 		"payload of another shape": func(e *events.Event) {
 			e.Payload = json.RawMessage(`{"conversation_ref":"psid:1"}`) // message.out needs text
 		},
-		"payload not an object": func(e *events.Event) { e.Payload = json.RawMessage(`"hi"`) },
+		"payload not an object":   func(e *events.Event) { e.Payload = json.RawMessage(`"hi"`) },
+		"key of another type":     func(e *events.Event) { e.DedupeKey = events.StaffActionKey(uuid.New()) },
+		"key not a uuid":          func(e *events.Event) { e.DedupeKey = "out:x" },
+		"message.in key unscoped": func(e *events.Event) { e.Type, e.DedupeKey = events.TypeMessageIn, "m-1" },
+		"message.in key of another account": func(e *events.Event) {
+			e.Type, e.DedupeKey = events.TypeMessageIn, events.MessageInKey("mock", uuid.New(), "m-1")
+			e.Payload = json.RawMessage(`{"conversation_ref":"psid:1","text":"","media_ref":null}`)
+		},
 		"staff action unknown verb": func(e *events.Event) {
-			e.Type, e.ChannelAccountID = events.TypeStaffAction, uuid.Nil
+			e.Type, e.ChannelAccountID, e.DedupeKey = events.TypeStaffAction, uuid.Nil, events.StaffActionKey(uuid.New())
 			e.Payload = json.RawMessage(`{"action":"approve","verification_id":"` + uuid.NewString() + `","staff_ref":"s"}`)
 		},
 	} {

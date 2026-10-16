@@ -41,7 +41,7 @@ run-gateway: ## run the channel gateway
 run-core: ## run the core (workers + agent runtime + orchestrator)
 	go run ./cmd/core
 
-ack-smoke: ## CP1: 300 req/s signed webhooks against a running gateway → artifacts/cp1_ack.json (ACK p99 < 500ms)
+ack-smoke: ## CP1: 300 req/s signed webhooks against a running gateway (no core running) → artifacts/cp1_ack.json
 	go run ./cmd/sim ack-smoke
 
 simulate: ## 300-customer flash-sale simulation → artifacts/report.json

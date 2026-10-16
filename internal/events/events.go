@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,13 +62,6 @@ type StaffAction struct {
 	Action         string    `json:"action"` // ActionConfirm or ActionReject
 	VerificationID uuid.UUID `json:"verification_id"`
 	StaffRef       string    `json:"staff_ref"`
-}
-
-// DeliveryUpdate is the delivery.update payload: the order and the fulfillment
-// state it moved to (the two parts of its dedupe key).
-type DeliveryUpdate struct {
-	OrderID          uuid.UUID `json:"order_id"`
-	FulfillmentState string    `json:"fulfillment_state"`
 }
 
 // New builds a v1 event of type typ with payload p, a fresh event id and
@@ -153,6 +147,9 @@ func (ev Event) validate() error {
 	case ev.ReceivedAt.IsZero():
 		return errors.New("events: missing received_at")
 	}
+	if !validKey(ev.Type, ev.ChannelAccountID, ev.DedupeKey) {
+		return fmt.Errorf("events: %s dedupe_key %q is not in its §7.1 format", ev.Type, ev.DedupeKey)
+	}
 	var err error
 	switch ev.Type {
 	case TypeMessageIn:
@@ -162,9 +159,41 @@ func (ev Event) validate() error {
 	case TypeStaffAction:
 		_, err = ev.StaffAction()
 	case TypeDeliveryUpdate:
-		_, err = ev.DeliveryUpdate()
+		// §7.1 does not define this payload yet: only an object is required
+		// until it is specified (no typed accessor until then).
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(ev.Payload, &obj) != nil || obj == nil {
+			err = errors.New("events: delivery.update payload is not an object")
+		}
 	}
 	return err
+}
+
+// validKey checks a dedupe key against its type's §7.1 format, so a producer
+// cannot drop the account scope (A3-8) or mix up types.
+func validKey(typ string, channelAccount uuid.UUID, key string) bool {
+	switch typ {
+	case TypeMessageIn:
+		channel, rest, ok := strings.Cut(key, ":")
+		id, ok2 := strings.CutPrefix(rest, channelAccount.String()+":msg:")
+		return ok && ok2 && channel != "" && id != ""
+	case TypeMessageOut:
+		return uuidSuffix(key, "out:")
+	case TypeStaffAction:
+		return uuidSuffix(key, "staff:")
+	case TypeDeliveryUpdate:
+		rest, ok := strings.CutPrefix(key, "delivery:")
+		order, state, ok2 := strings.Cut(rest, ":")
+		_, err := uuid.Parse(order)
+		return ok && ok2 && err == nil && state != ""
+	}
+	return false
+}
+
+func uuidSuffix(key, prefix string) bool {
+	rest, ok := strings.CutPrefix(key, prefix)
+	_, err := uuid.Parse(rest)
+	return ok && err == nil
 }
 
 // MessageIn decodes a message.in payload.
@@ -202,18 +231,6 @@ func (ev Event) StaffAction() (StaffAction, error) {
 	}
 	if p.VerificationID == uuid.Nil {
 		return p, errors.New("events: staff.action without verification_id")
-	}
-	return p, nil
-}
-
-// DeliveryUpdate decodes a delivery.update payload.
-func (ev Event) DeliveryUpdate() (DeliveryUpdate, error) {
-	var p DeliveryUpdate
-	if err := ev.payload(TypeDeliveryUpdate, &p); err != nil {
-		return p, err
-	}
-	if p.OrderID == uuid.Nil || p.FulfillmentState == "" {
-		return p, errors.New("events: delivery.update without order_id or fulfillment_state")
 	}
 	return p, nil
 }
