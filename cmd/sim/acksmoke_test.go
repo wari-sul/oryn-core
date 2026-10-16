@@ -72,3 +72,10 @@ func TestPercentile(t *testing.T) {
 		t.Errorf("p50 = %s, want 50ms", p)
 	}
 }
+
+func TestAckSmokeRejectsTooFewRequests(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	if err := ackSmoke([]string{"-rate", "2", "-duration", "500ms", "-url", "http://127.0.0.1:1"}); err == nil || !strings.Contains(err.Error(), "at least 2") {
+		t.Fatalf("err = %v, want the at-least-2 refusal", err)
+	}
+}

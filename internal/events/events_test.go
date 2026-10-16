@@ -171,13 +171,10 @@ func TestRejectsMalformed(t *testing.T) {
 		"payload of another shape": func(e *events.Event) {
 			e.Payload = json.RawMessage(`{"conversation_ref":"psid:1"}`) // message.out needs text
 		},
-		"payload not an object":   func(e *events.Event) { e.Payload = json.RawMessage(`"hi"`) },
-		"key of another type":     func(e *events.Event) { e.DedupeKey = events.StaffActionKey(uuid.New()) },
-		"key not a uuid":          func(e *events.Event) { e.DedupeKey = "out:x" },
-		"message.in key unscoped": func(e *events.Event) { e.Type, e.DedupeKey = events.TypeMessageIn, "m-1" },
-		"message.in key of another account": func(e *events.Event) {
-			e.Type, e.DedupeKey = events.TypeMessageIn, events.MessageInKey("mock", uuid.New(), "m-1")
-			e.Payload = json.RawMessage(`{"conversation_ref":"psid:1","text":"","media_ref":null}`)
+		"payload not an object": func(e *events.Event) { e.Payload = json.RawMessage(`"hi"`) },
+		"delivery payload not an object": func(e *events.Event) {
+			e.Type, e.ChannelAccountID, e.DedupeKey = events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(uuid.New(), "shipped")
+			e.Payload = json.RawMessage(`[1]`)
 		},
 		"staff action unknown verb": func(e *events.Event) {
 			e.Type, e.ChannelAccountID, e.DedupeKey = events.TypeStaffAction, uuid.Nil, events.StaffActionKey(uuid.New())
@@ -219,5 +216,62 @@ func TestDedupeKeyFormats(t *testing.T) {
 	other := uuid.New()
 	if events.MessageInKey("mock", acct, "m-1") == events.MessageInKey("mock", other, "m-1") {
 		t.Fatal("message.in keys collide across accounts")
+	}
+}
+
+// Each type's key must be in its §7.1 format, in one spelling: the rejection
+// comes from the key check itself (the payloads here are valid).
+func TestDedupeKeyValidation(t *testing.T) {
+	id := uuid.New()
+	in := events.MessageIn{ConversationRef: "psid:1"}
+	out := events.MessageOut{ConversationRef: "psid:1", Text: "hi"}
+	staff := events.StaffAction{Action: events.ActionReject, VerificationID: id, StaffRef: "s"}
+	deliv := map[string]any{}
+	for _, tc := range []struct {
+		name, typ string
+		acct      uuid.UUID
+		key       string
+		p         any
+	}{
+		{"message.in unscoped", events.TypeMessageIn, acct, "m-1", in},
+		{"message.in another account", events.TypeMessageIn, acct, events.MessageInKey("mock", uuid.New(), "m-1"), in},
+		{"message.in channel spelled differently", events.TypeMessageIn, acct, events.MessageInKey("Mock", acct, "m-1"), in},
+		{"message.in empty message id", events.TypeMessageIn, acct, events.MessageInKey("mock", acct, ""), in},
+		{"message.out key of another type", events.TypeMessageOut, acct, events.StaffActionKey(id), out},
+		{"message.out not a uuid", events.TypeMessageOut, acct, "out:x", out},
+		{"message.out upper-case uuid", events.TypeMessageOut, acct, "out:" + strings.ToUpper(id.String()), out},
+		{"message.out braced uuid", events.TypeMessageOut, acct, "out:{" + id.String() + "}", out},
+		{"staff.action unhyphenated uuid", events.TypeStaffAction, uuid.Nil, "staff:" + strings.ReplaceAll(id.String(), "-", ""), staff},
+		{"delivery.update bad order id", events.TypeDeliveryUpdate, uuid.Nil, "delivery:x:shipped", deliv},
+		{"delivery.update empty state", events.TypeDeliveryUpdate, uuid.Nil, events.DeliveryUpdateKey(id, ""), deliv},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := events.New(tc.typ, tenant, tc.acct, tc.key, at, tc.p)
+			if err == nil || !strings.Contains(err.Error(), "dedupe_key") {
+				t.Fatalf("key %q: err = %v, want a dedupe_key format error", tc.key, err)
+			}
+		})
+	}
+	// The builders' own keys are accepted.
+	for typ, key := range map[string]string{
+		events.TypeMessageIn:      events.MessageInKey("messenger", acct, "mid.$x"),
+		events.TypeMessageOut:     events.MessageOutKey(id),
+		events.TypeStaffAction:    events.StaffActionKey(id),
+		events.TypeDeliveryUpdate: events.DeliveryUpdateKey(id, "shipped"),
+	} {
+		a, p := acct, any(deliv)
+		switch typ {
+		case events.TypeMessageIn:
+			p = in
+		case events.TypeMessageOut:
+			p = out
+		case events.TypeStaffAction:
+			a, p = uuid.Nil, staff
+		default:
+			a = uuid.Nil
+		}
+		if _, err := events.New(typ, tenant, a, key, at, p); err != nil {
+			t.Errorf("%s key %q rejected: %v", typ, key, err)
+		}
 	}
 }

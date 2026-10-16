@@ -12,11 +12,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -71,6 +73,10 @@ func ackSmoke(args []string) error {
 	if *rate < 1 || *rate > 10000 || *dur <= 0 {
 		return errors.New("rate must be 1–10000 and duration positive")
 	}
+	n := int(float64(*rate) * dur.Seconds())
+	if n < 2 {
+		return errors.New("rate × duration must give at least 2 requests")
+	}
 	secret := os.Getenv("HMAC_MOCK_SECRET")
 	if secret == "" {
 		return errors.New("HMAC_MOCK_SECRET is not set")
@@ -82,27 +88,30 @@ func ackSmoke(args []string) error {
 	}
 
 	run := "cp1-" + uuid.NewString()[:8]
-	// From the first send on, the run's jobs are removed whatever happens next.
-	var removed int64
-	var cleanupErr error
+	// From the first send on, the run's jobs are removed whatever happens next —
+	// an error, or SIGINT/SIGTERM, which stops sending and returns through here.
+	cleaned := false
 	defer func() {
-		if removed == 0 && cleanupErr == nil {
-			removed, cleanupErr = removeSmokeJobs(*account, run)
-			fmt.Fprintf(os.Stderr, "ack-smoke: removed %d smoke jobs (err: %v)\n", removed, cleanupErr)
+		if !cleaned {
+			removed, err := removeSmokeJobs(*account, run)
+			fmt.Fprintf(os.Stderr, "ack-smoke: removed %d smoke jobs (err: %v)\n", removed, err)
 		}
 	}()
-	n := int(float64(*rate) * dur.Seconds())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	lat := make([]time.Duration, n)
 	codes := make([]int, n)
+	starts := make([]time.Time, n) // when each request actually started
 	var wg sync.WaitGroup
 	tick := time.NewTicker(time.Second / time.Duration(*rate))
-	var first, last time.Time
 	for i := range n {
-		<-tick.C
-		if i == 0 {
-			first = time.Now()
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			tick.Stop()
+			wg.Wait()
+			return errors.New("interrupted")
 		}
-		last = time.Now()
 		wg.Go(func() {
 			body, _ := json.Marshal(gateway.MockWebhook{
 				AccountID: *account, SenderID: fmt.Sprintf("%s-c%d", run, i%300),
@@ -111,6 +120,7 @@ func ackSmoke(args []string) error {
 			req, _ := http.NewRequest(http.MethodPost, *url+"/webhooks/mock", bytes.NewReader(body))
 			req.Header.Set(gateway.SignatureHeader, gateway.Sign([]byte(secret), body))
 			t0 := time.Now()
+			starts[i] = t0
 			resp, err := client.Do(req)
 			lat[i] = time.Since(t0)
 			if err != nil {
@@ -130,10 +140,13 @@ func ackSmoke(args []string) error {
 		return fmt.Errorf("scrape after: %w", err)
 	}
 	delta := after.minus(before)
+	// The offered load, from when requests actually started (not when they were
+	// scheduled): n starts span n-1 intervals.
+	first, last := slices.MinFunc(starts, time.Time.Compare), slices.MaxFunc(starts, time.Time.Compare)
 	window := last.Sub(first).Seconds()
-	achieved := float64(n)
+	achieved := math.Inf(1)
 	if window > 0 {
-		achieved = float64(n-1) / window // n sends span n-1 intervals
+		achieved = float64(n-1) / window
 	}
 	rep := ackSmokeReport{
 		Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: n, Statuses: map[string]int{},
@@ -150,11 +163,10 @@ func ackSmoke(args []string) error {
 	// must also really have been offered.
 	rep.Pass = rep.Statuses["200"] == n && delta.count >= float64(n) &&
 		rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
-	removed, cleanupErr = removeSmokeJobs(*account, run)
-	rep.JobsRemoved = removed
-	if cleanupErr != nil {
-		rep.CleanupError = cleanupErr.Error()
-		removed = -1 // reported; don't retry in the deferred cleanup
+	cleaned = true
+	rep.JobsRemoved, err = removeSmokeJobs(*account, run)
+	if err != nil {
+		rep.CleanupError = err.Error()
 	}
 
 	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {

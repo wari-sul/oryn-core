@@ -176,7 +176,7 @@ func validKey(typ string, channelAccount uuid.UUID, key string) bool {
 	case TypeMessageIn:
 		channel, rest, ok := strings.Cut(key, ":")
 		id, ok2 := strings.CutPrefix(rest, channelAccount.String()+":msg:")
-		return ok && ok2 && channel != "" && id != ""
+		return ok && ok2 && validChannel(channel) && id != ""
 	case TypeMessageOut:
 		return uuidSuffix(key, "out:")
 	case TypeStaffAction:
@@ -184,16 +184,35 @@ func validKey(typ string, channelAccount uuid.UUID, key string) bool {
 	case TypeDeliveryUpdate:
 		rest, ok := strings.CutPrefix(key, "delivery:")
 		order, state, ok2 := strings.Cut(rest, ":")
-		_, err := uuid.Parse(order)
-		return ok && ok2 && err == nil && state != ""
+		return ok && ok2 && canonicalUUID(order) && state != ""
 	}
 	return false
 }
 
 func uuidSuffix(key, prefix string) bool {
 	rest, ok := strings.CutPrefix(key, prefix)
-	_, err := uuid.Parse(rest)
-	return ok && err == nil
+	return ok && canonicalUUID(rest)
+}
+
+// canonicalUUID accepts only the lowercase hyphenated form the key builders
+// write, so one identity has exactly one key string (uuid.Parse alone also
+// takes upper case, braces and other spellings, which would defeat dedupe).
+func canonicalUUID(s string) bool {
+	u, err := uuid.Parse(s)
+	return err == nil && u.String() == s
+}
+
+// validChannel: a lowercase channel name ("mock", "messenger"), one spelling.
+func validChannel(c string) bool {
+	if c == "" {
+		return false
+	}
+	for _, r := range c {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 // MessageIn decodes a message.in payload.
