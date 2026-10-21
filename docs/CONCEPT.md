@@ -2,7 +2,7 @@
 
 **Multi-tenant AI sales & support agent platform for social-commerce merchants**
 
-> Draft v0.6 — **A3-1 Option A applied**: order created and stock committed at checkout completion, payment verified against the existing order (§4.2, §5 Flow A step 7, §8.2). v0.5: SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13); v0.4: frontend-deployment clarification + gateway/IE alias (§10). Full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
+> Draft v0.7 — layered platform/tenant config hierarchy (**§4.14**) + Platform Intelligence Layer (**§4.15**, §10, §14). v0.6: **A3-1 Option A applied**: order created and stock committed at checkout completion, payment verified against the existing order (§4.2, §5 Flow A step 7, §8.2). v0.5: SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13); v0.4: frontend-deployment clarification + gateway/IE alias (§10). Full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
 > **Locked decisions:** pilot market **Bangladesh** · **ICP: medium-to-large f-commerce shops** · **core wedge: flash-sale burst capacity** (100+ concurrent DMs vs a handful of staff; 24/7; first-come-first-served) · channels **Messenger → WhatsApp → others** · backend **Go** · own inventory system + CSV/Excel import from day one · catalog doubles as product **knowledge base** (custom specs/FAQ) · returns/refunds by support agent from day one · **courier & payment operations manual from day one** (staff-confirmed loop; API integrations a later release, premium tiers only) · **v1 staff confirm/approve via one-tap notification actions** (Telegram inline buttons / email signed links) · escalation: v1 staff notifications → v1.5 staff inbox → v1.6 unified inbox · ASR in v1.3 · **bargaining: tenant-configurable** (on/off, ranges, floor-refusal) · **onboard tenants only after prod deploy + 2 package tiers ship** (platform-side onboarding, platform admin dashboard) · pricing/packages owned by management.
 > Primary model candidate: DeepSeek V4.1 Flash (`deepseek-flash`) — pending validation.
 
@@ -77,7 +77,7 @@ The merchant keeps their existing shop presence (e.g. a Facebook Page). Orphis i
   - handover ruleset: when to escalate to a human
   - business rules: discount limits, service area, delivery time disclaimers
   - negotiation (দামাদামি): on/off per tenant; optional negotiating range and price floor (per product or category); behavior below the floor is a configurable refusal ("not possible at this price"); every concession is **tool-gated** (floor enforced in code, not in the prompt) and audited
-- All agent behavior and customization is configured client-side from the tenant's own workspace.
+- Agent configuration is a two-tier system (§4.14): the platform layer controls model selection, feature availability and hard guardrails per workspace; the tenant layer controls persona, flows and business rules within those bounds. Both layers are versioned and pinned per conversation.
 - Tool calling against tenant-scoped data (see §9 tool surface).
 - Conversation memory: per-customer, cross-session recall within a tenant.
 - Guardrails: the model may never state stock/price/order facts that don't come from a tool result; no invented order IDs or tracking numbers; confirm-before-commit on order creation.
@@ -156,6 +156,38 @@ Tenant-configurable bundle of burst behaviors, activated per campaign:
 - Escalation overrides under burst (critical-only routing).
 - Automatic post-campaign report (§4.9 view 6).
 
+### 4.14 Layered configuration hierarchy (platform → tenant)
+
+- **Two tiers.** **Platform config** (SaaS admin only) sets the envelope per workspace; **tenant workspace config** (§7.4 agentcfg — today's schema, shape unchanged) tunes the agent inside that envelope. Tenant config can never widen its platform bounds.
+- **Platform config per workspace controls:** which model powers the workspace (+ fallback) · feature flags (voice notes, image lookup, bargaining) · hard guardrail mandates (platform-level banned topics the tenant cannot override) · rate limits and tier entitlements (max concurrent conversations, max tool calls/turn, qty cap ceiling, available payment method types) · platform-supplied default templates (e.g. default disclosure copy, §4.4).
+- **How tenant config is bounded:** tenant payment methods must be a subset of what the platform allows for that tier; a tenant qty cap is clamped to the platform ceiling.
+- **Per-conversation pinning:** every conversation pins **both** the platform config version and the tenant config version at conversation start — both immutable for that conversation's lifetime (extends §15 and the §7.4 pin).
+- **Storage:** platform config sits per workspace in `tenant_settings` (a new column or namespaced key — T15's call); `tenant_settings.config` remains the tenant layer. **Implementation note:** T15 stubs the platform config column; a future platform-admin task implements it fully — Sprint 1 task cards do not change.
+- **Visibility:** tenants see their own workspace config fully. The raw platform config document is never shown to tenants — they see it only as constraints ("bargaining is not available on your plan").
+
+### 4.15 Platform Intelligence Layer (PIL)
+
+The SaaS-side counterpart to the tenant analytics of §4.9 (which already sketches a platform side): cross-workspace visibility, audit and agent-quality optimisation.
+
+- **Async, read-only from the conversation runtime.** It reads `agent_turns`, `conversations`, `orders`; it never writes to the conversation or state machine, and never sits in the hot path. Config changes it proposes go through the normal versioned config write path (§7.4 + the platform-config equivalent, §4.14).
+- **Analytics + alerting:** per-tenant guardrail trip rate, escalation rate, state-machine dead-end rate, avg turns to `confirmed`, cost per conversation; platform-wide model error rates and provider latency; anomaly alerts (e.g. a tenant's escalation rate spikes → platform admin notified).
+- **Turn-level audit trail:** every `agent_turns` row is raw data; PIL surfaces **problem turns** — guardrail trips, unexpected state transitions, model errors, or turns that immediately preceded an `escalated` terminal. Platform admins review full detail; tenants see an aggregate summary of their own data (flagged conversation count, never raw turn internals).
+- **Eval feedback loop:** the platform admin marks flagged problem turns *expected* or *failure case*; failure cases accumulate into tenant-specific and platform-wide eval sets; before any model version or prompt template change, the eval harness (§15) runs against the accumulated cases.
+- **Hybrid approval model:** low-risk optimisations (e.g. routing a tenant to a cheaper model while quality signals stay green) fire automatically with an audit log; high-impact changes (prompt template overhaul, model swap for a tenant, guardrail threshold change) queue for explicit platform-admin approval.
+
+Visibility:
+
+| Signal | Platform admin | Tenant owner/mgmt | Tenant staff |
+|---|---|---|---|
+| Platform-wide model health | ✓ | – | – |
+| Workspace analytics (escal. rate, cost/conv.) | ✓ | ✓ summary | – |
+| Problem-turn detail (raw turn internals) | ✓ | – | – |
+| Their own agent config version history | ✓ | ✓ | – |
+| Eval sets + approval queue | ✓ | – | – |
+| Flagged conversations | ✓ | ✓ flag only | – |
+
+PIL reads `agent_turns` and conversation data produced by the runtime from T7/T9 onward; the PIL system itself ships in v1.5.
+
 ## 5. Canonical flows (refined from the brief)
 
 ### Flow A — Product inquiry → order (example: flash-sale shirt)
@@ -209,6 +241,9 @@ Complaint, refund demand, abuse, unusual request → handoff with full context t
 | Conversations / takeover | ✓ | ✓ | ✓ | – | view |
 | Agent configuration | ✓ | ✓ | – | – | view |
 | Analytics & audit | ✓ | ✓ | own stats | own stats | ✓ |
+| PIL / platform analytics † | – | – | – | – | – |
+
+† PIL / platform analytics (§4.15) sits with the **platform owner** via the platform admin dashboard (✓ there). Tenant owner/management see only their own workspace analytics summary — never raw turn internals, eval sets or platform-wide signals.
 
 ## 8. Hard problems (design targets)
 
@@ -278,6 +313,9 @@ Agent Runtime (LLM loop, tool calls, guardrails, model gateway)
 Tool Services (catalog, inventory, orders, payments, messaging-out, memory)
       ▼
 Postgres (RLS, tenant_id on every row) + Redis + S3-compatible object storage
+                                       ┌─► Platform Intelligence Layer (async)
+                                       │    analytics · turn audit · eval loop
+agent_turns (Postgres) ────────────────┘    platform admin dashboard
 Human Inbox (staff) · Tenant Dashboard (web) · Platform Admin · Scheduler (follow-ups)
 ```
 
@@ -292,6 +330,7 @@ Key choices to validate:
 - **Job queue (recommended)**: Postgres-backed queue (River-style) for v1 — jobs enqueue **in the same transaction** as the business state change (order commit + follow-ups atomically); per-conversation ordering via conversation-keyed partitioning or advisory locks; `SKIP LOCKED` consumers. Scale-out path: **NATS JetStream** (Go-native, lightweight, subject-per-conversation, message dedupe) when Postgres job throughput saturates. **Kafka is not a v1 need** — reconsider only if a high-volume analytics pipeline appears. RabbitMQ viable but no advantage here.
 - **Stock authority**: Postgres, via the atomic conditional decrement (§8.2). No Redis-authoritative stock — durability and reconciliation costs outweigh gains at this scale; a Redis fast-counter may later serve purely as admission control (sheding load before the DB), with Postgres still deciding.
 - **Conversation state split**: the **deterministic state machine owns commerce-critical state**; the LLM owns language understanding + phrasing. The LLM is never the source of truth for order state.
+- **PIL is read-only from the runtime and async** — it never sits in the conversation hot path. Config changes it proposes go through the versioned config write path with the hybrid approval gate (§4.15).
 
 ### Deployment topology (recommended)
 
@@ -372,16 +411,16 @@ Key choices to validate:
 1–2-week agent spike (3 tools, synthetic catalog) validating model, tool-calling reliability, and the gateway choice · Meta app business verification + permissions review initiated early · backup skeleton (pgBackRest + first restore drill into staging).
 
 **v1 — Platform MVP (Messenger only, Bangladesh; no tenants until this ships)**
-Own inventory + catalog knowledge base + CSV/Excel import · sales flow · order-status flow · returns flow · COD + manual payment verification queue · manual delivery updates + tracking relay · receipts · escalation via staff Telegram/email notifications · sub-accounts with roles · tenant dashboard (catalog, orders, config, verification queue) · **platform admin dashboard (tenants, tiers, feature gating)** · usage metering · Bangla/Banglish handling · **prod deployment + 2 package tiers before onboarding any tenant** · **synthetic campaign simulator** (hundreds of fake customers vs synthetic stock — doubles as eval suite, burst load test, and sales demo) · **design-partner shadow phase** (agent drafts replies, staff send with one tap — before full autonomy).
+Own inventory + catalog knowledge base + CSV/Excel import · sales flow · order-status flow · returns flow · COD + manual payment verification queue · manual delivery updates + tracking relay · receipts · escalation via staff Telegram/email notifications · sub-accounts with roles · tenant dashboard (catalog, orders, config, verification queue) · **platform admin dashboard (tenants, tiers, feature gating)** · usage metering · Bangla/Banglish handling · **prod deployment + 2 package tiers before onboarding any tenant** · **synthetic campaign simulator** (hundreds of fake customers vs synthetic stock — doubles as eval suite, burst load test, and sales demo) · **design-partner shadow phase** (agent drafts replies, staff send with one tap — before full autonomy) · `agent_turns` turn-level logging (T7/T9 — the PIL raw data, §4.15) · platform config stub in `tenant_settings` (T15, §4.14).
 
 **v1.3** — Voice-note ASR (Whisper-class) pipeline.
 
-**v1.5** — Staff inbox (takeover/handback, SLA handling).
+**v1.5** — Staff inbox (takeover/handback, SLA handling) · PIL analytics engine + anomaly alerting + platform admin turn-level audit trail (§4.15).
 
 **v1.6** — Unified inbox across connected channels; manual takeover + assignment to support-role staff.
 
 **v2 — Scale & automation**
-WhatsApp channel · follow-ups · analytics depth · visual flow builder · **API integrations (select-tier packages only)**: courier auto-booking + status sync (Steadfast/Pathao/RedX/Paperfly) and payment verification automation (bKash/Nagad merchant APIs).
+WhatsApp channel · follow-ups · analytics depth · visual flow builder · **API integrations (select-tier packages only)**: courier auto-booking + status sync (Steadfast/Pathao/RedX/Paperfly) and payment verification automation (bKash/Nagad merchant APIs) · PIL eval feedback loop + automated low-risk model routing + approval queue for high-impact config changes (§4.15).
 
 **v3 — Platform**
 Self-serve onboarding · IG/Telegram · integration marketplace · multi-region (data residency) · isolation tiers · public API · optional BYO model keys.
