@@ -67,7 +67,7 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 			if h.turns != nil {
 				h.turns.Observe(time.Since(start).Seconds())
 			}
-		} else if h.turns != nil {
+		} else if h.outcomes != nil {
 			// A snooze requeues the job: observing its time would draw host
 			// latencies into this histogram for work not done here. The
 			// outcome counter alone counts it.
@@ -156,11 +156,15 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 	return done(OutcomeTurned, nil)
 }
 
+// log returns the handler's logger for one job, falling back to the default
+// without storing: handler runs are concurrent, so a write in the fallback
+// would be a data race on the shared Handler.
 func (h *Handler) log(job queue.Job) *slog.Logger {
-	if h.Log == nil {
-		h.Log = slog.Default()
+	l := h.Log
+	if l == nil {
+		l = slog.Default()
 	}
-	return h.Log.With("job_id", job.ID, "tenant_id", job.TenantID, "kind", job.Kind, "attempt", job.Attempts)
+	return l.With("job_id", job.ID, "tenant_id", job.TenantID, "kind", job.Kind, "attempt", job.Attempts)
 }
 
 // decodeIn validates the event envelope and decodes the message.in payload

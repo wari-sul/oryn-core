@@ -24,6 +24,15 @@ jobs:
           --health-interval 2s
           --health-timeout 3s
           --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -32,6 +41,7 @@ jobs:
       - run: make test
         env:
           DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
+          REDIS_URL: redis://localhost:6379
       - name: sqlc drift check
         # porcelain also catches new (untracked) generated files; git diff does not
         run: make sqlc && git status --porcelain && test -z "$(git status --porcelain)"
