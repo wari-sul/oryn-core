@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
 )
 
@@ -74,6 +75,10 @@ func Seed(ctx context.Context, conn *pgx.Conn, f Fixture) error {
 	return nil
 }
 
+// seedConfigVersion is the version the seed writes (tenant_settings.version
+// defaults to 1; §7.4 — the seed ships one default config per tenant).
+const seedConfigVersion = 1
+
 func seedTenant(ctx context.Context, tx pgx.Tx, t FixtureTenant) error {
 	if err := scopeTenant(ctx, tx, t.ID); err != nil {
 		return err
@@ -82,7 +87,32 @@ func seedTenant(ctx context.Context, tx pgx.Tx, t FixtureTenant) error {
 	if err := q.SeedTenant(ctx, db.SeedTenantParams{ID: t.ID, Name: t.Name}); err != nil {
 		return err
 	}
-	if err := q.SeedTenantSettings(ctx, db.SeedTenantSettingsParams{TenantID: t.ID, Config: jsonOrEmpty(t.Settings)}); err != nil {
+	// The seed writes the v1 agent config (§7.4): strict-decode the fixture's
+	// document (a hand-edited fixture must not reach the database invalid) and
+	// store the normalized form in tenant_settings plus the matching
+	// tenant_config_versions history row — both idempotent.
+	cfg := agentcfg.DefaultConfig()
+	if raw := jsonOrEmpty(t.Settings); len(raw) > 2 {
+		var errs agentcfg.ValidationErrors
+		var err error
+		cfg, errs, err = agentcfg.Decode(raw)
+		if err != nil {
+			return fmt.Errorf("seed tenant %s settings: %w", t.Name, err)
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("seed tenant %s settings: %w", t.Name, errs)
+		}
+	}
+	doc, err := agentcfg.Encode(cfg)
+	if err != nil {
+		return err
+	}
+	if err := q.SeedTenantSettings(ctx, db.SeedTenantSettingsParams{TenantID: t.ID, Config: doc}); err != nil {
+		return err
+	}
+	if err := q.SeedConfigVersion(ctx, db.SeedConfigVersionParams{
+		TenantID: t.ID, Version: seedConfigVersion, Config: doc, CreatedBy: "seed",
+	}); err != nil {
 		return err
 	}
 	for _, c := range t.ChannelAccounts {

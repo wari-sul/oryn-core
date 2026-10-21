@@ -9,6 +9,27 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AgentTurn struct {
+	ID                 uuid.UUID
+	TenantID           uuid.UUID
+	ConversationID     uuid.UUID
+	InMessageIds       []uuid.UUID
+	ConfigVersion      pgtype.Int4
+	Provider           pgtype.Text
+	Model              pgtype.Text
+	SystemPromptSha256 pgtype.Text
+	Request            []byte
+	StateBefore        pgtype.Text
+	StateAfter         pgtype.Text
+	ToolCalls          []byte
+	Guardrail          []byte
+	ReplyText          pgtype.Text
+	LatencyMs          pgtype.Int4
+	PromptTokens       pgtype.Int4
+	CompletionTokens   pgtype.Int4
+	CreatedAt          pgtype.Timestamptz
+}
+
 type ChannelAccount struct {
 	ID         uuid.UUID
 	TenantID   uuid.UUID
@@ -144,11 +165,20 @@ type Tenant struct {
 	CreatedAt pgtype.Timestamptz
 }
 
-type TenantSetting struct {
+type TenantConfigVersion struct {
 	TenantID  uuid.UUID
-	Config    []byte
 	Version   int32
+	Config    []byte
 	CreatedAt pgtype.Timestamptz
+	CreatedBy string
+}
+
+type TenantSetting struct {
+	TenantID       uuid.UUID
+	Config         []byte
+	Version        int32
+	CreatedAt      pgtype.Timestamptz
+	PlatformConfig []byte
 }
 
 type Variant struct {

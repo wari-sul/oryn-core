@@ -4,11 +4,51 @@
       "id": "a0000000-0000-4000-8000-000000000001",
       "name": "Dhaka Threads",
       "settings": {
-        "persona_tone": "friendly",
-        "language": "bn-en",
-        "payment_methods": ["cod", "bkash"],
-        "delivery_charge": {"inside_dhaka": 60, "outside_dhaka": 120},
-        "required_fields": ["name", "phone", "address"]
+        "schema": 1,
+        "agent": {
+          "name": "Rina",
+          "disclosure": "ami Dhaka Threads er AI assistant",
+          "tone": "friendly",
+          "emoji": "light",
+          "language": "auto",
+          "greeting": "Assalamu Alaikum! Ami Rina, Dhaka Threads er AI assistant. Apnake kivabe sahajya korte pari?",
+          "max_reply_chars": 600
+        },
+        "business": {
+          "store_name": "Dhaka Threads",
+          "about": "Eid collection and everyday wear for the whole family, made in Bangladesh.",
+          "hours": "10am-9pm, 7 days a week",
+          "service_area": "Dhaka city; outside Dhaka via courier",
+          "delivery_time": "Inside Dhaka 24-48 hours; outside Dhaka 2-3 days"
+        },
+        "commerce": {
+          "payment_methods": [
+            {"method": "cod", "prepay": "none", "instructions": "Cash on delivery — pay when you receive"},
+            {"method": "bkash", "prepay": "full", "instructions": "Send to bKash merchant 01XXXXXXXXX, then share transaction ID"}
+          ],
+          "delivery_charge": {"flat": 60},
+          "max_qty_per_order": 5,
+          "required_fields": ["name", "phone", "address"]
+        },
+        "knowledge": {
+          "policies": {
+            "returns": "7 days, unused and with tags, to our Dhanmondi outlet.",
+            "exchange": "Size exchange free once within 7 days.",
+            "warranty": "No manufacturer warranty on clothes."
+          },
+          "faq": [
+            {"q": "Panjabi er sale price koto?", "a": "Flash Sale Panjabi ekhon 1290 takay pawa jacche (regular 1850)."}
+          ]
+        },
+        "handover": {
+          "keywords": ["manager", "human", "complaint"],
+          "message": "Apnake ekjon manager er sathe connect korachhi — ektu wait korun.",
+          "quiet_minutes": 60
+        },
+        "guardrails": {
+          "banned_topics": ["politics"],
+          "unknown_answer": "say_not_listed"
+        }
       },
       "channel_accounts": [
         {"id": "a0000000-0000-4000-8000-000000000c01", "channel": "mock", "external_id": "page-dhaka-threads", "secret_ref": "env:HMAC_MOCK_SECRET"}
@@ -39,11 +79,50 @@
       "id": "b0000000-0000-4000-8000-000000000002",
       "name": "Chattogram Gadgets",
       "settings": {
-        "persona_tone": "formal",
-        "language": "bn-en",
-        "payment_methods": ["cod", "bkash", "nagad"],
-        "delivery_charge": {"inside_dhaka": 80, "outside_dhaka": 150},
-        "required_fields": ["name", "phone", "address"]
+        "schema": 1,
+        "agent": {
+          "name": "Samir",
+          "disclosure": "This is Samir, the automated assistant of Chattogram Gadgets.",
+          "tone": "formal",
+          "emoji": "none",
+          "language": "en",
+          "greeting": "Good day, and welcome to Chattogram Gadgets. My name is Samir, the store's automated assistant. How may I help you today?",
+          "max_reply_chars": 600
+        },
+        "business": {
+          "store_name": "Chattogram Gadgets",
+          "about": "Consumer electronics and accessories at honest prices, shipping all of Bangladesh.",
+          "hours": "Saturday-Thursday, 9am-8pm",
+          "service_area": "Nationwide delivery; pickup at our Agrabad counter",
+          "delivery_time": "Dhaka/Chattogram same day to 24 hours; elsewhere 2-4 days"
+        },
+        "commerce": {
+          "payment_methods": [
+            {"method": "bkash", "prepay": "full", "instructions": "Send the full amount to bKash merchant 01XXXXXXXXX and reply with the transaction ID."},
+            {"method": "nagad", "prepay": "full", "instructions": "Nagad 'send money' to 01XXXXXXXXX, then share the transaction ID."},
+            {"method": "cod", "prepay": "delivery_charge", "instructions": "Cash on delivery with the delivery charge paid in advance; the rest on receipt"}
+          ],
+          "delivery_charge": {"flat": 80},
+          "max_qty_per_order": 5,
+          "required_fields": ["name", "phone", "address"]
+        },
+        "knowledge": {
+          "policies": {
+            "returns": "7-day return window for unopened items at the Agrabad counter.",
+            "exchange": "Manufacturing-fault exchanges within 30 days with the box and receipt.",
+            "warranty": "Official warranty on branded items, service card required."
+          },
+          "faq": []
+        },
+        "handover": {
+          "keywords": ["manager", "human", "refund"],
+          "message": "Connecting you with a human colleague. Please stay on this chat while I page them.",
+          "quiet_minutes": 90
+        },
+        "guardrails": {
+          "banned_topics": ["politics", "religious debate"],
+          "unknown_answer": "escalate"
+        }
       },
       "channel_accounts": [
         {"id": "b0000000-0000-4000-8000-000000000c01", "channel": "mock", "external_id": "page-ctg-gadgets", "secret_ref": "env:HMAC_MOCK_SECRET"}

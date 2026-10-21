@@ -1,7 +1,8 @@
 // Command core is the Orphis core binary: workers + agent runtime + orchestrator.
 // It owns the message.in consumer (T6): per-conversation serialization, the
-// debounce timer and the T6 hardcoded turn. The console HTTP server (T15) and
-// the agent runtime (T7) land here later; core serves no HTTP but /metrics.
+// debounce timer, and — since T15 — the JSON console API (internal/console):
+// a static bearer token, loopback by default. The console UI and the agent
+// runtime (T7) land here later.
 package main
 
 import (
@@ -17,8 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/console"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
@@ -110,17 +113,39 @@ func run(log *slog.Logger) error {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	servers := []*http.Server{srv}
+
+	// Console (CONSOLE_ADDR, default the loopback 127.0.0.1:8082): the token
+	// and address guards are the console's own safety gates — an invalid
+	// token, or a non-loopback address without CONSOLE_ALLOW_REMOTE=1,
+	// disables the console routes but never the consumer (the message.in
+	// turns keep running). A broken CONSOLE_ADDR is a configuration error:
+	// core exits.
+	consoleAddr, consoleHandler, err := startConsole(log, pool)
+	if err != nil {
+		return err
+	}
+	if consoleHandler != nil {
+		servers = append(servers, &http.Server{
+			Addr:              consoleAddr,
+			Handler:           consoleHandler,
+			ReadHeaderTimeout: 5 * time.Second,
+		})
+	}
 
 	consumed := make(chan error, 1)
 	go func() {
 		log.Info("core: consuming", "kind", events.TypeMessageIn, "debounce_window_ms", debounceWindow, "redis", redisURL)
 		consumed <- consumer.Consume(ctx, events.TypeMessageIn, handler.HandleMessageIn)
 	}()
-	served := make(chan error, 1)
-	go func() {
-		log.Info("core: listening", "addr", srv.Addr)
-		served <- srv.ListenAndServe()
-	}()
+	served := make(chan error, len(servers))
+	for _, s := range servers {
+		server := s
+		go func() {
+			log.Info("core: listening", "addr", server.Addr)
+			served <- server.ListenAndServe()
+		}()
+	}
 
 	// waitHandlers lets runs cut short at shutdown finish and record their own
 	// outcome before the deferred pool.Close (T3 shutdown contract).
@@ -142,7 +167,12 @@ func run(log *slog.Logger) error {
 	log.Info("core: shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	srvErr := srv.Shutdown(shutdownCtx)
+	var srvErr error
+	for _, s := range servers {
+		if err := s.Shutdown(shutdownCtx); err != nil && srvErr == nil {
+			srvErr = err
+		}
+	}
 	<-consumed
 	waitHandlers()
 	return srvErr
@@ -171,4 +201,33 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// startConsole validates the console's env (§11) and wires its handler:
+//   - a token failing console.ValidateToken (empty, < 32 chars, the
+//     .env.example placeholder) disables the console with a warning;
+//   - a non-loopback CONSOLE_ADDR is refused unless CONSOLE_ALLOW_REMOTE=1,
+//     which then logs the remote warning itself (core serves no TLS);
+//   - CONSOLE_COOKIE_SECURE=1 is carried into the server for T17's session
+//     cookie (the T15 API still takes the bearer header only);
+//   - an unparseable CONSOLE_ADDR is treated as disabled with a warning,
+//     consistent with the other guards (the consumer keeps running).
+//
+// Returns ("", nil) when the console is disabled, or the listen address and
+// handler when it is wired.
+func startConsole(log *slog.Logger, pool *pgxpool.Pool) (string, http.Handler, error) {
+	token := os.Getenv("ADMIN_TOKEN")
+	if err := console.ValidateToken(token); err != nil {
+		log.Warn("core: console disabled", "reason", err)
+		return "", nil, nil
+	}
+	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8082")
+	allowRemote := os.Getenv("CONSOLE_ALLOW_REMOTE") == "1"
+	secureCookies := os.Getenv("CONSOLE_COOKIE_SECURE") == "1"
+	handler, err := console.Handler(pool, addr, token, log, secureCookies, allowRemote)
+	if err != nil {
+		log.Warn("core: console disabled", "addr", addr, "reason", err)
+		return "", nil, nil
+	}
+	return addr, handler, nil
 }
