@@ -18,7 +18,7 @@ const (
 	StateCheckoutCollect     State = "checkout_collect"
 	StateOrderCommitted      State = "order_committed"
 	StatePaymentRoute        State = "payment_route"
-	StateAwaitingVerificatio State = "awaiting_verification" // §7.3 spelling
+	StateAwaitingVerification State = "awaiting_verification" // §7.3 spelling
 	StateConfirmed           State = "confirmed"
 
 	StateSoldOut       State = "sold_out"
@@ -84,9 +84,9 @@ var transitions = map[State]map[Event]State{
 	StateCheckoutCollect: {EventOrderCommitted: StateOrderCommitted},
 	StateOrderCommitted: {
 		EventPaymentRouteNone:   StateConfirmed,
-		EventPaymentRoutePrepay: StateAwaitingVerificatio,
+		EventPaymentRoutePrepay: StateAwaitingVerification,
 	},
-	StateAwaitingVerificatio: {EventPaymentConfirmed: StateConfirmed},
+	StateAwaitingVerification: {EventPaymentConfirmed: StateConfirmed},
 
 	// Sold-out branch: sold_out → waitlist_offer → closed_soldout.
 	StateSoldOut:       {EventWaitlistJoined: StateWaitlistOffer},
@@ -130,7 +130,7 @@ func States() []State {
 	return []State{
 		StateNew, StateGreeting, StateProductLookup, StateVariantSelect,
 		StateAvailability, StateCheckoutCollect, StateOrderCommitted,
-		StatePaymentRoute, StateAwaitingVerificatio, StateConfirmed,
+		StatePaymentRoute, StateAwaitingVerification, StateConfirmed,
 		StateSoldOut, StateWaitlistOffer, StateClosedSoldout,
 		StateEscalated, StateClosedTimeout,
 	}

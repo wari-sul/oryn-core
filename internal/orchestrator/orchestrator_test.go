@@ -186,8 +186,8 @@ func table(t *testing.T) []row {
 		{o.StateAvailability, o.EventCheckoutCollected, o.StateCheckoutCollect},
 		{o.StateCheckoutCollect, o.EventOrderCommitted, o.StateOrderCommitted},
 		{o.StateOrderCommitted, o.EventPaymentRouteNone, o.StateConfirmed},
-		{o.StateOrderCommitted, o.EventPaymentRoutePrepay, o.StateAwaitingVerificatio},
-		{o.StateAwaitingVerificatio, o.EventPaymentConfirmed, o.StateConfirmed},
+		{o.StateOrderCommitted, o.EventPaymentRoutePrepay, o.StateAwaitingVerification},
+		{o.StateAwaitingVerification, o.EventPaymentConfirmed, o.StateConfirmed},
 		// Sold-out branch: sold_out → waitlist_offer → closed_soldout.
 		{o.StateSoldOut, o.EventWaitlistJoined, o.StateWaitlistOffer},
 		{o.StateWaitlistOffer, o.EventTimeout, o.StateClosedSoldout},
