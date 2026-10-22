@@ -32,6 +32,9 @@ var staticFS embed.FS
 func parseTemplates() (*template.Template, error) {
 	return template.New("").Funcs(template.FuncMap{
 		"truncate": truncateRunes,
+		"slice": func(v ...string) []string {
+			return v
+		},
 		"fmtTime": func(t time.Time) string {
 			if t.IsZero() {
 				return "—"
