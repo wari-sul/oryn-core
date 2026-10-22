@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,11 +11,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
 )
 
 // LockRetryDelay is the snooze a turn takes when the conversation's advisory
@@ -22,11 +25,11 @@ import (
 // never a spin on a persistent error).
 const LockRetryDelay = 20 * time.Millisecond
 
-// Handler is the message.in consumer's handler (T6/T7): it serializes and
-// debounces per conversation and applies the T6 turn — new → greeting on the
-// first message of an open conversation — running the T7 agent runtime on
-// the conversation's pinned agent config when a TurnRunner is wired (T9
-// hangs the full flow mapping and message persistence on this skeleton).
+// Handler is the message.in consumer's handler (T6/T7/T9): it serializes and
+// debounces per conversation and runs the turn — T9's flow mapping (deterministic
+// branches + the agent turn + message persistence) when the runtime and the
+// pool are wired; the T6 skeleton's no-agent turn otherwise, so the
+// serialization/debounce suites keep their behavior.
 //
 // The queue gives the handler a transaction scoped to the job's tenant
 // (WithTenantLockTimeout) and holds the job's row lock: everything written
@@ -42,6 +45,27 @@ type Handler struct {
 	// cmd/core wiring always sets one.
 	TurnRunner *agent.Runner
 
+	// Pool is the T9 connection pool the handler borrows for its order_commit
+	// micro-transaction (a committed, tenant-scoped tx RAN OUTSIDE the job's
+	// outcome transaction — CONCEPT §8.1). Nil (with TurnRunner nil or not)
+	// routes to the legacy turn.
+	Pool *pgxpool.Pool
+
+	// TranscriptDir is the T9 transcript root: one <conversation_id>.jsonl
+	// per conversation, one best-effort line per turn. Empty disables.
+	TranscriptDir string
+
+	// FailBeforeCommit injects a failure AFTER the turn's outcome writes but
+	// before it completes (the queue's commit) — the acceptance test's hook:
+	// no state transition, turn row, outbound row or message.out job survives,
+	// while tool-committed effects (the order) replay idempotently.
+	FailBeforeCommit error
+
+	// registry is the T8 tool registry the agent turn and the commit branch
+	// run through (order_commit is orchestrator-invoked, A3-6 — never the
+	// provider's call).
+	registry *tools.Registry
+
 	turns    *obs.Histogram
 	outcomes *obs.CounterVec
 }
@@ -51,6 +75,7 @@ type Handler struct {
 // domain metrics (dumb pipe).
 func NewHandler(d *Debouncer, log *slog.Logger, reg *obs.Registry) *Handler {
 	h := &Handler{Debouncer: d, Log: log}
+	h.registry = tools.NewRegistry(h.escalateViaMachine)
 	if reg != nil {
 		h.turns = reg.NewHistogram("core_message_in_seconds", "Time inside a message.in handler run.", obs.DefaultLatencyBuckets)
 		h.outcomes = reg.NewCounterVec("core_message_in_total", "message.in handler outcomes.", "outcome")
@@ -60,9 +85,10 @@ func NewHandler(d *Debouncer, log *slog.Logger, reg *obs.Registry) *Handler {
 
 // Outcomes of a message.in handler run (the core_message_in_total label).
 const (
-	OutcomeTurned   = "turned"   // applied the T6 transition
-	OutcomeSnoozed  = "snoozed"  // debounce window open or lock busy: requeued, uncounted
-	OutcomeAbsorbed = "absorbed" // a run of the batch already turned; nothing to do
+	OutcomeTurned   = "turned"         // applied the frozen transition(s)
+	OutcomeSnoozed  = "snoozed"        // debounce window open or lock busy: requeued, uncounted
+	OutcomeAbsorbed = "absorbed"       // a run of the batch already answered; the inbound row joined the record
+	OutcomeQuiet    = "quiet_recorded" // escalated conversation, quiet window: inbound kept, no reply
 	OutcomeError    = "error"
 )
 
@@ -102,12 +128,16 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 	}
 	h.log(job).Info("core: message.in turn", "conversation_ref", msg.ConversationRef)
 
-	// 1. Upsert the customer and find (or create in 'new') its open
-	// conversation, serialized on the identity's advisory lock.
-	convID, created, err := EnsureCustomerAndConversation(ctx, tx, evType.TenantID, evType.ChannelAccountID, externalID, nil, evType.ReceivedAt)
+	// 1. Upsert the customer and route the message to its conversation
+	// (T9's rule: the latest conversation is reused while open, an escalated
+	// one specifically inside its handover.quiet_minutes; otherwise a fresh
+	// 'new' conversation is created), serialized on the identity's advisory
+	// lock.
+	ensured, err := h.ensureConversation(ctx, tx, evType, externalID, nil)
 	if err != nil {
-		return done(OutcomeError, fmt.Errorf("orchestrator: first-inbound hook: %w", err))
+		return done(OutcomeError, fmt.Errorf("orchestrator: conversation routing: %w", err))
 	}
+	convID, created := ensured.convID, ensured.created
 
 	// 2. Per-conversation serialization: transaction-scoped advisory lock; not
 	// acquired means another run is inside this conversation's turn. A snozed
@@ -127,8 +157,8 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 	// mints a different id and would never find the earlier registration
 	// (fresh window forever): while the conversation does not exist yet the
 	// batch debounces on its stable identity — channel account + external id,
-	// the same string EnsureCustomerAndConversation serializes creation on —
-	// and switches to the conversation id from the first commit on.
+	// the same string ensureConversation serializes creation on — and
+	// switches to the conversation id from the first commit on.
 	debounceKey := convID.String()
 	if created {
 		debounceKey = evType.ChannelAccountID.String() + ":" + externalID
@@ -141,49 +171,97 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 		return snooze(wait)
 	}
 
-	// 4. The batch's turn: load the conversation locked, and apply — or, when
-	// a run of this batch already moved it on, complete absorbed.
+	// 4. The batch's turn: load the conversation locked and run the turn.
 	conv, err := LoadForUpdate(ctx, tx, evType.TenantID, convID)
 	if err != nil {
 		return done(OutcomeError, err)
 	}
+
+	// 5. The turn: T9's flow when the runtime and the pool are wired; the T6
+	// legacy turn otherwise (serialization-only handlers), byte-for-byte the
+	// pre-T9 behavior.
+	if h.TurnRunner == nil || h.Pool == nil {
+		outcome, err := h.legacyTurn(ctx, tx, evType, msg, conv)
+		if err != nil {
+			return done(OutcomeError, err)
+		}
+		if outcome == OutcomeTurned {
+			h.log(job).Info("core: applied turn", "conversation_id", convID, "from", conv.StateName, "created", created)
+		}
+		return done(outcome, nil)
+	}
+	outcome, err := h.flowTurn(ctx, tx, evType, msg, conv)
+	if err != nil {
+		return done(OutcomeError, err)
+	}
+	if outcome == OutcomeTurned && h.FailBeforeCommit != nil {
+		// The injection: the outcome transaction rolls back uncommitted — no
+		// transition, turn row, outbound row or message.out job survives —
+		// while the tool-committed effects (the order) replay idempotently on
+		// the retried turn.
+		return done(OutcomeError, fmt.Errorf("orchestrator: injected before-commit failure: %w", h.FailBeforeCommit))
+	}
+	if outcome == OutcomeTurned {
+		h.log(job).Info("core: applied turn", "conversation_id", convID, "from", conv.StateName, "outcome", outcome, "created", created)
+	}
+	return done(outcome, nil)
+}
+
+// legacyTurn is the pre-T9 skeleton turn kept for handlers without the
+// runtime or pool (the T6 serialization/debounce suites): the 'new'
+// conversation greets once and everything else completes absorbed — the
+// state check (NOT the T9 marker) decides, since legacy turns own no
+// message rows to answer through.
+func (h *Handler) legacyTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg events.MessageIn, conv Conv) (string, error) {
 	if conv.StateName != StateNew {
-		// The T6 turn only moves 'new': a snoozed sibling re-run of the batch
-		// lands here after the turn already happened. T7/T9's outcome
-		// transaction decides real absorption.
-		h.log(job).Debug("core: turn already applied for this batch", "conversation_id", convID, "created", created)
-		return done(OutcomeAbsorbed, nil)
+		return OutcomeAbsorbed, nil
 	}
 
-	// 5. The turn: the frozen state machine owns the move (§4 rule 5); the
-	// T6 turn moves 'new' → greeting and stays the state-machine side of the
-	// batch until T9 maps intents to events.
+	// The frozen machine owns the move (§4 rule 5): T6's turn moves 'new' →
+	// greeting and nothing else.
 	toState, err := Apply(conv.StateName, EventGreeted)
 	if err != nil {
-		return done(OutcomeError, fmt.Errorf("orchestrator: apply: %w", err))
+		return OutcomeError, fmt.Errorf("orchestrator: apply: %w", err)
 	}
 
-	// The T7 agent runtime, when wired (cmd/core always wires one): the
-	// pinned config's prompt, the provider loop, the guardrail, the
-	// agent_turns row — everything inside this outcome transaction. A turn
-	// that moved the row itself (the escalate tool's machine application,
-	// T8) has already written its final state; saving again on top would
-	// quarrel with the applier's version bump.
+	// The T7 agent runtime, when wired: the pinned config's prompt, the
+	// provider loop, the guardrail — all inside this outcome transaction. A
+	// turn that moved the row itself (the escalate tool's machine
+	// application, T8) has already written its final state; saving again on
+	// top would quarrel with the applier's version bump.
 	stateJSON := conv.State
 	skipSave := false
 	if h.TurnRunner != nil {
-		ts, turnErr := h.runAgentTurn(ctx, tx, evType, msg, conv, toState)
-		if turnErr != nil {
-			return done(OutcomeError, turnErr)
+		state := map[string]any{}
+		if err := json.Unmarshal(conv.State, &state); err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: conversation state unreadable: %w", err)
 		}
-		stateJSON = ts.stateJSON
+		cfg, version, _, err := pinnedConfig(ctx, tx, ev, state)
+		if err != nil {
+			return OutcomeError, err
+		}
+		ts, turnErr := h.runAgentTurn(ctx, tx, ev, msg, conv, cfg, version)
+		if turnErr != nil {
+			return OutcomeError, turnErr
+		}
+		blob, err := json.Marshal(ts.freshState)
+		if err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: encode conversation state: %w", err)
+		}
+		stateJSON = blob
 		skipSave = ts.movedByTurn
-		h.log(job).Info("core: agent turn",
-			"conversation_id", convID, "config_version", ts.configVersion,
-			"provider", ts.result.Provider, "model", ts.result.Model,
-			"tool_calls", len(ts.result.ToolCalls),
-			"guardrail_tripped", ts.result.Guardrail["tripped"],
-			"latency_ms", ts.result.LatencyMS)
+		if !ts.movedByTurn && toState == StateGreeting {
+			// Legacy turns record the agent row they ran (T7 behavior); the
+			// moved-by-turn rows already stand.
+			after := toState
+			if ts.movedTo != "" {
+				after = ts.movedTo
+			}
+			if _, err := insertAgentTurn(ctx, tx, ev, conv, version, nil,
+				string(conv.StateName), string(after), ts.result); err != nil {
+				return OutcomeError, err
+			}
+		}
 	}
 
 	// Save merges the existing state keys (the config pin survives, T15
@@ -191,20 +269,21 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 	// conversation's optimistic version — unless the turn's own machine
 	// application already moved the row inside this transaction.
 	if !skipSave {
-		if err := Save(ctx, tx, evType.TenantID, convID, toState, stateJSON, conv.Version, evType.ReceivedAt); err != nil {
-			return done(OutcomeError, err)
+		if err := Save(ctx, tx, ev.TenantID, conv.ID, toState, stateJSON, conv.Version, ev.ReceivedAt); err != nil {
+			return OutcomeError, err
 		}
 	}
-	h.log(job).Info("core: applied turn", "conversation_id", convID, "from", conv.StateName, "to", toState, "created", created)
-	return done(OutcomeTurned, nil)
+	return OutcomeTurned, nil
 }
 
 // escalateViaMachine is the tools.Registry's escalate hook (T8): it applies
 // the frozen §7.3 transition into escalated inside the caller's transaction,
 // with a merged-state save guarded by the conversation's optimistic version
-// — the same pattern as the outcome save. The machine refuses illegal moves
-// (a terminal or already-escalated conversation): the tool still answers
-// {"ok":true} with no transition applied, exactly as the T8 card says.
+// — the same pattern as the outcome save. T9 merges escalated_at into the
+// state blob: the anchor the §7.4 quiet window (ensureConversation and the
+// quiet branch) reads. The machine refuses illegal moves (a terminal or
+// already-escalated conversation): the tool still answers {"ok":true} with no
+// transition applied, exactly as the T8 card says.
 func (h *Handler) escalateViaMachine(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID) (bool, error) {
 	conv, err := Load(ctx, tx, tenantID, convID)
 	if err != nil {
@@ -218,7 +297,16 @@ func (h *Handler) escalateViaMachine(ctx context.Context, tx pgx.Tx, tenantID, c
 	if err != nil {
 		return false, fmt.Errorf("orchestrator: escalate: apply: %w", err)
 	}
-	if err := Save(ctx, tx, tenantID, convID, to, conv.State, conv.Version, time.Now()); err != nil {
+	state := map[string]any{}
+	if err := json.Unmarshal(conv.State, &state); err != nil {
+		return false, fmt.Errorf("orchestrator: escalate: conversation state unreadable: %w", err)
+	}
+	state["escalated_at"] = h.Debouncer.Clock.Now().Format(time.RFC3339)
+	blob, err := json.Marshal(state)
+	if err != nil {
+		return false, fmt.Errorf("orchestrator: escalate: encode conversation state: %w", err)
+	}
+	if err := Save(ctx, tx, tenantID, convID, to, blob, conv.Version, h.Debouncer.Clock.Now()); err != nil {
 		if errors.Is(err, ErrVersionConflict) {
 			return false, fmt.Errorf("orchestrator: escalate: conversation %s moved concurrently", convID)
 		}

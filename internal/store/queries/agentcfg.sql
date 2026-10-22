@@ -24,12 +24,13 @@ WHERE tenant_id = $3 AND version = $4;
 SELECT version, created_at, created_by FROM tenant_config_versions
 WHERE tenant_id = $1 ORDER BY version DESC;
 
--- name: InsertAgentTurn :exec
+-- name: InsertAgentTurn :one
 INSERT INTO agent_turns (tenant_id, conversation_id, in_message_ids,
     config_version, provider, model, system_prompt_sha256, request,
     state_before, state_after, tool_calls, guardrail, reply_text,
     latency_ms, prompt_tokens, completion_tokens)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16);
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+RETURNING id;
 
 -- Cross-tenant tenant picker: the SECURITY DEFINER function (migration 0005)
 -- is the only path that lists tenants before any tenant is known; it returns

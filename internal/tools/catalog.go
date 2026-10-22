@@ -25,7 +25,11 @@ import (
 // On a found product the price snapshot (A3-6) is merged into
 // conversations.state as price_snapshot = {variant_id: {price, sale_price}}
 // for every returned variant; order_commit reads its prices from exactly
-// there — never from a request.
+// there — never from a request. The same moment also persists
+// conversations.state.catalog_variants = [{id, sku, attrs}] (T9): the
+// orchestrator's variant-answer heuristic matches the customer's message
+// against these SKUs/attrs and narrows the snapshot when the customer picks
+// one ("blue M") without a further SKU lookup.
 func catalogLookup(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, args json.RawMessage) (string, error) {
 	var a struct {
 		QueryType string `json:"query_type"`
@@ -100,16 +104,32 @@ func catalogLookup(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, a
 }
 
 // persistSnapshot merges the A3-6 price snapshot for the returned variants
-// into conversations.state (merge, never replace — other state keys survive).
+// into conversations.state (merge, never replace — other state keys survive),
+// and persists the matching catalog_variants list (id, sku, attrs) the
+// orchestrator's variant heuristic matches against (T9).
 func persistSnapshot(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, variants []catalogVariant) error {
 	if len(variants) == 0 {
 		return nil
 	}
 	snap := snapshotType{}
+	listed := make([]catalogVariantRef, 0, len(variants))
 	for _, v := range variants {
 		snap[v.ID] = priceEntry{Price: v.Price, SalePrice: v.SalePrice}
+		listed = append(listed, catalogVariantRef{ID: v.ID, SKU: v.SKU, Attrs: json.RawMessage(v.Attrs)})
 	}
-	return mergeStateKey(ctx, tx, tenantID, convID, "price_snapshot", snap)
+	if err := mergeStateKey(ctx, tx, tenantID, convID, "price_snapshot", snap); err != nil {
+		return err
+	}
+	return mergeStateKey(ctx, tx, tenantID, convID, "catalog_variants", listed)
+}
+
+// catalogVariantRef is one conversations.state.catalog_variants entry — the
+// matching data (id, sku, attrs) the orchestrator's variant-answer heuristic
+// reads; prices stay in the A3-6 snapshot (the only price source).
+type catalogVariantRef struct {
+	ID    string          `json:"id"`
+	SKU   string          `json:"sku"`
+	Attrs json.RawMessage `json:"attrs,omitempty"`
 }
 
 // catalog_product / catalogVariant are the §7.2 response shapes.

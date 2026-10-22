@@ -19,72 +19,58 @@ import (
 
 // guardrailStateKeys are the conversations.state keys whose content passes
 // through as guardrail sources: the A3-6 price snapshot and the latest
-// checkout_collect quote. T9 owns persisting them (and clears a quote when
-// checkout_collect fails) — in T7 they are usually absent and nothing is
-// read except these keys, so a reply can never borrow numbers from unrelated
+// checkout_collect quote. T9 persists them (and a failed checkout_collect
+// clears the quote) — in T7 they are usually absent and nothing is read
+// except these keys, so a reply can never borrow numbers from unrelated
 // state (such as the config pin).
 var guardrailStateKeys = []string{"price_snapshot", "quote", "price"}
 
-// turnState is what the turn hands back to the handler's outcome writes.
-type turnState struct {
-	// result is the turn's record (already guardrail-checked), for logging.
-	result agent.TurnResult
-	// stateJSON is the conversation's state WITH this turn's tool writes
-	// (the A3-6 snapshot, the quote) and the resolved config pin restored —
-	// re-read from the row inside the outcome transaction, never rebuilt
-	// from the turn's pre-tool copy: a tool merge that the save would
-	// otherwise overwrite.
-	stateJSON json.RawMessage
-	// configVersion is the turn's pinned version for agent_turns.
-	configVersion int
-	// movedByTurn is set when the turn's own tools moved the conversation
-	// row inside this transaction (an escalate applier's machine
-	// application): the row already carries the final state and version, so
-	// the handler must not save again on top of it.
-	movedByTurn bool
-	movedTo     State
-}
-
-// runAgentTurn resolves the conversation's pinned config (§7.4: the version
-// recorded in conversations.state at creation; a pre-T15 conversation
-// without a pin reads the tenant's ACTIVE version once, here at the turn's
-// start, and the resolved pin is written with the same outcome
-// transaction), builds the prompt, runs the provider loop with the stub
-// executor, applies the guardrail and inserts the agent_turns row — all
-// inside the turn's own transaction. stateAfter is the §7.3 name the
-// conversation moves to in this same outcome (the frozen state machine owns
-// the move — the agent runtime never does; §4 rule 5).
-func (h *Handler) runAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg events.MessageIn, conv Conv, stateAfter State) (turnState, error) {
-	out := turnState{configVersion: -1}
-
-	var state map[string]any
-	if len(conv.State) > 0 {
-		if err := json.Unmarshal(conv.State, &state); err != nil {
-			return out, fmt.Errorf("orchestrator: conversation state unreadable: %w", err)
-		}
-	}
-	if state == nil {
-		state = map[string]any{}
-	}
-
-	// The pinned config version: conversations.state.config_version; a
-	// conversation created before T15 carries no pin and reads the tenant's
-	// ACTIVE version (resolved once, at the turn's start, §7.4).
+// pinnedConfig resolves the conversation's config version (§7.4) and loads
+// the pinned agent config inside the turn's transaction: the version recorded
+// in conversations.state at creation; a pre-T15 conversation without a pin
+// reads the tenant's ACTIVE version once, here at the turn's start, and the
+// resolved pin is written back with the turn's outcome (T15 rule). Fails
+// closed: no settings row means the turn retries rather than running with an
+// unpinned config.
+func pinnedConfig(ctx context.Context, tx pgx.Tx, ev events.Event, state map[string]any) (agentcfg.Config, int, bool, error) {
 	version, pinned := stateInt(state, "config_version")
 	if !pinned {
 		active, err := db.New(tx).GetActiveConfigVersion(ctx, ev.TenantID)
 		if err != nil {
-			return out, fmt.Errorf("orchestrator: resolve active config version: %w", err)
+			return agentcfg.Config{}, 0, false, fmt.Errorf("orchestrator: resolve active config version: %w", err)
 		}
 		version = int(active)
 	}
 	cfg, err := agentcfg.Load(ctx, tx, ev.TenantID, version)
 	if err != nil {
-		return out, fmt.Errorf("orchestrator: load agent config v%d: %w", version, err)
+		return agentcfg.Config{}, 0, false, fmt.Errorf("orchestrator: load agent config v%d: %w", version, err)
 	}
+	return cfg, version, pinned, nil
+}
 
+// agentTurn is one agent runtime run: the pinned config's prompt, the
+// provider loop with the REAL tool registry (T8), the guardrail, and the
+// re-read row state the tools merged or moved — all inside the turn's own
+// transaction. freshState carries the conversation state as a MAP (the row is
+// the truth: a tool's merges — the A3-6 snapshot, the quote — and the
+// resolved config pin are in there); movedByTurn says the turn's own tools
+// MOVED the row (an escalate applier's machine application): such a row
+// already carries its final state and version, so the flow must not save
+// again on top of it.
+type agentTurn struct {
+	result      agent.TurnResult
+	freshState  map[string]any
+	movedByTurn bool
+	movedTo     State
+}
+
+func (h *Handler) runAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg events.MessageIn, conv Conv, cfg agentcfg.Config, version int) (*agentTurn, error) {
 	// Guardrail sources from state (§8 T7: may be absent — pass through what
 	// exists): the A3-6 price snapshot and the current quote.
+	var state map[string]any
+	if err := json.Unmarshal(conv.State, &state); err != nil {
+		return nil, fmt.Errorf("orchestrator: conversation state unreadable: %w", err)
+	}
 	var sources []string
 	for _, key := range guardrailStateKeys {
 		if raw, ok := state[key]; ok {
@@ -94,93 +80,76 @@ func (h *Handler) runAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, 
 		}
 	}
 
-	// The turn: prompt from the pinned config, provider loop, the REAL tool
-	// registry (T8) — all four LLM-visible tools run through the turn's
-	// transaction; escalate changes state through this very handler's
-	// machine applier (the frozen §7.3 names stay in this package).
-	registry := tools.NewRegistry(h.escalateViaMachine)
+	// The turn: prompt from the pinned config, provider loop, the registry —
+	// all four LLM-visible tools run through the turn's transaction; escalate
+	// changes state through this very handler's machine applier (the frozen
+	// §7.3 names stay in this package).
+	registry := h.registry
+	if registry == nil { // direct-constructed handlers (older tests) still get the real tools
+		registry = tools.NewRegistry(h.escalateViaMachine)
+	}
 	result, err := h.TurnRunner.Run(ctx, cfg,
 		[]providers.Message{{Role: providers.RoleUser, Content: msg.Text}},
 		registry.Execute, sources, agent.CallContext{
 			Tx: tx, TenantID: ev.TenantID, ConvID: conv.ID,
 		})
 	if err != nil {
-		return out, fmt.Errorf("orchestrator: agent turn (config v%d): %w", version, err)
+		return nil, fmt.Errorf("orchestrator: agent turn (config v%d): %w", version, err)
 	}
 
-	// Re-read the conversation row inside this transaction: the turn's
-	// tools may have merged state (price snapshot, quote) or MOVED the row
-	// entirely (an escalate). Either way the row is the truth — the
-	// pre-tool copy loses the merges, and a moved row must not be saved
-	// again on top of.
+	// Re-read the conversation row inside this transaction: the turn's tools
+	// may have merged state (price snapshot, quote) or MOVED the row entirely
+	// (an escalate). Either way the row is the truth — the pre-tool copy
+	// loses the merges, and a moved row must not be saved again on top of.
 	fresh, err := Load(ctx, tx, ev.TenantID, conv.ID)
 	if err != nil {
-		return out, fmt.Errorf("orchestrator: reload conversation after turn: %w", err)
+		return nil, fmt.Errorf("orchestrator: reload conversation after turn: %w", err)
 	}
-
-	// One agent_turns row per turn (§6) — the debug pane's record; T9 fills
-	// in_message_ids from the batch's persisted messages and adds the
-	// outbound message and the message.out enqueue to this same outcome.
-	// state_after is the state the outcome ends in: the handler's machine
-	// move (stateAfter), or the turn's own application when it moved the
-	// row itself (an escalate mid-turn).
-	stateFinal := stateAfter
-	if fresh.StateName != conv.StateName {
-		stateFinal = fresh.StateName
-	}
-	if err := insertAgentTurn(ctx, tx, ev, conv, version, string(conv.StateName), string(stateFinal), result); err != nil {
-		return out, err
-	}
-
-	out.result = result
-	out.configVersion = version
-	if fresh.StateName != conv.StateName {
-		// This transaction moved the row during the turn: its state and
-		// version bump stand (escalate); the handler skips its own save.
-		out.movedByTurn = true
-		out.movedTo = fresh.StateName
-		out.stateJSON = fresh.State
-		return out, nil
-	}
-
-	// The state for the handler's save: the row's CURRENT blob (tool merges
-	// intact), with the resolved pin restored when the conversation
-	// pre-dates T15's pinning.
 	var freshState map[string]any
 	if err := json.Unmarshal(fresh.State, &freshState); err != nil {
-		return out, fmt.Errorf("orchestrator: conversation state unreadable after turn: %w", err)
+		return nil, fmt.Errorf("orchestrator: conversation state unreadable after turn: %w", err)
 	}
-	if !pinned {
+	// The resolved pin is restored for pre-T15 rows; pinned rows keep what
+	// the tools merged (mergeStateKey never rewrites the pin, and the map is
+	// the unmarshal of the row blob that carries it).
+	if _, present := freshState["config_version"]; !present {
 		freshState["config_version"] = version
 	}
-	blob, err := json.Marshal(freshState)
-	if err != nil {
-		return out, fmt.Errorf("orchestrator: marshal merged state: %w", err)
+	if fresh.StateName != conv.StateName {
+		// This transaction moved the row during the turn: its state and
+		// version bump stand (escalate); the flow skips its own save.
+		return &agentTurn{result: result, freshState: freshState, movedByTurn: true, movedTo: fresh.StateName}, nil
 	}
-	out.stateJSON = blob
-	return out, nil
+	return &agentTurn{result: result, freshState: freshState}, nil
 }
 
 // insertAgentTurn writes the turn's record row (§6 agent_turns) inside the
 // outcome transaction: the request messages (system prompt included), the
 // prompt hash, the tool calls, the guardrail verdict, the reply and the
-// accounting.
+// accounting, plus in_message_ids — the batch of inbound message rows this
+// turn answered (T9 fills it from the messages persistence).
 func insertAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, conv Conv,
-	configVersion int, stateBefore, stateAfter string, result agent.TurnResult) error {
+	configVersion int, inMessageIDs []uuid.UUID, stateBefore, stateAfter string, result agent.TurnResult) (uuid.UUID, error) {
+	if inMessageIDs == nil {
+		// A legacy turn owns no message rows: an empty ARRAY (not SQL NULL)
+		// keeps cardinality reads well-defined.
+		inMessageIDs = []uuid.UUID{}
+	}
 	request, err := json.Marshal(result.Request)
 	if err != nil {
-		return fmt.Errorf("orchestrator: encode turn request: %w", err)
+		return uuid.Nil, fmt.Errorf("orchestrator: encode turn request: %w", err)
 	}
 	toolCalls, err := json.Marshal(result.ToolCalls)
 	if err != nil {
-		return fmt.Errorf("orchestrator: encode turn tool calls: %w", err)
+		return uuid.Nil, fmt.Errorf("orchestrator: encode turn tool calls: %w", err)
 	}
 	plain := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: s != ""} }
 	clamp := func(v int64) pgtype.Int4 { return pgtype.Int4{Int32: int32(min(v, int64(1<<31-1))), Valid: true} }
-	if err := db.New(tx).InsertAgentTurn(ctx, db.InsertAgentTurnParams{
+	var turnID uuid.UUID
+	turnID, err = db.New(tx).InsertAgentTurn(ctx, db.InsertAgentTurnParams{
 		TenantID:           ev.TenantID,
 		ConversationID:     conv.ID,
-		InMessageIds:       []uuid.UUID{}, // the batch's messages — T9 persists inbound
+		InMessageIds:       inMessageIDs,
 		ConfigVersion:      pgtype.Int4{Int32: int32(configVersion), Valid: configVersion > 0},
 		Provider:           plain(result.Provider),
 		Model:              plain(result.Model),
@@ -194,10 +163,11 @@ func insertAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, conv Conv,
 		LatencyMs:          clamp(result.LatencyMS),
 		PromptTokens:       clamp(int64(result.PromptTokens)),
 		CompletionTokens:   clamp(int64(result.CompletionTokens)),
-	}); err != nil {
-		return fmt.Errorf("orchestrator: insert agent_turns row: %w", err)
+	})
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("orchestrator: insert agent_turns row: %w", err)
 	}
-	return nil
+	return turnID, nil
 }
 
 // marshalGuardrail encodes the guardrail verdict (nil → the explicit

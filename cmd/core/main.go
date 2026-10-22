@@ -93,6 +93,11 @@ func run(log *slog.Logger) error {
 	reg := obs.NewRegistry()
 	debouncer := orchestrator.NewDebouncer(rdb, time.Duration(debounceWindow)*time.Millisecond, orchestrator.RealClock{})
 	handler := orchestrator.NewHandler(debouncer, log, reg)
+	// T9: the pool wraps the order_commit micro-transaction, and the
+	// transcript root (artifacts/transcripts unless TRANSCRIPT_DIR is set)
+	// holds one JSONL per conversation — best-effort demo/eval records.
+	handler.Pool = pool
+	handler.TranscriptDir = envOr("TRANSCRIPT_DIR", "artifacts/transcripts")
 
 	// The agent runtime (T7): provider selection at startup — an explicit
 	// LLM_PROVIDER always wins; empty means deepseek when DEEPSEEK_API_KEY is
