@@ -167,10 +167,12 @@ func (s *Server) loadInventory(ctx context.Context, tenant uuid.UUID) ([]invProd
 
 // invForm carries the preserved inputs + errors for one inventory re-render.
 type invForm struct {
-	Error          string            // page-level banner
+	Error          string            // page-level banner (update paths)
+	ProductErr     string            // product-create field error (inside its form)
 	StockErrors    map[string]string // variant id → field error beside its form
 	VariantProduct string            // product id whose variant form failed
 	VariantErr     string            // variant-create field error
+	UpdateErr      string            // product/variant update error (inside the product card)
 	Values         map[string]string // preserved inputs (title/description/specs/sku/price/...)
 	ImportErrors   []inventory.RowError
 	ImportNotice   string
@@ -296,10 +298,10 @@ func (s *Server) serveProductCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, inventory.ErrNoTitle):
-			form.Error = "title is required"
+			form.ProductErr = "title is required"
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity, form)
 		case errors.Is(err, inventory.ErrBadSpecs):
-			form.Error = "specs must be valid JSON"
+			form.ProductErr = "specs must be valid JSON"
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity, form)
 		default:
 			s.fail(w, err)
@@ -523,7 +525,7 @@ func (s *Server) serveProductUpdate(w http.ResponseWriter, r *http.Request) {
 			s.pageNotFound(w)
 		case errors.Is(err, inventory.ErrBadSpecs):
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity,
-				&invForm{Error: "specs must be valid JSON", Values: map[string]string{}})
+				&invForm{UpdateErr: "specs must be valid JSON", Values: map[string]string{}})
 		default:
 			s.fail(w, err)
 		}
@@ -561,7 +563,7 @@ func (s *Server) serveVariantUpdate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity,
-				&invForm{Error: "price must be a number", Values: map[string]string{}})
+				&invForm{UpdateErr: "price must be a number", Values: map[string]string{}})
 			return
 		}
 		upd.Price = &v
@@ -577,7 +579,7 @@ func (s *Server) serveVariantUpdate(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity,
-				&invForm{Error: "sale_price must be a number", Values: map[string]string{}})
+				&invForm{UpdateErr: "sale_price must be a number", Values: map[string]string{}})
 			return
 		}
 		upd.SalePrice = &v
@@ -594,11 +596,11 @@ func (s *Server) serveVariantUpdate(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, inventory.ErrBadPrice):
 			name, _ := s.probeTenant(r.Context(), tenant)
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity,
-				&invForm{Error: "price must be a finite number ≥ 0 that fits numeric(12,2)", Values: map[string]string{}})
+				&invForm{UpdateErr: "price must be a finite number ≥ 0 that fits numeric(12,2)", Values: map[string]string{}})
 		case errors.Is(err, inventory.ErrBadAttrs):
 			name, _ := s.probeTenant(r.Context(), tenant)
 			s.renderInventory(w, r, tenant, name, http.StatusUnprocessableEntity,
-				&invForm{Error: "attrs must be a JSON object", Values: map[string]string{}})
+				&invForm{UpdateErr: "attrs must be a JSON object", Values: map[string]string{}})
 		default:
 			s.fail(w, err)
 		}
@@ -667,11 +669,13 @@ func (s *Server) serveVariantEdit(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	pid := ""
 outer:
 	for _, p := range products {
 		for _, v := range p.Variants {
 			if v.ID == id.String() {
 				row = v
+				pid = p.ID
 				found = true
 				break outer
 			}
@@ -681,7 +685,7 @@ outer:
 		s.dbErr(w, pgx.ErrNoRows)
 		return
 	}
-	s.renderFragment(w, "inv-variant-edit", map[string]any{"TenantID": tenant.String(), "Variant": row})
+	s.renderFragment(w, "inv-variant-edit", map[string]any{"TenantID": tenant.String(), "ProductID": pid, "Variant": row})
 }
 
 // readUploadFile extracts the "file" part of a multipart upload (the same

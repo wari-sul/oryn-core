@@ -19,7 +19,7 @@
 <div class="row g-3">
 <div class="col-md-8">
 <div class="card"><div class="card-body">
-<form hx-post="/t/{{$tid}}/config" hx-swap="none">
+<form id="config-form" hx-post="/t/{{$tid}}/config" hx-select="#config-form" hx-target="#config-form" hx-swap="outerHTML">
 <input type="hidden" name="expected_version" value="{{$f.ExpectedVersion}}">
 <h3>Agent</h3>
 <div class="mb-2"><label class="form-label">Name</label>
@@ -135,10 +135,11 @@
 <h3>Handover</h3>
 <div class="mb-2"><label class="form-label">Keywords</label>
 <div id="kw-rows">
-{{range $f.Keywords}}<div data-row class="d-flex gap-2 mb-1">
-<input type="text" name="handover.keywords" class="form-control" value="{{.}}">
+{{range $i, $kw := $f.Keywords}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="handover.keywords" class="form-control" value="{{$kw}}">
 <button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
-</div>{{end}}
+</div>
+{{with $f.Err (printf "handover.keywords[%d]" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}{{end}}
 </div>
 <button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/kw-row" hx-target="#kw-rows" hx-swap="beforeend">Add keyword</button>
 {{with $f.Err "handover.keywords"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
@@ -151,10 +152,11 @@
 <h3>Guardrails</h3>
 <div class="mb-2"><label class="form-label">Banned topics</label>
 <div id="banned-rows">
-{{range $f.Banned}}<div data-row class="d-flex gap-2 mb-1">
-<input type="text" name="guardrails.banned_topics" class="form-control" value="{{.}}">
+{{range $i, $t := $f.Banned}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="guardrails.banned_topics" class="form-control" value="{{$t}}">
 <button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
-</div>{{end}}
+</div>
+{{with $f.Err (printf "guardrails.banned_topics[%d]" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}{{end}}
 </div>
 <button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/banned-row" hx-target="#banned-rows" hx-swap="beforeend">Add topic</button>
 {{with $f.Err "guardrails.banned_topics"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
