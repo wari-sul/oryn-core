@@ -8,11 +8,10 @@ package console
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"log/slog"
 	"net"
@@ -73,21 +72,42 @@ func CheckAddr(addr string) (host string, remote bool, err error) {
 
 // Server hosts the JSON console API on the app pool.
 type Server struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
 	token string
-	log  *slog.Logger
-	// SecureCookies marks T17's session cookie Secure (use behind a
-	// TLS-terminating proxy, together with the REMOTE allowance of CheckAddr).
-	// T15 only carries the operator's choice here: the API still takes the
-	// bearer header only, no cookies exist yet.
+	log   *slog.Logger
+	// SecureCookies marks the session cookie Secure (use behind a
+	// TLS-terminating proxy, together with the REMOTE allowance of
+	// CheckAddr).
 	SecureCookies bool
+	// GatewayURL is where the inbox composer POSTs its signed mock
+	// webhooks (GATEWAY_URL, default the loopback gateway). Tests point
+	// it at an httptest gateway.
+	GatewayURL string
+	// MockSecret resolves the mock channel accounts' secret_ref at
+	// request time (HMAC_MOCK_SECRET); empty means inbox sends answer
+	// 500 with a clear log until the env is set.
+	MockSecret []byte
+	// SessionTTL is the login session lifetime (default 12 h). Tests
+	// shrink it to prove expiry; production never touches it.
+	SessionTTL time.Duration
+	// Sessions is the in-memory session store (restarts invalidate).
+	Sessions *Sessions
+
+	tmpl *template.Template
 }
 
 func New(pool *pgxpool.Pool, adminToken string, log *slog.Logger, secureCookies bool) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{pool: pool, token: adminToken, log: log, SecureCookies: secureCookies}
+	s := &Server{
+		pool: pool, token: adminToken, log: log,
+		SecureCookies: secureCookies,
+		SessionTTL:    sessionTTLDefault,
+		Sessions:      newSessions(),
+	}
+	enrichServer(s, log)
+	return s
 }
 
 // Handler returns the console's HTTP handler, having validated the address
@@ -116,6 +136,23 @@ func Handler(pool *pgxpool.Pool, addr string, adminToken string, log *slog.Logge
 	}
 	s := New(pool, adminToken, log, secureCookies)
 
+	mux, err := s.BuildMux()
+	if err != nil {
+		return nil, err
+	}
+	return mux, nil
+}
+
+// BuildMux parses the templates and returns the console's mux. Exported so
+// tests can tune the server (GatewayURL, MockSecret, Sessions) before
+// wiring; Handler is the production entry point (addr check + New).
+func (s *Server) BuildMux() (*http.ServeMux, error) {
+	tmpl, err := parseTemplates()
+	if err != nil {
+		return nil, fmt.Errorf("console: parse templates: %w", err)
+	}
+	s.tmpl = tmpl
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		hctx, cancel := context.WithTimeout(r.Context(), time.Second)
@@ -131,27 +168,28 @@ func Handler(pool *pgxpool.Pool, addr string, adminToken string, log *slog.Logge
 	mux.HandleFunc("PUT /api/tenants/{tenant}/config", s.guard(s.putConfig))
 	mux.HandleFunc("GET /api/tenants/{tenant}/config/versions", s.guard(s.listConfigVersions))
 	registerInventoryRoutes(mux, s)
+	registerInboxRoutes(mux, s)
 	return mux, nil
 }
 
-// guard enforces the bearer token with a constant-time compare (both sides
-// hashed first, so the token's length leaks no timing) on every /api/* route.
-// T15 accepts only the header; T17 extends the same endpoints to session
-// cookies, with CSRF checks on state-changing cookie-authenticated requests.
+// guard enforces auth on every /api/* route and state-changing console
+// route: EITHER the bearer header (T15) OR a valid unexpired session cookie
+// (T17). A request carrying both authenticates as bearer. Requests
+// authenticated by the cookie must pass the CSRF checks on state-changing
+// methods (HX-Request + same-origin Origin); header-authenticated requests
+// skip CSRF. Anything else is 401 JSON.
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		given, ok := cutBearer(r.Header.Get("Authorization"))
-		if !ok {
+		kind := s.authenticate(r)
+		if kind == authNone {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", nil)
 			return
 		}
-		want := sha256.Sum256([]byte(s.token))
-		got := sha256.Sum256([]byte(given))
-		if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
-			writeErr(w, http.StatusUnauthorized, "unauthorized", nil)
+		if kind == authCookie && isStateChanging(r.Method) && !csrfOK(r) {
+			writeErr(w, http.StatusForbidden, "CSRF check failed (the request needs the HX-Request header and a same-origin Origin)", nil)
 			return
 		}
-		next(w, r)
+		next(w, withAuthKind(r, kind))
 	}
 }
 
@@ -171,7 +209,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string, errs agentcfg.ValidationErrors) {
 	body := struct {
-		Error  string                   `json:"error,omitempty"`
+		Error  string                    `json:"error,omitempty"`
 		Errors agentcfg.ValidationErrors `json:"errors,omitempty"`
 	}{Error: msg, Errors: errs}
 	writeJSON(w, status, body)
@@ -416,7 +454,11 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// createdBy names who authored a save. T15 has no login (the bearer token is
-// the single admin credential), so saves record "admin-api"; T17's session
-// will pass its own subject through.
-func createdBy(r *http.Request) string { return "admin-api" }
+// createdBy names who authored a save: session logins sign their own name,
+// the bearer header keeps the T15 subject.
+func createdBy(r *http.Request) string {
+	if authKindOf(r) == authCookie {
+		return "console-session"
+	}
+	return "admin-api"
+}

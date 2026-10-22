@@ -1,0 +1,58 @@
+{{define "page-inbox"}}<!doctype html>
+<html lang="en">
+<head><title>{{.TenantName}} inbox — Orphis console</title>{{template "head" .}}</head>
+<body class="d-flex flex-column">
+<div class="page"><div class="page-wrapper">
+{{template "navbar" .}}
+<div class="page-header d-print-none"><div class="container-xl">
+<div class="row g-2 align-items-center"><div class="col">
+<h2 class="page-title">{{.TenantName}} — test inbox</h2>
+<div class="text-secondary">Tenant <code>{{.TenantID}}</code> · mock channel · replies arrive over SSE</div>
+</div>
+<div class="col-auto ms-auto d-print-none"><div class="btn-list">
+<button class="btn btn-primary" hx-post="/t/{{.TenantID}}/customers" hx-swap="none">New test customer</button>
+</div></div>
+</div>
+</div></div>
+<div class="page-body"><div class="container-xl">
+{{if .Notice}}<div class="alert alert-warning" role="alert">{{.Notice}}</div>{{end}}
+<div class="row g-3">
+<div class="col-md-4">
+<div class="card"><div class="card-header"><h3 class="card-title">Conversations</h3></div>
+<div id="conv-list" class="list-group list-group-flush" hx-get="/t/{{.TenantID}}/convs" hx-trigger="every 2s">{{template "convs" .ConvList}}</div>
+</div>
+</div>
+<div class="col-md-8">
+{{if .Conv}}
+<div class="card"><div class="card-header"><div>
+<h3 class="card-title">{{.Conv.CustomerName}} <span class="text-secondary">{{.Conv.CustomerExternal}}</span></h3>
+<div class="card-subtitle">State <span class="badge bg-blue">{{.Conv.StateName}}</span> · conversation <code>{{.Conv.ID}}</code></div>
+</div></div>
+<div class="card-body">
+<div id="chat" hx-ext="sse" sse-connect="/t/{{.TenantID}}/c/{{.Conv.ID}}/events" sse-swap="message">{{template "messages" .Messages}}</div>
+</div>
+<div class="card-footer">
+<form hx-post="/t/{{.TenantID}}/c/{{.Conv.ID}}/send" hx-target="#chat" hx-swap="innerHTML" hx-on::after-request="if(event.detail.successful) this.reset()">
+<div class="input-group">
+<input type="text" name="text" class="form-control" placeholder="Message as the customer…" autocomplete="off" maxlength="2000" required>
+<button type="submit" class="btn btn-primary">Send</button>
+</div>
+</form>
+</div>
+</div>
+<div class="card mt-3"><div class="card-header"><h3 class="card-title">Debug pane</h3>
+<div class="ms-auto"><button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{.TenantID}}/c/{{.Conv.ID}}/debug" hx-target="#debug" hx-swap="innerHTML">Load turns</button></div>
+</div>
+<div class="card-body" id="debug"><p class="text-secondary">Shows the latest agent turns: config version, system prompt, tool calls, guardrail, latency, tokens — and the order, if one exists.</p></div>
+</div>
+{{else}}
+<div class="card"><div class="card-body empty"><p class="empty-title">No conversation selected</p>
+<p class="empty-subtitle text-secondary">Pick one on the left, or create a new test customer to start chatting.</p></div></div>
+{{end}}
+</div>
+</div>
+</div></div>
+</div></div>
+</body>
+</html>
+{{end}}

@@ -1,0 +1,17 @@
+{{define "head"}}<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/tabler.min.css">
+<script src="/static/htmx.min.js"></script>
+<script src="/static/ext/sse.js"></script>
+<script src="/static/tabler.min.js" defer></script>{{end}}
+
+{{define "navbar"}}<header class="navbar navbar-expand-md d-print-none">
+<div class="container-xl">
+<h1 class="navbar-brand navbar-brand-autodark d-none-navbar-horizontal pe-0 pe-md-3">Orphis console</h1>
+<div class="navbar-nav flex-row order-md-last">
+<div class="nav-item d-none d-md-flex me-3"><div class="btn-list">
+<a href="/" class="btn">Tenants</a>
+<button class="btn btn-outline-danger" hx-post="/logout" hx-swap="none">Log out</button>
+</div></div>
+</div>
+</div>
+</header>{{end}}
