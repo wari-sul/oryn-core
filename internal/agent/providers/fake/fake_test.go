@@ -297,12 +297,13 @@ rules:
 }
 
 // TestRulesRejectsBadShape: malformed decks are startup errors — a rule with
-// neither/both tool+reply, an unknown matcher shape, a bad regex, pattern and
-// any_of together.
+// neither/both tool+reply, args on a reply rule, an unknown matcher shape, a
+// bad regex, pattern and any_of together.
 func TestRulesRejectsBadShape(t *testing.T) {
 	for name, yaml := range map[string]string{
 		"both tool and reply": "rules:\n  - any_of: [a]\n    tool: t\n    reply: r\n",
 		"neither":             "rules:\n  - any_of: [a]\n",
+		"reply and args":      "rules:\n  - any_of: [a]\n    reply: r\n    args:\n      k: v\n",
 		"pattern+any_of":      "rules:\n  - pattern: a\n    any_of: [b]\n    reply: r\n",
 		"empty matcher":       "rules:\n  - reply: r\n",
 		"bad regex":           "rules:\n  - pattern: [{regex: \"(unclosed\"}]\n    reply: r\n",
@@ -312,5 +313,24 @@ func TestRulesRejectsBadShape(t *testing.T) {
 		if _, err := LoadRules([]byte(yaml)); err == nil {
 			t.Errorf("%s: deck loaded without error", name)
 		}
+	}
+}
+
+// TestRulesSubstituteSinglePass: a matched hit may itself contain a
+// {{placeholder}} (it comes from the user's message); the substitution reads
+// the template once and never rescans what it substitutes, so such a hit
+// lands verbatim regardless of which variable the map yields first.
+func TestRulesSubstituteSinglePass(t *testing.T) {
+	deck, err := LoadRules([]byte(strings.Join([]string{`
+rules:
+  - any_of: [{regex: "msg.*bye"}]
+    reply: "got: {{hit}}"
+`}, "\n")))
+	if err != nil {
+		t.Fatalf("load mini deck: %v", err)
+	}
+	resp := ask(t, deck, "msg {{name}} bye")
+	if resp.Text != "got: msg {{name}} bye" {
+		t.Errorf("resp.Text = %q, want the hit verbatim", resp.Text)
 	}
 }

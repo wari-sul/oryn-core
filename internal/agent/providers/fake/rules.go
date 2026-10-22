@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -84,9 +86,9 @@ func (m orMatcher) match(lower string) (string, bool) {
 }
 
 // LoadRules decodes the fixtures/fake_rules.yaml format. It is strict about
-// shape (every rule needs a pattern or any_of, exactly one of tool/reply, a
-// valid regex) — a malformed rules file is a startup error, never a silent
-// half-deck.
+// shape (every rule needs a pattern or any_of, exactly one of tool/reply,
+// args only alongside a tool, a valid regex) — a malformed rules file is a
+// startup error, never a silent half-deck.
 func LoadRules(data []byte) (*Rules, error) {
 	var raw struct {
 		Rules []struct {
@@ -118,6 +120,8 @@ func LoadRules(data []byte) (*Rules, error) {
 			return nil, fmt.Errorf("fake: rule %d has neither tool nor reply", i)
 		case r.Tool != "" && r.Reply != "":
 			return nil, fmt.Errorf("fake: rule %d has both tool and reply", i)
+		case r.Reply != "" && r.Args != nil:
+			return nil, fmt.Errorf("fake: rule %d has reply and args", i)
 		case r.Tool != "":
 			tool, args = r.Tool, r.Args
 		}
@@ -348,12 +352,16 @@ func substituteArgs(args map[string]any, vars map[string]string) (json.RawMessag
 	return b, nil
 }
 
-// substitute replaces {{var}} once for each known variable; unknown
+// substitute replaces {{var}} in a single left-to-right pass, so a
+// substituted value is never rescanned (a {{placeholder}} inside the user
+// message — and therefore inside {{hit}}, {{name}}, … — survives verbatim)
+// and the result does not depend on map iteration order. Unknown
 // placeholders pass through unchanged (the loader never errors on a rule's
 // text).
 func substitute(s string, vars map[string]string) string {
-	for name, value := range vars {
-		s = strings.ReplaceAll(s, "{{"+name+"}}", value)
+	pairs := make([]string, 0, len(vars)*2)
+	for _, name := range slices.Sorted(maps.Keys(vars)) {
+		pairs = append(pairs, "{{"+name+"}}", vars[name])
 	}
-	return s
+	return strings.NewReplacer(pairs...).Replace(s)
 }
