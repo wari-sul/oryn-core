@@ -15,12 +15,17 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/deepseek"
+	fake "github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/fake"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/console"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
@@ -87,6 +92,22 @@ func run(log *slog.Logger) error {
 	reg := obs.NewRegistry()
 	debouncer := orchestrator.NewDebouncer(rdb, time.Duration(debounceWindow)*time.Millisecond, orchestrator.RealClock{})
 	handler := orchestrator.NewHandler(debouncer, log, reg)
+
+	// The agent runtime (T7): provider selection at startup — an explicit
+	// LLM_PROVIDER always wins; empty means deepseek when DEEPSEEK_API_KEY is
+	// set, else the fake provider. A misconfiguration fails here, not on the
+	// first message.
+	provider, providerName, model, err := selectProvider(log)
+	if err != nil {
+		return err
+	}
+	handler.TurnRunner = &agent.Runner{
+		Provider:     provider,
+		Tools:        []providers.ToolDef{}, // the §7.2 tools land in T8 — order_commit is never offered to the model (A3-6)
+		MaxSteps:     agent.DefaultMaxSteps,
+		ProviderName: providerName,
+		Model:        model,
+	}
 
 	host, _ := os.Hostname()
 	consumer, err := queue.NewConsumer(pool, queue.Config{
@@ -230,4 +251,84 @@ func startConsole(log *slog.Logger, pool *pgxpool.Pool) (string, http.Handler, e
 		return "", nil, nil
 	}
 	return addr, handler, nil
+}
+
+// defaultRulesFile is the rules-mode deck the fake provider ships with
+// (fixtures never ship in deployed binaries — core loads it from disk at
+// startup, and a missing file is a startup error, not an empty deck).
+const defaultRulesFile = "fixtures/fake_rules.yaml"
+
+// selectProvider reads the provider env (§8 T7, §8 T14 precedence):
+//
+//	LLM_PROVIDER explicit ("fake" | "deepseek") wins;
+//	empty        → "deepseek" when DEEPSEEK_API_KEY is set, else "fake".
+//
+// The selected provider and its model are returned for the startup log and
+// for the agent_turns rows. `Providers fake` is the default for tests and CI;
+// deepseek is the demo provider — a missing key/model fails here, never
+// mid-conversation.
+func selectProvider(log *slog.Logger) (providers.Provider, string, string, error) {
+	chosen := strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROVIDER")))
+	if chosen == "" {
+		if os.Getenv("DEEPSEEK_API_KEY") != "" {
+			chosen = "deepseek"
+		} else {
+			chosen = "fake"
+		}
+	}
+	switch chosen {
+	case "deepseek":
+		client, err := deepseek.New(
+			envOr("DEEPSEEK_BASE_URL", ""),
+			os.Getenv("DEEPSEEK_API_KEY"),
+			os.Getenv("DEEPSEEK_MODEL"),
+		)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("provider deepseek: %w", err)
+		}
+		log.Info("core: LLM provider selected", "provider", "deepseek", "model", client.Model, "base_url", client.BaseURL)
+		return client, "deepseek", client.Model, nil
+
+	case "fake":
+		mode := strings.ToLower(strings.TrimSpace(envOr("FAKE_MODE", "rules")))
+		switch mode {
+		case "scripted":
+			script := os.Getenv("FAKE_SCRIPT")
+			if script == "" {
+				return nil, "", "", errors.New("provider fake: FAKE_MODE=scripted needs FAKE_SCRIPT (the path of the script to load, e.g. fixtures/demo_script.yaml)")
+			}
+			data, err := os.ReadFile(script)
+			if err != nil {
+				return nil, "", "", fmt.Errorf("provider fake: read FAKE_SCRIPT %s: %w", script, err)
+			}
+			prov, err := fake.NewScriptedFromYAML(data)
+			if err != nil {
+				return nil, "", "", fmt.Errorf("provider fake: scripted %s: %w", script, err)
+			}
+			log.Info("core: LLM provider selected", "provider", "fake", "mode", "scripted", "script", script)
+			return prov, "fake", "fake-scripted", nil
+
+		case "rules":
+			rules := os.Getenv("FAKE_SCRIPT")
+			if rules == "" {
+				rules = defaultRulesFile
+			}
+			data, err := os.ReadFile(rules)
+			if err != nil {
+				return nil, "", "", fmt.Errorf("provider fake: rules file %s not found (run core from the repo root or set FAKE_SCRIPT): %w", rules, err)
+			}
+			prov, err := fake.LoadRules(data)
+			if err != nil {
+				return nil, "", "", fmt.Errorf("provider fake: rules %s: %w", rules, err)
+			}
+			log.Info("core: LLM provider selected", "provider", "fake", "mode", "rules", "rules", rules)
+			return prov, "fake", "fake-rules", nil
+
+		default:
+			return nil, "", "", fmt.Errorf("provider fake: FAKE_MODE %q is not one of \"rules\" or \"scripted\"", mode)
+		}
+
+	default:
+		return nil, "", "", fmt.Errorf("provider %q is not one of \"fake\" or \"deepseek\" (LLM_PROVIDER)", chosen)
+	}
 }
