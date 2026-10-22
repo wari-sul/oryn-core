@@ -130,6 +130,7 @@ func Handler(pool *pgxpool.Pool, addr string, adminToken string, log *slog.Logge
 	mux.HandleFunc("GET /api/tenants/{tenant}/config", s.guard(s.getConfig))
 	mux.HandleFunc("PUT /api/tenants/{tenant}/config", s.guard(s.putConfig))
 	mux.HandleFunc("GET /api/tenants/{tenant}/config/versions", s.guard(s.listConfigVersions))
+	registerInventoryRoutes(mux, s)
 	return mux, nil
 }
 
