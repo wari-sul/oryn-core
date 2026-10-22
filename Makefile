@@ -54,7 +54,15 @@ smoke-live: ## OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY)
 	$(call stub,T13)
 
 demo: ## gateway + core (core serves the console / test inbox)
-	$(call stub,T14)
+	./scripts/demo.sh
 
 demo-check: ## scripted demo walk-through, fake provider (CI)
-	$(call stub,T14)
+	@token=$${ADMIN_TOKEN:-}; \
+	if [ -z "$$token" ] || [ "$$token" = "dev-admin-token-change-me" ]; then \
+	  token=$$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'); \
+	fi; \
+	ADMIN_TOKEN="$$token" \
+	LLM_PROVIDER=fake FAKE_MODE=scripted FAKE_SCRIPT=fixtures/demo_script.yaml \
+	GATEWAY_PORT=18081 CONSOLE_ADDR=127.0.0.1:18082 CORE_METRICS_PORT=18090 GATEWAY_URL=http://127.0.0.1:18081 \
+	HMAC_MOCK_SECRET="$${HMAC_MOCK_SECRET:-dev-demo-check-secret}" \
+	go run ./cmd/sim demo-check

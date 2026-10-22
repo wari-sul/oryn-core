@@ -27,7 +27,14 @@ func main() {
 		}
 		return
 	}
-	fmt.Fprintln(os.Stderr, "sim: commands: seed, ack-smoke (the simulator itself lands in T11)")
+	if len(os.Args) > 1 && os.Args[1] == "demo-check" {
+		if err := demoCheck(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "sim demo-check:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	fmt.Fprintln(os.Stderr, "sim: commands: seed, ack-smoke, demo-check (the simulator itself lands in T11)")
 	os.Exit(1)
 }
 
