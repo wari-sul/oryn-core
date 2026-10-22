@@ -82,7 +82,9 @@ func TestScriptedSequence(t *testing.T) {
 }
 
 // TestScriptedFromFile: the shipped demo script loads and its steps come out
-// in order (the demo-check provider, T14).
+// in order (the demo-check provider, T14): six steps over the first three
+// Flow A lines; the affirm commits deterministically (T9), so the script
+// stops at the quote confirmation and anything past step 6 is ClosingReply.
 func TestScriptedFromFile(t *testing.T) {
 	data, err := os.ReadFile(fixturePath("demo_script.yaml"))
 	if err != nil {
@@ -102,8 +104,6 @@ func TestScriptedFromFile(t *testing.T) {
 		{reply: "in stock"},
 		{tool: "checkout_collect"},
 		{reply: "total ৳1,350"},
-		{reply: "confirming your order"},
-		{reply: "order is confirmed"},
 	}
 	for i, step := range want {
 		r, err := s.Complete(ctx(), nil, nil)
@@ -122,7 +122,7 @@ func TestScriptedFromFile(t *testing.T) {
 		}
 	}
 	if r, err := s.Complete(ctx(), nil, nil); err != nil || r.Text != ClosingReply {
-		t.Fatalf("after 8 steps = (%+v, %v), want the closing reply", r, err)
+		t.Fatalf("after 6 steps = (%+v, %v), want the closing reply", r, err)
 	}
 }
 

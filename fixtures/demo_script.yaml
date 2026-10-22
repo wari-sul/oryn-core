@@ -4,9 +4,21 @@
 # Each step is exactly ONE provider turn: the provider returns precisely this
 # reply text or tool call, in order. Only the LLM-provider turns are scripted —
 # tool results arrive from the tools, and the orchestrator invokes order_commit
-# itself (step 7's comment marks where). Prices/stock in the fixed texts are the
-# Dhaka Threads seed values, so the quote total asserted by demo-check matches
-# checkout_collect's server-computed quote: 1290 × 1 + 60 (inside Dhaka) = 1350.
+# itself deterministically (the affirm message's turn never runs the provider,
+# so the script stops at the quote confirmation). Prices/stock in the fixed
+# texts are the Dhaka Threads seed values, so the quote total asserted by
+# demo-check matches checkout_collect's server-computed quote:
+# 1290 × 1 + 60 (inside Dhaka) = 1350.
+#
+# The driver (cmd/sim demo-check) feeds four customer lines; each consumes
+# the tool-loop steps of exactly one turn:
+#   1. "apne ki panjabi ache?" → steps 1-2 (catalog_lookup + variant reply)
+#   2. "blue M please"         → steps 3-4 (stock_check + checkout ask)
+#   3. "Rahim Uddin, 01712345678, House 12, Road 3, Dhanmondi, Dhaka"
+#                              → steps 5-6 (checkout_collect + quote reply)
+#   4. "yes, please confirm"   → deterministic commitOrderTurn (no scripted
+#      step): the conversation reaches confirmed and the reply carries the
+#      receipt with the order number.
 steps:
   # Step 1 — customer asked about a product ("apne ki panjabi ache?").
   # Agent calls catalog_lookup with a text query for the keyword.
@@ -15,8 +27,8 @@ steps:
       query_type: "text"
       text: "panjabi"
 
-  # Step 2 — catalog result arrived; agent asks which variant (product_lookup
-  # → variant_select).
+  # Step 2 — catalog result arrived; agent names the variants
+  # (greeting → product_lookup).
   - reply: "We have the Flash Sale Panjabi in blue — size M (PJB-BLU-M) and size L (PJB-BLU-L), sale price ৳1,290. Which size would you like — M or L?"
 
   # Step 3 — customer picked a size ("blue M please"); agent confirms
@@ -41,14 +53,7 @@ steps:
 
   # Step 6 — quote arrived from the tool result; agent reads the total and the
   # COD payment method from it and asks to confirm.
+  # (checkout_collect's quote lands in conversations.state alongside the
+  # contact and the narrowed price snapshot, so the next message — the
+  # affirm — commits deterministically with no further scripted step.)
   - reply: "Thank you, Rahim! Here is your quote: 1 × Flash Sale Panjabi (PJB-BLU-M) = ৳1,290, inside-Dhaka delivery = ৳60 — total ৳1,350, paid as Cash on Delivery. Shall I confirm the order?"
-
-  # Step 7 — customer confirms ("yes, please confirm"); the agent acks. This is
-  # the last scripted turn BEFORE the orchestrator's order_commit (which is
-  # never LLM-invoked, so the script stops here for that step).
-  - reply: "Perfect — confirming your order now. One moment, please."
-
-  # Step 8 — final turn after the orchestrator's order_commit: the agent sends
-  # the receipt/confirmation reply (the order number comes from receipt_json,
-  # appended by the turn guardrail).
-  - reply: "Your Cash on Delivery order is confirmed — total ৳1,350, payable on delivery. Thank you for shopping with Dhaka Threads!"

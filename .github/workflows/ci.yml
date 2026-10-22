@@ -42,6 +42,14 @@ jobs:
         env:
           DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
           REDIS_URL: redis://localhost:6379
+      - run: make demo-check
+        env:
+          DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
+          REDIS_URL: redis://localhost:6379
+        # demo-check (CP3 gate): starts the real gateway + core as
+        # subprocesses on fixed ports (18081/18082/18090) with the scripted
+        # fake provider — no network, no extra services beyond the
+        # postgres:16 + redis:7 already above. Runtime ~1 min warm.
       - name: sqlc drift check
         # porcelain also catches new (untracked) generated files; git diff does not
         run: make sqlc && git status --porcelain && test -z "$(git status --porcelain)"
