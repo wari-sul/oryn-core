@@ -69,7 +69,8 @@ func toolCall(id, name, args string) map[string]any {
 // TestToolCallParsing: the parsed Response carries content, every tool call's
 // id/name/arguments (the arguments JSON string becomes a raw JSON document),
 // and the usage block. The request asserts the OpenAI wire shape and
-// tool_choice "auto" (never "required" — a 400 trap in thinking mode).
+// tool_choice "auto" with tools present (never "required" — a 400 trap in
+// thinking mode).
 func TestToolCallParsing(t *testing.T) {
 	var reqBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,8 +96,8 @@ func TestToolCallParsing(t *testing.T) {
 		} else if role := msgs[2].(map[string]any)["role"]; role != "tool" {
 			t.Errorf("message[2] role = %v", role)
 		}
-		if tools, _ := reqBody["tools"].([]any); len(tools) != 0 {
-			t.Errorf("empty tool list sent %v tools", tools)
+		if tools, _ := reqBody["tools"].([]any); len(tools) != 1 {
+			t.Errorf("sent %v tools, want the one registered tool", tools)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(completionBody("", toolCall("call_9", "stock_check", `{"variant_id":"v1"}`))))
@@ -109,7 +110,8 @@ func TestToolCallParsing(t *testing.T) {
 		{Role: providers.RoleUser, Content: "stock koto?"},
 		{Role: providers.RoleTool, ToolCallID: "call_8", Name: "catalog_lookup", Content: `{"found":true}`},
 	}
-	resp, err := c.Complete(context.Background(), msgs, nil)
+	tools := []providers.ToolDef{{Name: "stock_check", Description: "look up stock"}}
+	resp, err := c.Complete(context.Background(), msgs, tools)
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -124,6 +126,55 @@ func TestToolCallParsing(t *testing.T) {
 	}
 	if resp.Tokens.Prompt != 11 || resp.Tokens.Completion != 3 {
 		t.Fatalf("usage = %+v", resp.Tokens)
+	}
+}
+
+// TestToolChoiceOnlyWithTools (round 2 finding): tool_choice may only ride
+// along with a tools field — the API can reject tool_choice "auto" with no
+// tools, and the production wiring passes an empty tool list until T8. The
+// request key is asserted structurally (map presence), not by string match.
+func TestToolChoiceOnlyWithTools(t *testing.T) {
+	var reqRaw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("body: %v", err)
+			http.Error(w, "bad", 400)
+			return
+		}
+		reqRaw = raw
+		_, _ = w.Write([]byte(completionBody("ok")))
+	}))
+	defer srv.Close()
+
+	c := newClient(t, srv.URL)
+
+	// Empty tool list: neither tools nor tool_choice in the JSON body.
+	if _, err := c.Complete(context.Background(), nil, nil); err != nil {
+		t.Fatalf("Complete (no tools): %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqRaw, &body); err != nil {
+		t.Fatalf("decode request body: %v", err)
+	}
+	if _, present := body["tool_choice"]; present {
+		t.Errorf("tool_choice sent with an empty tool list: body %s", reqRaw)
+	}
+	if _, present := body["tools"]; present {
+		t.Errorf("tools sent with an empty tool list: body %s", reqRaw)
+	}
+
+	// Tools present: tool_choice "auto" must be there.
+	if _, err := c.Complete(context.Background(), nil, []providers.ToolDef{
+		{Name: "stock_check", Description: "look up stock"},
+	}); err != nil {
+		t.Fatalf("Complete (with tools): %v", err)
+	}
+	if err := json.Unmarshal(reqRaw, &body); err != nil {
+		t.Fatalf("decode request body: %v", err)
+	}
+	if got, present := body["tool_choice"]; !present || got != "auto" {
+		t.Errorf("tool_choice = %v (present %v), want \"auto\"", got, present)
 	}
 }
 

@@ -94,18 +94,27 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Err }
 
 // Complete POSTs {base}/v1/chat/completions with the OpenAI-shaped messages
-// and tools and tool_choice "auto", and parses choices[0].message. Exactly
-// one retry happens when the first attempt hits a timeout, 429 or 5xx; every
-// other 4xx yields immediately.
+// and tools, and parses choices[0].message. When tools are present the
+// request pins tool_choice to "auto" (never "required" — a 400 trap in
+// thinking mode); with no tools it omits both fields. Exactly one retry
+// happens when the first attempt hits a timeout, 429 or 5xx; every other 4xx
+// yields immediately.
 func (c *Client) Complete(ctx context.Context, msgs []providers.Message, tools []providers.ToolDef) (providers.Response, error) {
 	if c.HTTP == nil {
 		return providers.Response{}, errors.New("deepseek: client is not usable — build with New")
+	}
+	// tool_choice insists on a tools field: with an empty tool list (the
+	// production wiring until T8 registers tools) it must be omitted, or the
+	// API answers 400.
+	toolChoice := ""
+	if len(tools) > 0 {
+		toolChoice = "auto"
 	}
 	body, err := json.Marshal(request{
 		Model:      c.Model,
 		Messages:   wireMessages(msgs),
 		Tools:      wireTools(tools),
-		ToolChoice: "auto",
+		ToolChoice: toolChoice,
 	})
 	if err != nil {
 		return providers.Response{}, fmt.Errorf("deepseek: encode request: %w", err)
