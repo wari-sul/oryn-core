@@ -451,6 +451,53 @@ func TestFirstInboundHook(t *testing.T) {
 	})
 }
 
+// TestNewConversationPinsConfigVersion (T15, §7.4/CONCEPT §15): a newly
+// created conversation records the tenant's active config version in
+// conversations.state, so every later turn reads it from the pin instead of
+// chasing the latest — rules never change mid-checkout.
+func TestNewConversationPinsConfigVersion(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		psid := "psid-pin-" + uuid.NewString()
+		tx := scopedTx(t, e, tenantA)
+		t.Cleanup(func() { tx.Rollback(context.Background()) })
+		convID, created, err := o.EnsureCustomerAndConversation(e.ctx, tx, tenantA, chanA, psid, nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !created {
+			t.Fatal("first inbound must create the conversation")
+		}
+		conv, err := o.Load(e.ctx, tx, tenantA, convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pin struct {
+			ConfigVersion int `json:"config_version"`
+		}
+		if err := json.Unmarshal(conv.State, &pin); err != nil {
+			t.Fatalf("conversation state %s: %v", conv.State, err)
+		}
+		// The seed's active version (tenant_settings.version) is 1.
+		if pin.ConfigVersion != 1 {
+			t.Errorf("pinned config_version = %d, want the active version 1", pin.ConfigVersion)
+		}
+
+		// A bump does not disturb a running conversation: the existing open
+		// conversation keeps its pin, and only a NEW one records the new
+		// version.
+		if _, err := tx.Exec(e.ctx, `UPDATE tenant_settings SET version = 7, config = '{}' WHERE tenant_id = $1`, tenantA); err != nil {
+			t.Fatal(err)
+		}
+		again, created, err := o.EnsureCustomerAndConversation(e.ctx, tx, tenantA, chanA, psid, nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created || again != convID {
+			t.Fatalf("same psid = (conv %s, created %v), want the pinned one", again, created)
+		}
+	})
+}
+
 // TestFirstInboundHookConcurrent: two first messages race the identity — the
 // identity's advisory lock serializes them, so exactly one customer and one
 // conversation are created and both turns land on it.

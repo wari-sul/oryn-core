@@ -38,6 +38,23 @@ var ErrVersionConflict = errors.New("orchestrator: conversation version conflict
 // pair's creation: two concurrent first messages for the same otherwise-new
 // customer would otherwise each create their own conversation and their
 // messages could not be ordered into one turn.
+// ensureConfigPin resolves the tenant's active config version for a new
+// conversation (§7.4/CONCEPT §15: every conversation pins the version it
+// starts with, so rules never change mid-checkout — the turn reads it from
+// conversations.state). Fails closed: no settings row means the turn retries
+// rather than running with an unpinned config.
+func ensureConfigPin(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) (int, error) {
+	var version int
+	if err := tx.QueryRow(ctx, `
+		SELECT version FROM tenant_settings WHERE tenant_id = $1`, tenantID).Scan(&version); err != nil {
+		return 0, fmt.Errorf("orchestrator: read active config version: %w", err)
+	}
+	if version < 1 {
+		return 0, fmt.Errorf("orchestrator: tenant %s has no active config version", tenantID)
+	}
+	return version, nil
+}
+
 func EnsureCustomerAndConversation(ctx context.Context, tx pgx.Tx, tenantID, channelAccountID uuid.UUID, externalID string, displayName *string, now time.Time) (conversationID uuid.UUID, created bool, err error) {
 	if externalID == "" {
 		return uuid.Nil, false, errors.New("orchestrator: empty external_id")
@@ -65,10 +82,23 @@ func EnsureCustomerAndConversation(ctx context.Context, tx pgx.Tx, tenantID, cha
 		return uuid.Nil, false, fmt.Errorf("orchestrator: find open conversation: %w", err)
 	}
 
+	// A new conversation pins the tenant's active agent config version at
+	// creation (§7.4); conversations exist only for seeded tenants, so a
+	// missing row fails the turn instead of creating an unpinned conversation.
+	configVersion, err := ensureConfigPin(ctx, tx, tenantID)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	stateJSON, err := json.Marshal(struct {
+		ConfigVersion int `json:"config_version"`
+	}{ConfigVersion: configVersion})
+	if err != nil {
+		return uuid.Nil, false, fmt.Errorf("orchestrator: marshal config pin: %w", err)
+	}
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO conversations (tenant_id, customer_id, state_name, state, version, last_msg_at)
-		VALUES ($1, $2, $3, '{}', 0, $4)
-		RETURNING id`, tenantID, customerID, StateNew, now).Scan(&conversationID); err != nil {
+		VALUES ($1, $2, $3, $4, 0, $5)
+		RETURNING id`, tenantID, customerID, StateNew, stateJSON, now).Scan(&conversationID); err != nil {
 		return uuid.Nil, false, fmt.Errorf("orchestrator: create conversation: %w", err)
 	}
 	return conversationID, true, nil

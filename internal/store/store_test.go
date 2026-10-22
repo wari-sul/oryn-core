@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
@@ -40,7 +41,13 @@ var tenantTables = []string{
 	"tenants", "channel_accounts", "tenant_settings", "customers", "conversations",
 	"messages", "jobs", "products", "variants", "stock_levels", "stock_movements",
 	"orders", "order_items", "payment_verifications", "pending_news",
+	"tenant_config_versions", "agent_turns",
 }
+
+// appendOnlyTables have SELECT + INSERT for the app role only (the ledger and
+// the two T15 tables): the update loop of TestTenantIsolationPerTable skips
+// them and the dedicated append-only tests prove the refusal.
+var appendOnlyTables = []string{"stock_movements", "tenant_config_versions", "agent_turns"}
 
 // frozenStates are the §7.3 state names (10 main path + 5 branch).
 var frozenStates = []string{
@@ -198,8 +205,20 @@ func populate(t *testing.T, e env) {
 				VALUES ($1, $2, $3, 'payment_confirmed')`, s.tenant, cust, s.channel); err != nil {
 				return err
 			}
-			_, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'test', 'populate:'||$2)`, s.tenant, tag)
-			return err
+			if _, err := tx.Exec(e.ctx, `INSERT INTO jobs (tenant_id, kind, dedupe_key) VALUES ($1, 'test', 'populate:'||$2)`, s.tenant, tag); err != nil {
+				return err
+			}
+			// The two T15 tables: a config-history row (past the seeded
+			// version 1, so the seed's own row is untouched) and one turn row.
+			if _, err := tx.Exec(e.ctx, `INSERT INTO tenant_config_versions (tenant_id, version, config, created_by)
+				VALUES ($1, 100, '{}', 'test')`, s.tenant); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO agent_turns (tenant_id, conversation_id, config_version, state_before, state_after)
+				VALUES ($1, $2, 100, 'new', 'greeting')`, s.tenant, conv); err != nil {
+				return err
+			}
+			return nil
 		})
 		if err != nil {
 			t.Fatalf("populate tenant %s: %v", s.tenant, err)
@@ -518,7 +537,7 @@ func TestTenantIsolationPerTable(t *testing.T) {
 				t.Errorf("%s: tenant A inserting tenant B's row: err=%v, want RLS violation", table, err)
 			}
 
-			if table == "tenants" || table == "stock_movements" { // no UPDATE grant
+			if table == "tenants" || slices.Contains(appendOnlyTables, table) { // no UPDATE grant
 				continue
 			}
 			err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
@@ -627,7 +646,7 @@ func TestStockInvariants(t *testing.T) {
 // non-superuser model the owner is bound by FORCE and must scope each tenant.
 func TestSeedIsIdempotent(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) { // seeded once by newEnv
-		tables := []string{"tenants", "tenant_settings", "channel_accounts", "products", "variants", "stock_levels", "stock_movements"}
+		tables := []string{"tenants", "tenant_settings", "tenant_config_versions", "channel_accounts", "products", "variants", "stock_levels", "stock_movements"}
 		snapshot := func() map[string]int {
 			m := map[string]int{}
 			for _, table := range tables {
@@ -821,7 +840,11 @@ func TestWithTenantSurvivesDiscardAll(t *testing.T) {
 
 // definerFunctions is every SECURITY DEFINER function (§6 A3-4). The test
 // requires the catalog to match it exactly, so a new one forces a review here.
-var definerFunctions = []string{"orphis_claim_jobs(text,text,integer,interval)", "orphis_resolve_channel_account(text,text)"}
+var definerFunctions = []string{
+	"orphis_claim_jobs(text,text,integer,interval)",
+	"orphis_list_tenant_ids()",
+	"orphis_resolve_channel_account(text,text)",
+}
 
 // TestSecurityDefinerFunctions enforces the A3-4 spec on the only cross-tenant
 // path: owner orphis_system (NOLOGIN NOSUPERUSER BYPASSRLS), pinned search_path,
@@ -917,7 +940,9 @@ func TestSecurityDefinerFunctions(t *testing.T) {
 }
 
 // 0003 backfills lease_until for jobs already running under 0002 semantics, so
-// the migration succeeds and those jobs are reclaimable.
+// the migration succeeds and those jobs are reclaimable. (The tenants are set
+// up by hand: the seed targets the latest schema — since T15 it writes config
+// history rows the 0005 table holds — and a version-2 database has neither.)
 func TestMigration0003BackfillsRunningJobs(t *testing.T) {
 	for _, o := range storetest.Owners() {
 		t.Run(string(o), func(t *testing.T) {
@@ -928,15 +953,11 @@ func TestMigration0003BackfillsRunningJobs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close(ctx)
-			f, err := store.ParseFixture(fixtures.CatalogSeed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.Seed(ctx, conn, f); err != nil {
-				t.Fatal(err)
-			}
 			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-				if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantA.String()); err != nil {
+				if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenantA.String()); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'Dhaka Threads')`, tenantA); err != nil {
 					return err
 				}
 				_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts)
@@ -1032,9 +1053,10 @@ func TestWithTenantLockTimeoutRoundsUp(t *testing.T) {
 	}
 }
 
-// orphis_resolve_channel_account (0004) is the gateway's only cross-tenant read:
-// the app role, with no tenant set, resolves an account to its tenant and secret
-// reference — and nothing else, while channel_accounts itself stays fenced.
+// orphis_resolve_channel_account (0004) is the gateway's only cross-tenant
+// read: the app role, with no tenant set, resolves an account to its tenant
+// and secret reference — and nothing else, while channel_accounts stays
+// fenced. (0005's orphis_list_tenant_ids is exercised in T15's console tests.)
 func TestResolveChannelAccount(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		resolve := func(channel, external string) (acct, tenant uuid.UUID, ref string, found bool) {
@@ -1071,4 +1093,326 @@ func TestResolveChannelAccount(t *testing.T) {
 			t.Errorf("app role without a tenant sees %d channel_accounts rows, want 0", n)
 		}
 	})
+}
+
+// The two T15 tables are append-only for the app role (0005's REVOKE): UPDATE
+// and DELETE are refused, INSERT is allowed — the config history and the turn
+// record are never rewritten.
+func TestConfigTablesAreAppendOnly(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		for _, table := range appendOnlyTables {
+			for _, stmt := range []string{
+				`UPDATE ` + table + ` SET tenant_id = tenant_id`,
+				`DELETE FROM ` + table,
+			} {
+				err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+					_, err := tx.Exec(e.ctx, stmt)
+					return err
+				})
+				if code, msg := pgErr(err); code != "42501" || !strings.Contains(msg, "permission denied") {
+					t.Errorf("%s on %s: err=%v (code %q), want permission denied 42501", stmt, table, err, code)
+				}
+			}
+		}
+		// INSERT still works: append-only, not read-only.
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(e.ctx, `INSERT INTO tenant_config_versions (tenant_id, version, config)
+				VALUES ($1, 200, '{}')`, tenantA); err != nil {
+				return err
+			}
+			_, err := tx.Exec(e.ctx, `INSERT INTO agent_turns (tenant_id, conversation_id)
+				SELECT tenant_id, id FROM conversations WHERE tenant_id = $1 LIMIT 1`, tenantA)
+			return err
+		})
+		if err != nil {
+			t.Errorf("append refused: %v", err)
+		}
+	})
+}
+
+// orphis_list_tenant_ids (0005) is the console's tenant picker: the app role,
+// with no tenant set, gets every tenant id — and nothing else from tenants.
+func TestListTenantIds(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		rows, err := e.pool.Query(e.ctx, `SELECT tenant_id FROM public.orphis_list_tenant_ids()`)
+		if err != nil {
+			t.Fatalf("orphis_list_tenant_ids: %v", err)
+		}
+		var got []uuid.UUID
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		want := []uuid.UUID{tenantA, tenantB}
+		slices.SortFunc(got, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+		if !slices.Equal(got, want) {
+			t.Errorf("orphis_list_tenant_ids = %v, want %v", got, want)
+		}
+		// The app role itself must not read tenants without a tenant: the
+		// definer is the cross-tenant path, the table never is.
+		if n := count(t, e.ctx, e.pool, `SELECT count(*) FROM tenants`); n != 0 {
+			t.Errorf("app role without a tenant sees %d tenants rows, want 0", n)
+		}
+	})
+}
+
+// TestSeedWritesConfigHistory (T15 acceptance): on a fresh database the seed
+// leaves every tenant with an active version and a matching history row, and
+// the two tenant configs are visibly different v1 personas.
+func TestSeedWritesConfigHistory(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+			if got := ownerCount(t, e, "tenant_config_versions", tenant); got != 1 {
+				t.Fatalf("tenant %s: %d history rows after seed, want 1", tenant, got)
+			}
+		}
+		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			q := db.New(tx)
+			version, err := q.GetActiveConfigVersion(e.ctx, tenantA)
+			if err != nil || version != 1 {
+				t.Errorf("tenant A active version = %d, %v, want 1", version, err)
+			}
+			cfg, err := agentcfg.Load(e.ctx, tx, tenantA, 0)
+			if err != nil {
+				t.Errorf("load tenant A active config: %v", err)
+			} else if cfg.Agent.Name != "Rina" {
+				t.Errorf("tenant A agent.name %q, want Rina", cfg.Agent.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = appScoped(t, e, tenantB, func(tx pgx.Tx) error {
+			cfg, err := agentcfg.Load(e.ctx, tx, tenantB, 0)
+			if err != nil {
+				t.Errorf("load tenant B active config: %v", err)
+			} else if cfg.Agent.Name != "Samir" {
+				t.Errorf("tenant B agent.name %q, want Samir", cfg.Agent.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Both stored documents are strictly valid v1, with the two personas
+		// visibly different.
+		for _, tc := range []struct {
+			tenant uuid.UUID
+			key    string
+			want   string
+		}{
+			{tenantA, "name", "Rina"},
+			{tenantB, "name", "Samir"},
+			{tenantA, "disclosure", "ami Dhaka Threads er AI assistant"},
+		} {
+			var config []byte
+			if err := ownerScoped(e, tc.tenant, func(tx pgx.Tx) error {
+				return tx.QueryRow(e.ctx, `SELECT config FROM tenant_settings WHERE tenant_id = $1`, tc.tenant).Scan(&config)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(config, &raw); err != nil {
+				t.Fatal(err)
+			}
+			if agent, _ := raw["agent"].(map[string]any); agent == nil || agent[tc.key] != tc.want {
+				t.Errorf("tenant %s: config.agent.%s = %v, want %q", tc.tenant, tc.key, agent[tc.key], tc.want)
+			}
+			if _, errs, err := agentcfg.Decode(config); err != nil || len(errs) > 0 {
+				t.Errorf("tenant %s: seeded config fails v1 decode: err=%v errs=%v", tc.tenant, err, errs)
+			}
+		}
+	})
+}
+
+// TestAgentConfigSaveAndHistory (T15 acceptance): one save = exactly one new
+// history row + the settings bump, in one transaction; a stale
+// expected_version is ErrConflict with nothing written.
+func TestAgentConfigSaveAndHistory(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		// Current state: seeded version 1, one history row.
+		cfg := agentcfg.DefaultConfig()
+		cfg.Agent.Name = "Renamed Agent"
+
+		// Save with the active expected version.
+		var newVersion int
+		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			var err error
+			newVersion, err = agentcfg.Save(e.ctx, tx, tenantA, 1, cfg, "test")
+			return err
+		})
+		if err != nil {
+			t.Fatalf("save: %v", err)
+		}
+		if newVersion != 2 {
+			t.Fatalf("save returned version %d, want 2", newVersion)
+		}
+
+		// Exactly one history row added; the document is the normalized config.
+		if got := ownerCount(t, e, "tenant_config_versions", tenantA); got != 2 {
+			t.Errorf("history rows after save = %d, want 2", got)
+		}
+		err = pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			loaded, err := agentcfg.Load(e.ctx, tx, tenantA, 0)
+			if err != nil {
+				t.Fatalf("load active: %v", err)
+			}
+			if loaded.Agent.Name != "Renamed Agent" {
+				t.Errorf("load(active): agent.name %q, want the saved value", loaded.Agent.Name)
+			}
+			old, err := agentcfg.Load(e.ctx, tx, tenantA, 1)
+			if err != nil {
+				t.Fatalf("load version 1: %v", err)
+			}
+			if old.Agent.Name == "Renamed Agent" {
+				t.Error("version 1 shows the new name: the pin kept its oldconfig must be immutable")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// A stale save (expected 1, active is 2) is ErrConflict and the rolled
+		// back transaction writes nothing.
+		err = pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			if _, err := agentcfg.Save(e.ctx, tx, tenantA, 1, cfg, "test"); !errors.Is(err, agentcfg.ErrConflict) {
+				t.Errorf("stale save: err=%v, want ErrConflict", err)
+			}
+			return errors.New("rollback")
+		})
+		if err == nil || err.Error() != "rollback" {
+			t.Fatalf("conflict tx outcome: %v", err)
+		}
+		if got := ownerCount(t, e, "tenant_config_versions", tenantA); got != 2 {
+			t.Errorf("history rows after conflict + rollback = %d, want 2", got)
+		}
+		err = pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			q := db.New(tx)
+			version, err := q.GetActiveConfigVersion(e.ctx, tenantA)
+			if err != nil || version != 2 {
+				t.Errorf("active version after conflict = %d, %v, want 2", version, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestMigration0005ConvertsPrev1Config (T15 acceptance): a pre-v1
+// tenant_settings.config survives to version 4 directly, then 0005 converts it
+// to a strictly valid v1 document and writes the matching history row.
+func TestMigration0005ConvertsPrev1Config(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			d := storetest.NewDBAt(t, o, 4)
+			ctx := context.Background()
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+
+			prev1 := map[string]any{
+				"persona_tone":    "formal",
+				"language":        "en",
+				"payment_methods": []any{"bkash", "nagad"},
+				"delivery_charge": map[string]any{"inside_dhaka": 80, "outside_dhaka": 150},
+				"required_fields": []any{"name", "phone", "address"},
+			}
+			doc, err := json.Marshal(prev1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenant := uuid.MustParse("c0000000-0000-4000-8000-000000000003")
+			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant.String()); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'Pre-v1 Store')`, tenant); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, `INSERT INTO tenant_settings (tenant_id, config) VALUES ($1, $2)`, tenant, doc)
+				return err
+			}); err != nil {
+				t.Fatalf("insert pre-v1 row (owner %s): %v", d.OwnerUser, err)
+			}
+
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("migrate 0005 over a pre-v1 row: %v", err)
+			}
+
+			pool, err := store.NewPool(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				if err := store.WithTenant(ctx, tx, tenant); err != nil {
+					return err
+				}
+				cfg, err := agentcfg.Load(ctx, tx, tenant, 0)
+				if err != nil {
+					t.Fatalf("load migrated config: %v", err)
+				}
+				if cfg.Agent.Disclosure != "ami AI assistant" {
+					t.Errorf("disclosure %q, want the platform default copy", cfg.Agent.Disclosure)
+				}
+				if cfg.Agent.Tone != "formal" {
+					t.Errorf("tone %q, want formal (pre-v1 persona_tone kept)", cfg.Agent.Tone)
+				}
+				if cfg.Agent.Language != "en" {
+					t.Errorf("language %q, want en (already a v1 value)", cfg.Agent.Language)
+				}
+				if len(cfg.Commerce.PaymentMethods) != 2 || cfg.Commerce.PaymentMethods[0].Method != "bkash" ||
+					cfg.Commerce.PaymentMethods[0].Prepay != "full" || cfg.Commerce.PaymentMethods[1].Method != "nagad" {
+					t.Errorf("payment methods: %+v", cfg.Commerce.PaymentMethods)
+				}
+				if cfg.Commerce.DeliveryCharge.Flat != 80 {
+					t.Errorf("delivery_charge.flat %d, want 80 (inside_dhaka)", cfg.Commerce.DeliveryCharge.Flat)
+				}
+				if !slices.Equal(cfg.Commerce.RequiredFields, []string{"name", "phone", "address"}) {
+					t.Errorf("required_fields %v", cfg.Commerce.RequiredFields)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Every active version has history.
+			var history int
+			if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				if err := store.WithTenant(ctx, tx, tenant); err != nil {
+					return err
+				}
+				return tx.QueryRow(ctx, `SELECT count(*) FROM tenant_config_versions WHERE tenant_id = $1`, tenant).Scan(&history)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if history != 1 {
+				t.Errorf("history rows after migration = %d, want 1", history)
+			}
+		})
+	}
 }
