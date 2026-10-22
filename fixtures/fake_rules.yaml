@@ -1,0 +1,87 @@
+# Rules for the fake provider in rules mode (FAKE_MODE=rules; free text typed
+# into the test inbox without a DeepSeek key).
+#
+# Format (T7's Go loader reads this):
+#   rules: evaluated TOP-TO-BOTTOM; the FIRST rule that matches wins.
+#   Both `pattern` and `any_of` match against the LOWERCASED customer message
+#   text. An entry is a plain string (substring match) or a map with a single
+#   key:
+#     regex: match a regular expression on the lowercased message (the BD-phone
+#            rule uses this).
+#   pattern: a single `pattern` (string | list | {any_of: [entries]}).
+#     - a plain string: substring match.
+#     - a list: EVERY entry must match (AND) — the checkout rule uses this:
+#       a phone AND address-like text both present.
+#     - {any_of: [entries]}: entries are alternatives (OR) — the FIRST entry
+#       that matches wins; the keyword/SKU lists use this.
+#   tool / args: tool to call when the rule fires. args string values may
+#     embed template variables, substituted by the loader from the rule's
+#     context:
+#       {{msg}}   the customer's message text (as sent, not lowercased)
+#       {{hit}}   the matched pattern entry (the keyword, or for a regex entry
+#                 the matched substring)
+#       {{phone}} the BD phone matched by a {regex: ...} pattern entry
+#       {{name}}, {{address}}  the text after the "name"/"address" markers
+#                 (or the whole message when no marker is present) — the
+#                 loader degrades to the whole message rather than erroring
+#   reply: canned reply text returned instead of a tool call.
+#   A rule with both tool and reply is invalid; rules use one or the other.
+#
+# The rules assume Dhaka Threads' seed catalog (fixtures/catalog_seed.json):
+# Flash Sale Panjabi (blue, M = PJB-BLU-M / L = PJB-BLU-L) and Basic T-Shirt
+# (black, M = TEE-BLK-M).
+
+rules:
+  # 1. Order-status inquiry (Flow B, read-only). Listed before the order-intent
+  #    rule so "order status" is not mistaken for a purchase.
+  - any_of: [status, kothay, কোথায়, "where is my order", track]
+    reply: "Please share your order ID (the order number from your receipt) and I'll check its status right away."
+
+  # 2. Human escalation.
+  - any_of: [manager, human, মানুষ, supervisor]
+    tool: escalate
+    args:
+      reason: "customer requested a human agent"
+      summary: "{{msg}}"
+
+  # 3. Checkout: a BD phone number is present AND address-like text is present
+  #    (a pattern LIST is AND). Sprint 1 rules mode assumes one item and COD
+  #    (the test-inbox hand walk).
+  - pattern:
+      - regex: "01[3-9]\\d{8}"
+      - "address"
+    tool: checkout_collect
+    args:
+      name: "{{name}}"
+      phone: "{{phone}}"
+      address: "{{address}}"
+      qty: 1
+      payment_method: "cod"
+
+  # 4. Purchase intent → ask for the checkout fields (name, phone, address).
+  - any_of: [order, buy, নেব, কিনব, নিব]
+    reply: "Happy to place that for you! Please send me your full name, phone number (01XXXXXXXXX) and delivery address, and I'll get the order ready."
+
+  # 5. Variant question → ask to confirm the variant.
+  - any_of: [size, color, colour, variant, সাইজ, কালার]
+    reply: "Sure! Which variant would you like? For the Flash Sale Panjabi: blue M (PJB-BLU-M) or blue L (PJB-BLU-L). For the Basic T-Shirt: black M (TEE-BLK-M)."
+
+  # 6. Product keyword or SKU → catalog_lookup (text query); any_of means the
+  #    alternatives are OR, the matched keyword becomes {{hit}}.
+  - any_of:
+      - "panjabi"
+      - "panjbi"
+      - "panjabee"
+      - "shirt"
+      - "tshirt"
+      - "pjb-blu-m"
+      - "pjb-blu-l"
+      - "tee-blk-m"
+    tool: catalog_lookup
+    args:
+      query_type: "text"
+      text: "{{hit}}"
+
+# No rule matched: canned fallback.
+fallback:
+  reply: "I didn't quite get that — could you tell me which product you're interested in?"

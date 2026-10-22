@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
@@ -19,10 +20,11 @@ import (
 // never a spin on a persistent error).
 const LockRetryDelay = 20 * time.Millisecond
 
-// Handler is the message.in consumer's handler (T6): it serializes and
-// debounces per conversation and applies the T6 hardcoded turn —
-// new → greeting on the first message of an open conversation. No tool calls,
-// no LLM, no reply: T7/T9 hang the real turn logic on this skeleton.
+// Handler is the message.in consumer's handler (T6/T7): it serializes and
+// debounces per conversation and applies the T6 turn — new → greeting on the
+// first message of an open conversation — running the T7 agent runtime on
+// the conversation's pinned agent config when a TurnRunner is wired (T9
+// hangs the full flow mapping and message persistence on this skeleton).
 //
 // The queue gives the handler a transaction scoped to the job's tenant
 // (WithTenantLockTimeout) and holds the job's row lock: everything written
@@ -31,6 +33,12 @@ const LockRetryDelay = 20 * time.Millisecond
 type Handler struct {
 	Debouncer *Debouncer
 	Log       *slog.Logger
+
+	// TurnRunner is the T7 agent runtime (prompt from the pinned config,
+	// provider loop, guardrail, agent_turns row). Nil keeps the T6 skeleton's
+	// no-agent turn (tests that exercise only serialization/debounce); the
+	// cmd/core wiring always sets one.
+	TurnRunner *agent.Runner
 
 	turns    *obs.Histogram
 	outcomes *obs.CounterVec
@@ -144,15 +152,40 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 		h.log(job).Debug("core: turn already applied for this batch", "conversation_id", convID, "created", created)
 		return done(OutcomeAbsorbed, nil)
 	}
-	state, err := Apply(conv.StateName, EventGreeted)
+
+	// 5. The turn: the frozen state machine owns the move (§4 rule 5); the
+	// T6 turn moves 'new' → greeting and stays the state-machine side of the
+	// batch until T9 maps intents to events.
+	toState, err := Apply(conv.StateName, EventGreeted)
 	if err != nil {
 		return done(OutcomeError, fmt.Errorf("orchestrator: apply: %w", err))
 	}
-	// T6 turns no working state yet: round-trip whatever is there unchanged.
-	if err := Save(ctx, tx, evType.TenantID, convID, state, conv.State, conv.Version, evType.ReceivedAt); err != nil {
+
+	// The T7 agent runtime, when wired (cmd/core always wires one): the
+	// pinned config's prompt, the provider loop, the guardrail, the
+	// agent_turns row — everything inside this outcome transaction.
+	stateJSON := conv.State
+	if h.TurnRunner != nil {
+		ts, turnErr := h.runAgentTurn(ctx, tx, evType, msg, conv, toState)
+		if turnErr != nil {
+			return done(OutcomeError, turnErr)
+		}
+		stateJSON = ts.stateJSON
+		h.log(job).Info("core: agent turn",
+			"conversation_id", convID, "config_version", ts.configVersion,
+			"provider", ts.result.Provider, "model", ts.result.Model,
+			"tool_calls", len(ts.result.ToolCalls),
+			"guardrail_tripped", ts.result.Guardrail["tripped"],
+			"latency_ms", ts.result.LatencyMS)
+	}
+
+	// Save merges the existing state keys (the config pin survives, T15
+	// follow-up) and commits with the whole turn, guarded by the
+	// conversation's optimistic version.
+	if err := Save(ctx, tx, evType.TenantID, convID, toState, stateJSON, conv.Version, evType.ReceivedAt); err != nil {
 		return done(OutcomeError, err)
 	}
-	h.log(job).Info("core: applied T6 turn", "conversation_id", convID, "from", conv.StateName, "to", state, "created", created)
+	h.log(job).Info("core: applied turn", "conversation_id", convID, "from", conv.StateName, "to", toState, "created", created)
 	return done(OutcomeTurned, nil)
 }
 
