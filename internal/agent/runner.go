@@ -20,9 +20,9 @@ import (
 // concurrent, so a Runner must carry no per-turn state.
 type Runner struct {
 	Provider providers.Provider
-	// Tools are the tool definitions offered to the provider. T8 registers
-	// the real tools — until then the production wiring passes none at all,
-	// and order_commit is NEVER offered to the model (§7.2 A3-6).
+// Tools are the tool definitions offered to the provider. T8 registers
+// the real tools (tools.VisibleTools) — order_commit is NEVER offered to
+// the model (§7.2 A3-6).
 	Tools []providers.ToolDef
 	// MaxSteps caps the loop (0 → DefaultMaxSteps).
 	MaxSteps int
@@ -35,11 +35,12 @@ type Runner struct {
 
 // Run performs one turn: cfg is the conversation's pinned config, history
 // the prompt-side messages that are NOT the system prompt (the last user
-// message in T7's wiring; T9 adds persisted history), ex the tool executor,
-// and extraSources guardrail sources that pass through from
+// message in T7's wiring; T9 adds persisted history), ex the tool executor
+// (the T8 registry; its CallContext carries the turn's transaction and
+// conversation), and extraSources guardrail sources that pass through from
 // conversations.state (the quote and A3-6 price snapshot may be absent in
 // T7 — what exists is passed).
-func (r *Runner) Run(ctx context.Context, cfg agentcfg.Config, history []providers.Message, ex Executor, extraSources []string) (TurnResult, error) {
+func (r *Runner) Run(ctx context.Context, cfg agentcfg.Config, history []providers.Message, ex Executor, extraSources []string, call CallContext) (TurnResult, error) {
 	if r == nil || r.Provider == nil {
 		return TurnResult{}, fmt.Errorf("agent: no provider configured")
 	}
@@ -55,7 +56,7 @@ func (r *Runner) Run(ctx context.Context, cfg agentcfg.Config, history []provide
 	live = append(live, extraSources...)
 	start := time.Now()
 	res, err := RunTurn(ctx, r.Provider, r.Tools, r.MaxSteps, msgs, func(ctx context.Context, name string, args json.RawMessage) (string, error) {
-		result, err := ex(ctx, name, args)
+		result, err := ex(ctx, call.Tx, call.TenantID, call.ConvID, name, args)
 		live = append(live, result)
 		return result, err
 	})

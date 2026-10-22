@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
 )
 
@@ -14,10 +17,32 @@ import (
 // with Truncated: true and what it produced so far.
 const DefaultMaxSteps = 8
 
-// Executor runs one tool call — a stub in T7's wiring ("tool not yet
-// implemented"), the real registry in T8. The result string becomes the
+// Executor runs one tool call — the real tool registry in T8's wiring. The
+// T8 signature extension gives the executor the turn's transaction and
+// conversation context: state-persisting tools (the A3-6 price snapshot, the
+// checkout quote, order_commit) write through the SAME transaction the turn
+// commits with, atomically with agent_turns. The result string becomes the
 // tool-role message's content.
-type Executor func(ctx context.Context, name string, args json.RawMessage) (result string, err error)
+type Executor func(
+	ctx context.Context,
+	// tx is the caller's already tenant-scoped transaction (the tool never
+	// commits it).
+	tx pgx.Tx,
+	tenantID, convID uuid.UUID,
+	name string,
+	args json.RawMessage,
+) (result string, err error)
+
+// ToolRunner is the loop-side shape the runner binds the Executor to (the
+// runner carries the per-turn CallContext into it).
+type ToolRunner func(ctx context.Context, name string, args json.RawMessage) (result string, err error)
+
+// CallContext is the per-turn context the runner hands the executor with:
+// everything the tools need that is not the call itself.
+type CallContext struct {
+	Tx               pgx.Tx
+	TenantID, ConvID uuid.UUID
+}
 
 // ToolCallRecord is one executed tool call as it lands in the turn result
 // and in agent_turns.tool_calls.
@@ -64,7 +89,7 @@ type TurnResult struct {
 // RunTurn does NOT run the guardrail — the Runner applies it over the whole
 // set of sources after the loop. Latency/tokens/name fields are left to the
 // caller to enrich.
-func RunTurn(ctx context.Context, p providers.Provider, tools []providers.ToolDef, maxSteps int, msgs []providers.Message, ex Executor) (TurnResult, error) {
+func RunTurn(ctx context.Context, p providers.Provider, tools []providers.ToolDef, maxSteps int, msgs []providers.Message, ex ToolRunner) (TurnResult, error) {
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxSteps
 	}

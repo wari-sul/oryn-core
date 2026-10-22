@@ -47,8 +47,8 @@ ack-smoke: ## CP1: 300 req/s signed webhooks against a running gateway (no core 
 simulate: ## 300-customer flash-sale simulation → artifacts/report.json
 	$(call stub,T11)
 
-burst: ## stock-race test (must pass: exactly 20 of 100 commits)
-	$(call stub,T8)
+burst: ## stock-race test (T8, CP2): exactly 20 of 100 commits
+	go test -run 'TestBurst' -count=1 -v ./internal/tools/
 
 smoke-live: ## OPTIONAL real-model smoke (needs DEEPSEEK_API_KEY)
 	$(call stub,T13)

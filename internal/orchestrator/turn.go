@@ -14,6 +14,7 @@ import (
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
 )
 
 // guardrailStateKeys are the conversations.state keys whose content passes
@@ -24,24 +25,24 @@ import (
 // state (such as the config pin).
 var guardrailStateKeys = []string{"price_snapshot", "quote", "price"}
 
-// notYetImplementedExecutor is T7's tool executor: every tool call is
-// recorded and answered with the canned stub result (T8 registers the real
-// tools; the §7.2 tool list handed to the provider stays EMPTY until then,
-// so the only model able to hit this stub lives in tests).
-var notYetImplementedExecutor agent.Executor = func(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return fmt.Sprintf("tool %s is not yet implemented — T8 registers the real tools", name), nil
-}
-
-// turnState is what the T7 turn hands back to the handler's outcome writes.
+// turnState is what the turn hands back to the handler's outcome writes.
 type turnState struct {
 	// result is the turn's record (already guardrail-checked), for logging.
 	result agent.TurnResult
-	// stateJSON merges the conversation's EXISTING state keys (the config
-	// pin especially — T15 follow-up: merge, never replace) and restores the
-	// pin when the conversation pre-dates T15's pinning.
+	// stateJSON is the conversation's state WITH this turn's tool writes
+	// (the A3-6 snapshot, the quote) and the resolved config pin restored —
+	// re-read from the row inside the outcome transaction, never rebuilt
+	// from the turn's pre-tool copy: a tool merge that the save would
+	// otherwise overwrite.
 	stateJSON json.RawMessage
 	// configVersion is the turn's pinned version for agent_turns.
 	configVersion int
+	// movedByTurn is set when the turn's own tools moved the conversation
+	// row inside this transaction (an escalate applier's machine
+	// application): the row already carries the final state and version, so
+	// the handler must not save again on top of it.
+	movedByTurn bool
+	movedTo     State
 }
 
 // runAgentTurn resolves the conversation's pinned config (§7.4: the version
@@ -93,29 +94,66 @@ func (h *Handler) runAgentTurn(ctx context.Context, tx pgx.Tx, ev events.Event, 
 		}
 	}
 
-	// The turn: prompt from the pinned config, provider loop, stub executor.
+	// The turn: prompt from the pinned config, provider loop, the REAL tool
+	// registry (T8) — all four LLM-visible tools run through the turn's
+	// transaction; escalate changes state through this very handler's
+	// machine applier (the frozen §7.3 names stay in this package).
+	registry := tools.NewRegistry(h.escalateViaMachine)
 	result, err := h.TurnRunner.Run(ctx, cfg,
 		[]providers.Message{{Role: providers.RoleUser, Content: msg.Text}},
-		notYetImplementedExecutor, sources)
+		registry.Execute, sources, agent.CallContext{
+			Tx: tx, TenantID: ev.TenantID, ConvID: conv.ID,
+		})
 	if err != nil {
 		return out, fmt.Errorf("orchestrator: agent turn (config v%d): %w", version, err)
+	}
+
+	// Re-read the conversation row inside this transaction: the turn's
+	// tools may have merged state (price snapshot, quote) or MOVED the row
+	// entirely (an escalate). Either way the row is the truth — the
+	// pre-tool copy loses the merges, and a moved row must not be saved
+	// again on top of.
+	fresh, err := Load(ctx, tx, ev.TenantID, conv.ID)
+	if err != nil {
+		return out, fmt.Errorf("orchestrator: reload conversation after turn: %w", err)
 	}
 
 	// One agent_turns row per turn (§6) — the debug pane's record; T9 fills
 	// in_message_ids from the batch's persisted messages and adds the
 	// outbound message and the message.out enqueue to this same outcome.
-	if err := insertAgentTurn(ctx, tx, ev, conv, version, string(conv.StateName), string(stateAfter), result); err != nil {
+	// state_after is the state the outcome ends in: the handler's machine
+	// move (stateAfter), or the turn's own application when it moved the
+	// row itself (an escalate mid-turn).
+	stateFinal := stateAfter
+	if fresh.StateName != conv.StateName {
+		stateFinal = fresh.StateName
+	}
+	if err := insertAgentTurn(ctx, tx, ev, conv, version, string(conv.StateName), string(stateFinal), result); err != nil {
 		return out, err
 	}
 
-	// Merge, never replace (T15 follow-up): the existing state keys survive —
-	// the resolved pin is restored here when it was missing.
 	out.result = result
 	out.configVersion = version
-	if !pinned {
-		state["config_version"] = version
+	if fresh.StateName != conv.StateName {
+		// This transaction moved the row during the turn: its state and
+		// version bump stand (escalate); the handler skips its own save.
+		out.movedByTurn = true
+		out.movedTo = fresh.StateName
+		out.stateJSON = fresh.State
+		return out, nil
 	}
-	blob, err := json.Marshal(state)
+
+	// The state for the handler's save: the row's CURRENT blob (tool merges
+	// intact), with the resolved pin restored when the conversation
+	// pre-dates T15's pinning.
+	var freshState map[string]any
+	if err := json.Unmarshal(fresh.State, &freshState); err != nil {
+		return out, fmt.Errorf("orchestrator: conversation state unreadable after turn: %w", err)
+	}
+	if !pinned {
+		freshState["config_version"] = version
+	}
+	blob, err := json.Marshal(freshState)
 	if err != nil {
 		return out, fmt.Errorf("orchestrator: marshal merged state: %w", err)
 	}

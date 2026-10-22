@@ -2,11 +2,13 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
@@ -163,14 +165,19 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 
 	// The T7 agent runtime, when wired (cmd/core always wires one): the
 	// pinned config's prompt, the provider loop, the guardrail, the
-	// agent_turns row — everything inside this outcome transaction.
+	// agent_turns row — everything inside this outcome transaction. A turn
+	// that moved the row itself (the escalate tool's machine application,
+	// T8) has already written its final state; saving again on top would
+	// quarrel with the applier's version bump.
 	stateJSON := conv.State
+	skipSave := false
 	if h.TurnRunner != nil {
 		ts, turnErr := h.runAgentTurn(ctx, tx, evType, msg, conv, toState)
 		if turnErr != nil {
 			return done(OutcomeError, turnErr)
 		}
 		stateJSON = ts.stateJSON
+		skipSave = ts.movedByTurn
 		h.log(job).Info("core: agent turn",
 			"conversation_id", convID, "config_version", ts.configVersion,
 			"provider", ts.result.Provider, "model", ts.result.Model,
@@ -181,12 +188,43 @@ func (h *Handler) HandleMessageIn(ctx context.Context, tx pgx.Tx, job queue.Job)
 
 	// Save merges the existing state keys (the config pin survives, T15
 	// follow-up) and commits with the whole turn, guarded by the
-	// conversation's optimistic version.
-	if err := Save(ctx, tx, evType.TenantID, convID, toState, stateJSON, conv.Version, evType.ReceivedAt); err != nil {
-		return done(OutcomeError, err)
+	// conversation's optimistic version — unless the turn's own machine
+	// application already moved the row inside this transaction.
+	if !skipSave {
+		if err := Save(ctx, tx, evType.TenantID, convID, toState, stateJSON, conv.Version, evType.ReceivedAt); err != nil {
+			return done(OutcomeError, err)
+		}
 	}
 	h.log(job).Info("core: applied turn", "conversation_id", convID, "from", conv.StateName, "to", toState, "created", created)
 	return done(OutcomeTurned, nil)
+}
+
+// escalateViaMachine is the tools.Registry's escalate hook (T8): it applies
+// the frozen §7.3 transition into escalated inside the caller's transaction,
+// with a merged-state save guarded by the conversation's optimistic version
+// — the same pattern as the outcome save. The machine refuses illegal moves
+// (a terminal or already-escalated conversation): the tool still answers
+// {"ok":true} with no transition applied, exactly as the T8 card says.
+func (h *Handler) escalateViaMachine(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID) (bool, error) {
+	conv, err := Load(ctx, tx, tenantID, convID)
+	if err != nil {
+		return false, fmt.Errorf("orchestrator: escalate: %w", err)
+	}
+	to, err := Apply(conv.StateName, EventEscalate)
+	var te *TransitionError
+	if errors.As(err, &te) {
+		return false, nil // already terminal — no transition, still ok
+	}
+	if err != nil {
+		return false, fmt.Errorf("orchestrator: escalate: apply: %w", err)
+	}
+	if err := Save(ctx, tx, tenantID, convID, to, conv.State, conv.Version, time.Now()); err != nil {
+		if errors.Is(err, ErrVersionConflict) {
+			return false, fmt.Errorf("orchestrator: escalate: conversation %s moved concurrently", convID)
+		}
+		return false, fmt.Errorf("orchestrator: escalate: save: %w", err)
+	}
+	return true, nil
 }
 
 // log returns the handler's logger for one job, falling back to the default

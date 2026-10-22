@@ -32,6 +32,7 @@ import (
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
 )
 
 func main() {
@@ -103,7 +104,7 @@ func run(log *slog.Logger) error {
 	}
 	handler.TurnRunner = &agent.Runner{
 		Provider:     provider,
-		Tools:        []providers.ToolDef{}, // the §7.2 tools land in T8 — order_commit is never offered to the model (A3-6)
+		Tools:        tools.VisibleTools(), // the four LLM-visible tools — order_commit is never offered to the model (A3-6)
 		MaxSteps:     agent.DefaultMaxSteps,
 		ProviderName: providerName,
 		Model:        model,

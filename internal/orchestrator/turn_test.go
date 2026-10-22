@@ -160,7 +160,9 @@ func TestHandlerAgentTurnRow(t *testing.T) {
 			t.Errorf("the tool result message: %v", req[3])
 		}
 
-		// The tool call record: the T7 canned stub answered it, in-place.
+		// The tool call record: the REAL tool registry answered it (T8) —
+		// the text search over the seeded catalog found the Flash Sale
+		// Panjabi and returned the §7.2 catalog result.
 		var calls []map[string]any
 		if err := json.Unmarshal([]byte(row["tool_calls"].(string)), &calls); err != nil {
 			t.Fatalf("tool_calls not JSON: %v", err)
@@ -168,8 +170,8 @@ func TestHandlerAgentTurnRow(t *testing.T) {
 		if len(calls) != 1 || calls[0]["name"] != "catalog_lookup" {
 			t.Fatalf("tool_calls = %v", calls)
 		}
-		if result, _ := calls[0]["result"].(string); !strings.Contains(result, "not yet implemented") {
-			t.Errorf("stub result = %q", result)
+		if result, _ := calls[0]["result"].(string); !strings.Contains(result, `"found":true`) || !strings.Contains(result, "Flash Sale Panjabi") {
+			t.Errorf("catalog result = %q", result)
 		}
 		if _, ok := calls[0]["args"]; !ok {
 			t.Error("tool call record misses args")
