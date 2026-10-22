@@ -509,4 +509,42 @@ func TestConcurrentAdjustmentsLoseNothing(t *testing.T) {
 	})
 }
 
+// TestConfirmedResume: an interrupted CONFIRMED upload re-confirmed resumes
+// the same receipt instead of stacking a second one.
+func TestConfirmedResume(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		file := "product_title,description,sku,attrs,price,sale_price,opening_stock,receive,specs\n" +
+			"Flash Sale Panjabi,,PJB-BLU-M,,,,,7,\n" +
+			"Flash Sale Panjabi,,PJB-BLU-L,,,,,5,\n"
+		beforeM := qtyOf(t, e, tenantA, varMM)
+		var varL uuid.UUID
+		tx := scopedTx(t, e, tenantA)
+		if err := tx.QueryRow(e.ctx, `SELECT id FROM variants WHERE tenant_id = $1 AND sku = 'PJB-BLU-L'`,
+			tenantA).Scan(&varL); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Rollback(e.ctx)
+		beforeL := qtyOf(t, e, tenantA, varL)
+
+		first, err := inventory.UploadImport(e.ctx, e.pool, tenantA, "c.csv", []byte(file), true,
+			inventory.ApplyOptions{MaxStockSteps: 1})
+		if !errors.Is(err, inventory.ErrStopped) || first.Status != "pending" {
+			t.Fatalf("interrupted confirm: res=%+v err=%v", first, err)
+		}
+		second, err := inventory.UploadImport(e.ctx, e.pool, tenantA, "c.csv", []byte(file), true, inventory.ApplyOptions{})
+		if err != nil || second.Status != "applied" {
+			t.Fatalf("re-confirm: res=%+v err=%v", second, err)
+		}
+		if second.ImportID != first.ImportID {
+			t.Errorf("re-confirm created %s, want resume of %s", second.ImportID, first.ImportID)
+		}
+		if got := qtyOf(t, e, tenantA, varMM); got != beforeM+7 {
+			t.Errorf("M qty = %d, want %d", got, beforeM+7)
+		}
+		if got := qtyOf(t, e, tenantA, varL); got != beforeL+5 {
+			t.Errorf("L qty = %d, want %d", got, beforeL+5)
+		}
+	})
+}
+
 func jsonRaw(s string) []byte { return []byte(s) }

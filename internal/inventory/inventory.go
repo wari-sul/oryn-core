@@ -66,6 +66,7 @@ var (
 	ErrBadSpecs     = errors.New("inventory: specs must be valid JSON")
 	ErrBadSaleRange = errors.New("inventory: sale window start must be before end")
 	ErrNoKey        = errors.New("inventory: idempotency key is required")
+	ErrDeltaRange   = errors.New("inventory: delta is out of range")
 )
 
 // maxMoney is the largest value numeric(12,2) holds (9999999999.99): anything
@@ -426,7 +427,7 @@ func AdjustStock(ctx context.Context, tx pgx.Tx, tenant, variantID uuid.UUID, de
 		return 0, false, ErrZeroDelta
 	}
 	if int64(delta) != int64(int32(delta)) {
-		return 0, false, fmt.Errorf("inventory: delta %d out of range", delta)
+		return 0, false, ErrDeltaRange
 	}
 	if key == "" {
 		return 0, false, ErrNoKey

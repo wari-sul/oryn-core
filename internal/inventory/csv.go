@@ -247,10 +247,11 @@ func parseMoney(s string) (float64, error) {
 }
 
 // parseNonNegInt accepts a base-10 integer >= 0 (floats like "5.0" are
-// rejected — stock counts are whole units).
+// rejected — stock counts are whole units). Values are capped at maxInt32:
+// larger ones would wrap in the int32 stock columns instead of failing.
 func parseNonNegInt(s string) (int, error) {
 	v, err := strconv.Atoi(s)
-	if err != nil || v < 0 {
+	if err != nil || v < 0 || v > 2147483647 {
 		return 0, fmt.Errorf("%q must be an integer >= 0", s)
 	}
 	return v, nil
@@ -538,35 +539,64 @@ func UploadImport(ctx context.Context, b Beginner, tenant uuid.UUID, filename st
 		if errors.Is(err, ErrStopped) {
 			return &UploadResult{ImportID: importID, Status: "pending"}, err
 		}
-		return &UploadResult{ImportID: importID, Status: "failed"}, err
+		// The status names the import's actual state: failed only when a
+		// *ValidationError marked it so; anything else (a variant deleted
+		// mid-apply, a lost connection, the defensive already-applied) left
+		// it pending — or applied — and the merchant's retry resumes.
+		status := "pending"
+		var verr *ValidationError
+		var applied *AlreadyAppliedError
+		switch {
+		case errors.As(err, &verr):
+			status = "failed"
+		case errors.As(err, &applied):
+			status = "applied"
+		}
+		return &UploadResult{ImportID: importID, Status: status}, err
 	}
 	return &UploadResult{ImportID: importID, Status: "applied"}, nil
 }
 
 // resolveIdentity maps a content hash to what the upload must do: confirm a
-// new receipt (always a fresh row, bypassing the partial-unique index),
-// replay an applied file (AlreadyAppliedError), resume an interrupted one
-// (its pending/failed row), or create a fresh identity. A lost insert race
-// (two uploads of the same file at once — the partial-unique violation)
-// re-reads the winner instead of failing: exactly one identity wins.
+// new receipt (a distinct receipt per confirmation, bypassing the
+// partial-unique index — unless the newest confirmed upload never finished,
+// which is resumed), replay an applied file (AlreadyAppliedError), resume an
+// interrupted one (its pending/failed row), or create a fresh identity. A lost
+// insert race (two uploads of the same file at once — the partial-unique
+// violation) re-reads the winner instead of failing: exactly one identity wins.
 func resolveIdentity(ctx context.Context, b Beginner, tenant uuid.UUID, hash, filename string, confirm bool) (uuid.UUID, bool, error) {
-	if !confirm {
+	if confirm {
+		// A confirmation is a distinct receipt — it bypasses the
+		// partial-unique index — EXCEPT when the newest confirmed upload of
+		// this file never finished (pending/failed): re-confirming resumes
+		// it instead of stacking a second receipt for the same goods.
 		cands, err := lookupByHash(ctx, b, tenant, hash)
 		if err != nil {
 			return uuid.Nil, false, err
 		}
 		for _, c := range cands {
-			if c.Status == "applied" {
-				at := time.Time{}
-				if c.AppliedAt.Valid {
-					at = c.AppliedAt.Time
-				}
-				return uuid.Nil, false, &AlreadyAppliedError{AppliedAt: at}
+			if c.ConfirmedNewReceipt && c.Status != "applied" {
+				return c.ID, true, nil
 			}
 		}
-		if len(cands) > 0 {
-			return cands[0].ID, true, nil
+		id, err := insertImport(ctx, b, tenant, hash, filename, true)
+		return id, false, err
+	}
+	cands, err := lookupByHash(ctx, b, tenant, hash)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	for _, c := range cands {
+		if c.Status == "applied" {
+			at := time.Time{}
+			if c.AppliedAt.Valid {
+				at = c.AppliedAt.Time
+			}
+			return uuid.Nil, false, &AlreadyAppliedError{AppliedAt: at}
 		}
+	}
+	if len(cands) > 0 {
+		return cands[0].ID, true, nil
 	}
 	id, err := insertImport(ctx, b, tenant, hash, filename, confirm)
 	if err != nil {
@@ -1156,8 +1186,7 @@ func stockPhase(ctx context.Context, b Beginner, tenant, importID uuid.UUID, pla
 		if !plan.needsStock {
 			continue
 		}
-		delta := plan.opening + plan.receive
-		if delta <= 0 {
+		if plan.opening <= 0 && plan.receive <= 0 {
 			continue
 		}
 		row := plan.row
@@ -1166,18 +1195,23 @@ func stockPhase(ctx context.Context, b Beginner, tenant, importID uuid.UUID, pla
 			if err != nil {
 				return fmt.Errorf("inventory: stock step for row %d: variant %q gone: %w", row.Row, row.SKU, err)
 			}
-			moved, err := q.AdjustStockLevel(ctx, db.AdjustStockLevelParams{
-				TenantID: tenant, VariantID: v.ID, Qty: int32(delta),
-			})
-			if err != nil {
-				return fmt.Errorf("inventory: stock step for row %d: %w", row.Row, err)
-			}
-			if moved == 0 {
-				return fmt.Errorf("inventory: stock step for row %d: variant %q gone", row.Row, row.SKU)
-			}
+			// One conditional update per nonzero component (each fits int32
+			// by validation, so no Go-side wraparound; a Postgres-side
+			// overflow aborts the step with the import pending — never a
+			// silent wrap), then that component's 'receive' movement, then
+			// the row's applied mark — all in this one transaction.
 			for _, part := range []int{plan.opening, plan.receive} {
 				if part <= 0 {
 					continue
+				}
+				moved, err := q.AdjustStockLevel(ctx, db.AdjustStockLevelParams{
+					TenantID: tenant, VariantID: v.ID, Qty: int32(part),
+				})
+				if err != nil {
+					return fmt.Errorf("inventory: stock step for row %d: %w", row.Row, err)
+				}
+				if moved == 0 {
+					return fmt.Errorf("inventory: stock step for row %d: variant %q gone", row.Row, row.SKU)
 				}
 				if err := q.InsertStockMovement(ctx, db.InsertStockMovementParams{
 					TenantID: tenant, VariantID: v.ID, Delta: int32(part), Reason: KindReceive,

@@ -105,6 +105,8 @@ func (s *Server) invErr(w http.ResponseWriter, err error, resource string) {
 		writeErr(w, http.StatusUnprocessableEntity, "sale window start must be before end", nil)
 	case errors.Is(err, inventory.ErrNoKey):
 		writeErr(w, http.StatusUnprocessableEntity, "idempotency_key is required", nil)
+	case errors.Is(err, inventory.ErrDeltaRange):
+		writeErr(w, http.StatusUnprocessableEntity, "delta is out of range", nil)
 	default:
 		s.fail(w, err)
 	}
