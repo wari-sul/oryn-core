@@ -50,6 +50,27 @@ type Conversation struct {
 	CreatedAt  pgtype.Timestamptz
 }
 
+type CsvImport struct {
+	ID                  uuid.UUID
+	TenantID            uuid.UUID
+	FileSha256          string
+	Filename            string
+	Status              string
+	ConfirmedNewReceipt bool
+	AppliedAt           pgtype.Timestamptz
+	CreatedAt           pgtype.Timestamptz
+}
+
+type CsvImportRow struct {
+	ImportID uuid.UUID
+	RowNo    int32
+	TenantID uuid.UUID
+	Sku      string
+	Action   string
+	Status   string
+	Error    pgtype.Text
+}
+
 type Customer struct {
 	ID               uuid.UUID
 	TenantID         uuid.UUID
@@ -141,6 +162,13 @@ type Product struct {
 	Description pgtype.Text
 	Specs       []byte
 	CreatedAt   pgtype.Timestamptz
+}
+
+type StockIdempotency struct {
+	TenantID     uuid.UUID
+	Key          string
+	ParamsSha256 string
+	CreatedAt    pgtype.Timestamptz
 }
 
 type StockLevel struct {

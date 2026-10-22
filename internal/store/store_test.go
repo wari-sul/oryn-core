@@ -42,12 +42,19 @@ var tenantTables = []string{
 	"messages", "jobs", "products", "variants", "stock_levels", "stock_movements",
 	"orders", "order_items", "payment_verifications", "pending_news",
 	"tenant_config_versions", "agent_turns",
+	"stock_idempotency", "csv_imports", "csv_import_rows",
 }
 
 // appendOnlyTables have SELECT + INSERT for the app role only (the ledger and
-// the two T15 tables): the update loop of TestTenantIsolationPerTable skips
-// them and the dedicated append-only tests prove the refusal.
-var appendOnlyTables = []string{"stock_movements", "tenant_config_versions", "agent_turns"}
+// the two T15 tables, plus T16's idempotency keys — a decided key is never
+// rewritten, not even on a refused adjustment): the update loop of
+// TestTenantIsolationPerTable skips them and the dedicated append-only tests
+// prove the refusal. csv_imports/csv_import_rows are NOT append-only: the API
+// must flip import and row statuses (pending → applied/failed, pending →
+// applied/skipped) as steps complete, which is what makes resume work —
+// DELETE is still revoked (destroying history would break duplicate
+// detection), but UPDATE is granted.
+var appendOnlyTables = []string{"stock_movements", "tenant_config_versions", "agent_turns", "stock_idempotency"}
 
 // frozenStates are the §7.3 state names (10 main path + 5 branch).
 var frozenStates = []string{
@@ -216,6 +223,24 @@ func populate(t *testing.T, e env) {
 			}
 			if _, err := tx.Exec(e.ctx, `INSERT INTO agent_turns (tenant_id, conversation_id, config_version, state_before, state_after)
 				VALUES ($1, $2, 100, 'new', 'greeting')`, s.tenant, conv); err != nil {
+				return err
+			}
+			// T16's import tracker: one import (pending, so isolation
+			// assertions stay meaningful) with one pending row, plus one
+			// manual-move idempotency key. csv_import_rows references its
+			// import through the composite (tenant_id, import_id) FK, so a
+			// cross-tenant link is impossible even for the owner.
+			var imp uuid.UUID
+			if err := tx.QueryRow(e.ctx, `INSERT INTO csv_imports (tenant_id, file_sha256, filename)
+				VALUES ($1, 'populate-'||$2, 'populate.csv') RETURNING id`, s.tenant, tag).Scan(&imp); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO csv_import_rows (import_id, row_no, tenant_id, sku, action)
+				VALUES ($1, 1, $2, 'X-1', 'update_variant')`, imp, s.tenant); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO stock_idempotency (tenant_id, key, params_sha256)
+				VALUES ($1, 'populate:'||$2, 'populate')`, s.tenant, tag); err != nil {
 				return err
 			}
 			return nil
@@ -1126,6 +1151,87 @@ func TestConfigTablesAreAppendOnly(t *testing.T) {
 		})
 		if err != nil {
 			t.Errorf("append refused: %v", err)
+		}
+		// stock_idempotency takes inserts too (keys are never rewritten).
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `INSERT INTO stock_idempotency (tenant_id, key, params_sha256)
+				VALUES ($1, 'test-key', 'test-params')`, tenantA)
+			return err
+		})
+		if err != nil {
+			t.Errorf("idempotency append refused: %v", err)
+		}
+	})
+}
+
+// TestImportTablesGrantsAndUniqueness pins 0006's two deliberate deviations:
+// csv_imports/csv_import_rows allow UPDATE (the API's status transitions for
+// resume) but not DELETE (history is what makes duplicate detection work),
+// and the content-hash identity is UNIQUE per tenant except for rows confirmed
+// as new receipts (the partial unique index).
+func TestImportTablesGrantsAndUniqueness(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		// The setup commits (unlike appScoped, which rolls back): the
+		// uniqueness probe below must see this row.
+		var imp uuid.UUID
+		err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(e.ctx, `INSERT INTO csv_imports (tenant_id, file_sha256, filename)
+				VALUES ($1, 'uniqueness-probe', 'probe.csv') RETURNING id`, tenantA).Scan(&imp); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `INSERT INTO csv_import_rows (import_id, row_no, tenant_id, sku, action)
+				VALUES ($1, 1, $2, 'X-1', 'update_variant')`, imp, tenantA); err != nil {
+				return err
+			}
+			// Status transitions work: pending → failed with a row applied.
+			if tag, err := tx.Exec(e.ctx, `UPDATE csv_imports SET status = 'failed' WHERE tenant_id = $1 AND id = $2`, tenantA, imp); err != nil || tag.RowsAffected() != 1 {
+				return fmt.Errorf("import status transition: %v (tag %v)", err, tag)
+			}
+			if tag, err := tx.Exec(e.ctx, `UPDATE csv_import_rows SET status = 'applied' WHERE tenant_id = $1 AND import_id = $2 AND row_no = 1`, tenantA, imp); err != nil || tag.RowsAffected() != 1 {
+				return fmt.Errorf("row status transition: %v (tag %v)", err, tag)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("status transitions refused: %v", err)
+		}
+		// The same content hash twice is one identity: the second plain
+		// insert conflicts, while a confirmed new receipt gets its own row.
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `INSERT INTO csv_imports (tenant_id, file_sha256) VALUES ($1, 'uniqueness-probe')`, tenantA)
+			return err
+		})
+		if code := pgCode(err); code != "23505" {
+			t.Errorf("duplicate content hash: err=%v (code %q), want unique_violation 23505", err, code)
+		}
+		var confirmed uuid.UUID
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			return tx.QueryRow(e.ctx, `INSERT INTO csv_imports (tenant_id, file_sha256, confirmed_new_receipt)
+				VALUES ($1, 'uniqueness-probe', true) RETURNING id`, tenantA).Scan(&confirmed)
+		})
+		if err != nil {
+			t.Fatalf("confirmed new receipt refused: %v", err)
+		}
+		if confirmed == imp {
+			t.Error("confirmed receipt reused the first import's id")
+		}
+		// History is never deleted through the app role.
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `DELETE FROM csv_import_rows WHERE tenant_id = $1`, tenantA)
+			return err
+		})
+		if code, msg := pgErr(err); code != "42501" || !strings.Contains(msg, "permission denied") {
+			t.Errorf("DELETE on csv_import_rows: err=%v (code %q), want permission denied 42501", err, code)
+		}
+		err = appScoped(t, e, tenantA, func(tx pgx.Tx) error {
+			_, err := tx.Exec(e.ctx, `DELETE FROM csv_imports WHERE tenant_id = $1`, tenantA)
+			return err
+		})
+		if code, msg := pgErr(err); code != "42501" || !strings.Contains(msg, "permission denied") {
+			t.Errorf("DELETE on csv_imports: err=%v (code %q), want permission denied 42501", err, code)
 		}
 	})
 }
