@@ -55,12 +55,12 @@ var ErrSoldOut = errors.New("tools: order_commit: sold out")
 // orchestrator serializes per-conversation turns on the conversation's
 // advisory lock (T6) — concurrent same-key commits cannot happen. If the race
 // somehow still landed at the orders INSERT (its UNIQUE (tenant_id,
-// idempotency_key)), the plain INSERT fails, and the tool maps that to the
-// stored order too — it can never live with an extra decrement, so the
-// compensating path is a hard error, never a second sale: the caller's
-// transaction rollback also undoes the already-made stock decrement (both
-// writes are inside ONE transaction, so nothing partial can commit). Under
-// the orchestrator's serialization that path is unreachable.
+// idempotency_key)), the plain INSERT fails and the tool returns an error — it
+// NEVER maps a lost race to the stored order. Safety, not service: the
+// caller's transaction rollback undoes the already-made stock decrement (both
+// writes are inside ONE transaction, so nothing partial can commit, and no
+// extra sale can exist). Under the orchestrator's serialization that path is
+// unreachable.
 func orderCommit(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, args json.RawMessage) (string, error) {
 	var a struct {
 		ConversationID string `json:"conversation_id"`
@@ -148,6 +148,24 @@ func orderCommit(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, arg
 	}
 	if a.PaymentMethod == "" {
 		return "", fmt.Errorf("tools: order_commit: payment_method is required")
+	}
+	// §7.4 code enforcement from the SAME pinned config the delivery charge
+	// came from — not the model's word. The qty cap doubles as the int32
+	// bound below: an uncapped qty beyond MaxInt32 would wrap negative in the
+	// DecrementStockParams cast, make the `qty >= n` guard always true, and
+	// INCREASE stock (defense in depth beside checkout_collect's cap).
+	if a.Qty > cfg.Commerce.MaxQtyPerOrder {
+		return "", fmt.Errorf("tools: order_commit: qty %d exceeds the config cap of %d", a.Qty, cfg.Commerce.MaxQtyPerOrder)
+	}
+	found := false
+	for _, pm := range cfg.Commerce.PaymentMethods {
+		if pm.Method == a.PaymentMethod {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("tools: order_commit: payment method %q is not one this store accepts", a.PaymentMethod)
 	}
 
 	// 1. THE atomic conditional decrement (CONCEPT §8.2: 0-or-1 row; the

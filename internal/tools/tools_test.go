@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -218,13 +219,25 @@ func TestOrderCommitNeedsSnapshot(t *testing.T) {
 
 // TestOrderCommitSoldOut (acceptance 3): qty beyond the on-hand stock → the
 // TYPED sold-out result and the {"ok":false,"reason":"sold_out"} envelope —
-// no order row, no movement row.
+// no order row, no movement row. Sold-out must be reachable WITHIN the
+// config's qty cap (§7.4, round 2), so the test first lowers the on-hand
+// stock and then asks for MORE than remains — inside the cap.
 func TestOrderCommitSoldOut(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		convID, _ := seedConversation(t, e, tenantA, chanA, "so",
 			pinState(snapshotJSON("1850.00", "1290.00")))
+		if err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
+				return err
+			}
+			_, err := tx.Exec(e.ctx,
+				`UPDATE stock_levels SET qty = 3 WHERE tenant_id = $1 AND variant_id = $2`, tenantA, varMM)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-		result, err := run(t, e, tenantA, convID, tools.ToolOrderCommit, orderArgs(convID, varMM, 21), true)
+		result, err := run(t, e, tenantA, convID, tools.ToolOrderCommit, orderArgs(convID, varMM, 5), true)
 		if !errors.Is(err, tools.ErrSoldOut) {
 			t.Fatalf("error = %v, want tools.ErrSoldOut", err)
 		}
@@ -240,6 +253,58 @@ func TestOrderCommitSoldOut(t *testing.T) {
 		// The failed commit never zeroed the stock on its own; a partial
 		// decrement must not leave a move without an order anywhere.
 		_ = result
+	})
+}
+
+// TestOrderCommitConfigBounds (audit round 2): order_commit enforces the
+// pinned config itself — the qty cap (which also bounds the int32 cast: an
+// uncapped qty beyond MaxInt32 would wrap negative and INCREASE stock) and
+// the payment-method list. Each rejection names the rule and leaves nothing
+// written: no order row, no movement, stock untouched.
+func TestOrderCommitConfigBounds(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		convID, _ := seedConversation(t, e, tenantA, chanA, "cb",
+			pinState(snapshotJSON("1850.00", "1290.00")))
+		argsQty := func(qty int) string {
+			return `{"conversation_id":"` + convID.String() + `","variant_id":"` + varMM.String() +
+				`","qty":` + strconv.Itoa(qty) +
+				`,"contact":{"name":"Karim","phone":"01712345678","address":"Dhanmondi, Dhaka"},` +
+				`"payment_method":"cod"}`
+		}
+
+		// qty = MaxQtyPerOrder+1 → a named error, no stock movement, no order.
+		_, err := run(t, e, tenantA, convID, tools.ToolOrderCommit, argsQty(6), true)
+		if err == nil || !strings.Contains(err.Error(), "exceeds the config cap of 5") {
+			t.Fatalf("over-cap qty error = %v, want the config cap rule", err)
+		}
+		// qty = 1<<40 wraps int32 negative → must be rejected by the SAME cap
+		// check BEFORE the cast, never reach the decrement.
+		const overflowQty = 1 << 40
+		_, err = run(t, e, tenantA, convID, tools.ToolOrderCommit, argsQty(overflowQty), true)
+		if err == nil || !strings.Contains(err.Error(), "exceeds the config cap of 5") {
+			t.Fatalf("overflow qty (1<<40) error = %v, want the config cap rule", err)
+		}
+		// A method not in the pinned config's list → refused before any write
+		// (§7.4: allowed methods are code-enforced; the snapshot is valid here).
+		argsUnionpay := `{"conversation_id":"` + convID.String() + `","variant_id":"` + varMM.String() +
+			`","qty":1,"contact":{"name":"Karim","phone":"01712345678","address":"Dhanmondi, Dhaka"},` +
+			`"payment_method":"unionpay"}`
+		_, err = run(t, e, tenantA, convID, tools.ToolOrderCommit, argsUnionpay, true)
+		if err == nil || !strings.Contains(err.Error(), `"unionpay" is not one this store accepts`) {
+			t.Fatalf("unknown method error = %v, want the method-list rule", err)
+		}
+
+		// Nothing was written by any of the three rejections.
+		if n := scalar[int64](t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1`, tenantA); n != 0 {
+			t.Errorf("orders = %d, want 0", n)
+		}
+		if n := scalar[int64](t, e, tenantA, `SELECT count(*) FROM stock_movements WHERE tenant_id = $1 AND variant_id = $2 AND reason = 'sell'`, tenantA, varMM); n != 0 {
+			t.Errorf("movements = %d, want 0", n)
+		}
+		if qty := scalar[int](t, e, tenantA,
+			`SELECT qty FROM stock_levels WHERE tenant_id = $1 AND variant_id = $2`, tenantA, varMM); qty != 20 {
+			t.Errorf("stock = %d, want untouched 20", qty)
+		}
 	})
 }
 
