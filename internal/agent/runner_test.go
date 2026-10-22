@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
 )
@@ -51,7 +54,7 @@ func TestRunnerGuardrailReplacesReply(t *testing.T) {
 	res, err := runnerOf(&replyScript{steps: []providers.Response{
 		{Text: "Flash Sale Panjabi for ৳1,500 today only!"}, // fabricated: no tool ran
 	}}).Run(context.Background(), smallConfig(),
-		[]providers.Message{{Role: providers.RoleUser, Content: "koto?"}}, nil, nil)
+		[]providers.Message{{Role: providers.RoleUser, Content: "koto?"}}, nil, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +67,7 @@ func TestRunnerGuardrailReplacesReply(t *testing.T) {
 
 	res, err = runnerOf(&replyScript{steps: []providers.Response{
 		{Text: "Delivery charge: ৳60 flat."},
-	}}).Run(context.Background(), smallConfig(), nil, nil, nil)
+	}}).Run(context.Background(), smallConfig(), nil, nil, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +81,7 @@ func TestRunnerTurnRecord(t *testing.T) {
 	res, err := runnerOf(&replyScript{steps: []providers.Response{
 		{Text: "Assalamu Alaikum! Which variant?"},
 	}}).Run(context.Background(), smallConfig(),
-		[]providers.Message{{Role: providers.RoleUser, Content: "koto?@"}}, nil, nil)
+		[]providers.Message{{Role: providers.RoleUser, Content: "koto?@"}}, nil, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,9 +107,9 @@ func TestRunnerToolResultsBackClaims(t *testing.T) {
 		toolStep(providers.ToolCall{ID: "c1", Name: "catalog_lookup", Arguments: json.RawMessage(`{"text":"panjabi"}`)}),
 		{Text: "Sale price ৳1,290 — which size?"},
 	}}).Run(context.Background(), smallConfig(), nil,
-		func(ctx context.Context, name string, args json.RawMessage) (string, error) {
+		func(ctx context.Context, _ pgx.Tx, _, _ uuid.UUID, _ string, _ json.RawMessage) (string, error) {
 			return `{"found":true,"variants":[{"sku":"PJB-BLU-M","sale_price":"1290.00"}]}`, nil
-		}, nil)
+		}, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +127,7 @@ func TestRunnerStatePassThrough(t *testing.T) {
 	res, err := runnerOf(&replyScript{steps: []providers.Response{
 		{Text: "Total ৳1,350 with delivery."},
 	}}).Run(context.Background(), smallConfig(), nil, nil,
-		[]string{`{"quote":{"total":1350,"delivery_charge":60}}`})
+		[]string{`{"quote":{"total":1350,"delivery_charge":60}}`}, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +139,9 @@ func TestRunnerStatePassThrough(t *testing.T) {
 // TestRunnerDefaultMaxSteps: an unset MaxSteps gets DefaultMaxSteps (8).
 func TestRunnerDefaultMaxSteps(t *testing.T) {
 	res, err := runnerOf(&alwaysCalls{}).Run(context.Background(), smallConfig(), nil,
-		func(ctx context.Context, name string, args json.RawMessage) (string, error) { return "{}", nil }, nil)
+		func(ctx context.Context, _ pgx.Tx, _, _ uuid.UUID, _ string, _ json.RawMessage) (string, error) {
+			return "{}", nil
+		}, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +154,7 @@ func TestRunnerDefaultMaxSteps(t *testing.T) {
 // nil dereference.
 func TestRunnerNilProvider(t *testing.T) {
 	var runner *Runner
-	if _, err := runner.Run(context.Background(), smallConfig(), nil, nil, nil); err == nil {
+	if _, err := runner.Run(context.Background(), smallConfig(), nil, nil, nil, CallContext{}); err == nil {
 		t.Fatal("nil provider ran")
 	}
 }
@@ -157,7 +162,7 @@ func TestRunnerNilProvider(t *testing.T) {
 // TestLatencyMeasured: the runner measures the whole turn, provider wait
 // included.
 func TestLatencyMeasured(t *testing.T) {
-	res, err := runnerOf(&slowReply{}).Run(context.Background(), smallConfig(), nil, nil, nil)
+	res, err := runnerOf(&slowReply{}).Run(context.Background(), smallConfig(), nil, nil, nil, CallContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
