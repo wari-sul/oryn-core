@@ -10,7 +10,11 @@
 {{range .Tenants}}<div class="col-md-6 col-lg-4"><div class="card"><div class="card-body">
 <h3 class="card-title">{{.Name}}</h3>
 <p class="text-secondary">{{.ID}}</p>
-<a href="/t/{{.ID}}" class="btn btn-primary w-100">Open test inbox</a>
+<div class="btn-list">
+<a href="/t/{{.ID}}" class="btn btn-primary">Inbox</a>
+<a href="/t/{{.ID}}/inventory" class="btn btn-outline-primary">Inventory</a>
+<a href="/t/{{.ID}}/config" class="btn btn-outline-primary">Config</a>
+</div>
 </div></div></div>
 {{else}}<div class="col-12"><div class="alert alert-warning">No tenants found.</div></div>{{end}}
 </div>

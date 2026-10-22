@@ -10,6 +10,9 @@
 <div class="navbar-nav flex-row order-md-last">
 <div class="nav-item d-none d-md-flex me-3"><div class="btn-list">
 <a href="/" class="btn">Tenants</a>
+{{if .TenantID}}<a href="/t/{{.TenantID}}" class="btn">Inbox</a>
+<a href="/t/{{.TenantID}}/inventory" class="btn">Inventory</a>
+<a href="/t/{{.TenantID}}/config" class="btn">Config</a>{{end}}
 <button class="btn btn-outline-danger" hx-post="/logout" hx-swap="none">Log out</button>
 </div></div>
 </div>

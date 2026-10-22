@@ -1,0 +1,226 @@
+{{define "page-config"}}<!doctype html>
+<html lang="en">
+<head><title>{{.TenantName}} agent config — Orphis console</title>{{template "head" .}}</head>
+<body class="d-flex flex-column">
+<div class="page"><div class="page-wrapper">
+{{template "navbar" .}}
+<div class="page-header d-print-none"><div class="container-xl">
+<div class="row g-2 align-items-center"><div class="col">
+<h2 class="page-title">{{.TenantName}} — agent config</h2>
+<div class="text-secondary">Tenant <code>{{.TenantID}}</code> · version <code>{{.Form.ActiveVersion}}</code></div>
+</div></div>
+</div></div>
+<div class="page-body"><div class="container-xl">
+{{$tid := .TenantID}}{{$f := .Form}}
+{{if $f.Notice}}<div class="alert alert-success" role="alert">{{$f.Notice}}</div>{{end}}
+{{if $f.Conflict}}<div class="alert alert-warning" role="alert">Someone else saved version {{$f.ConflictVersion}} — your edits are preserved below. Review and save again.</div>{{end}}
+{{with $f.Err ""}}<div class="alert alert-danger" role="alert">{{.}}</div>{{end}}
+<div class="alert alert-info" role="alert">A saved config applies to NEW conversations; running ones keep their pinned version.</div>
+<div class="row g-3">
+<div class="col-md-8">
+<div class="card"><div class="card-body">
+<form hx-post="/t/{{$tid}}/config" hx-swap="none">
+<input type="hidden" name="expected_version" value="{{$f.ExpectedVersion}}">
+<h3>Agent</h3>
+<div class="mb-2"><label class="form-label">Name</label>
+<input type="text" name="agent.name" class="form-control" value="{{index $f.V "agent.name"}}">
+{{with $f.Err "agent.name"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-2"><label class="form-label">Disclosure (required — the agent never presents as human)</label>
+<input type="text" name="agent.disclosure" class="form-control" value="{{index $f.V "agent.disclosure"}}">
+{{with $f.Err "agent.disclosure"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="row g-2">
+<div class="col-md-4 mb-2"><label class="form-label">Tone</label>
+<select name="agent.tone" class="form-select">
+{{range $o := slice "friendly" "formal" "playful"}}<option value="{{$o}}" {{if eq (index $f.V "agent.tone") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err "agent.tone"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-4 mb-2"><label class="form-label">Emoji</label>
+<select name="agent.emoji" class="form-select">
+{{range $o := slice "none" "light" "rich"}}<option value="{{$o}}" {{if eq (index $f.V "agent.emoji") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err "agent.emoji"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-4 mb-2"><label class="form-label">Language</label>
+<select name="agent.language" class="form-select">
+{{range $o := slice "auto" "bn" "banglish" "en"}}<option value="{{$o}}" {{if eq (index $f.V "agent.language") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err "agent.language"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+</div>
+<div class="mb-2"><label class="form-label">Greeting</label>
+<input type="text" name="agent.greeting" class="form-control" value="{{index $f.V "agent.greeting"}}">
+{{with $f.Err "agent.greeting"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-3"><label class="form-label">Max reply chars (100–2000)</label>
+<input type="text" name="agent.max_reply_chars" class="form-control" value="{{index $f.V "agent.max_reply_chars"}}">
+{{with $f.Err "agent.max_reply_chars"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<h3>Business</h3>
+<div class="mb-2"><label class="form-label">Store name</label>
+<input type="text" name="business.store_name" class="form-control" value="{{index $f.V "business.store_name"}}">
+{{with $f.Err "business.store_name"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-2"><label class="form-label">About</label>
+<textarea name="business.about" class="form-control">{{index $f.V "business.about"}}</textarea>
+{{with $f.Err "business.about"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="row g-2">
+<div class="col-md-4 mb-2"><label class="form-label">Hours</label>
+<input type="text" name="business.hours" class="form-control" value="{{index $f.V "business.hours"}}">
+{{with $f.Err "business.hours"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-4 mb-2"><label class="form-label">Service area</label>
+<input type="text" name="business.service_area" class="form-control" value="{{index $f.V "business.service_area"}}">
+{{with $f.Err "business.service_area"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-4 mb-2"><label class="form-label">Delivery time</label>
+<input type="text" name="business.delivery_time" class="form-control" value="{{index $f.V "business.delivery_time"}}">
+{{with $f.Err "business.delivery_time"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+</div>
+<h3 class="mt-3">Commerce</h3>
+{{with $f.Err "commerce.payment_methods"}}<div class="text-danger mb-2"><small>{{.}}</small></div>{{end}}
+<div id="pm-rows">
+{{range $i, $pm := $f.PaymentMethods}}<div data-row class="row g-2 mb-2">
+<div class="col-md-3"><label class="form-label">Method</label>
+<select name="commerce.payment_methods[{{$i}}].method" class="form-select">
+<option value="">…</option>
+{{range $o := slice "cod" "bkash" "nagad" "bank"}}<option value="{{$o}}" {{if eq (index $pm "method") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err (printf "commerce.payment_methods[%d].method" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-3"><label class="form-label">Prepay</label>
+<select name="commerce.payment_methods[{{$i}}].prepay" class="form-select">
+<option value="">…</option>
+{{range $o := slice "none" "delivery_charge" "full"}}<option value="{{$o}}" {{if eq (index $pm "prepay") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err (printf "commerce.payment_methods[%d].prepay" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-4"><label class="form-label">Instructions</label>
+<input type="text" name="commerce.payment_methods[{{$i}}].instructions" class="form-control" value="{{index $pm "instructions"}}">
+{{with $f.Err (printf "commerce.payment_methods[%d].instructions" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-2"><label class="form-label">&nbsp;</label><div>
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div></div>
+</div>{{end}}
+</div>
+<div class="mb-3"><button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/pm-row?index={{len $f.PaymentMethods}}" hx-target="#pm-rows" hx-swap="beforeend">Add payment method</button></div>
+<div class="row g-2">
+<div class="col-md-6 mb-2"><label class="form-label">Delivery charge flat (BDT)</label>
+<input type="text" name="commerce.delivery_charge.flat" class="form-control" value="{{index $f.V "commerce.delivery_charge.flat"}}">
+{{with $f.Err "commerce.delivery_charge.flat"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-6 mb-2"><label class="form-label">Max qty per order (1–100)</label>
+<input type="text" name="commerce.max_qty_per_order" class="form-control" value="{{index $f.V "commerce.max_qty_per_order"}}">
+{{with $f.Err "commerce.max_qty_per_order"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+</div>
+<div class="mb-3"><label class="form-label">Required checkout fields</label>
+<div>{{range $o := slice "name" "phone" "address"}}<label class="form-check form-check-inline">
+<input type="checkbox" name="commerce.required_fields" value="{{$o}}" class="form-check-input" {{if index $f.Required $o}}checked{{end}}>
+<span class="form-check-label">{{$o}}</span></label>{{end}}</div>
+{{with $f.Err "commerce.required_fields"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<h3>Knowledge</h3>
+<div class="mb-2"><label class="form-label">Returns policy</label>
+<textarea name="knowledge.policies.returns" class="form-control">{{index $f.V "knowledge.policies.returns"}}</textarea>
+{{with $f.Err "knowledge.policies.returns"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-2"><label class="form-label">Exchange policy</label>
+<textarea name="knowledge.policies.exchange" class="form-control">{{index $f.V "knowledge.policies.exchange"}}</textarea>
+{{with $f.Err "knowledge.policies.exchange"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-2"><label class="form-label">Warranty policy</label>
+<textarea name="knowledge.policies.warranty" class="form-control">{{index $f.V "knowledge.policies.warranty"}}</textarea>
+{{with $f.Err "knowledge.policies.warranty"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+{{with $f.Err "knowledge.faq"}}<div class="text-danger mb-2"><small>{{.}}</small></div>{{end}}
+<div id="faq-rows">
+{{range $i, $item := $f.FAQs}}<div data-row class="row g-2 mb-2">
+<div class="col-md-5"><label class="form-label">Question</label>
+<input type="text" name="knowledge.faq[{{$i}}].q" class="form-control" value="{{index $item "q"}}">
+{{with $f.Err (printf "knowledge.faq[%d].q" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-5"><label class="form-label">Answer</label>
+<input type="text" name="knowledge.faq[{{$i}}].a" class="form-control" value="{{index $item "a"}}">
+{{with $f.Err (printf "knowledge.faq[%d].a" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="col-md-2"><label class="form-label">&nbsp;</label><div>
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div></div>
+</div>{{end}}
+</div>
+<div class="mb-3"><button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/faq-row?index={{len $f.FAQs}}" hx-target="#faq-rows" hx-swap="beforeend">Add FAQ</button></div>
+<h3>Handover</h3>
+<div class="mb-2"><label class="form-label">Keywords</label>
+<div id="kw-rows">
+{{range $f.Keywords}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="handover.keywords" class="form-control" value="{{.}}">
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div>{{end}}
+</div>
+<button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/kw-row" hx-target="#kw-rows" hx-swap="beforeend">Add keyword</button>
+{{with $f.Err "handover.keywords"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-2"><label class="form-label">Handover message</label>
+<textarea name="handover.message" class="form-control">{{index $f.V "handover.message"}}</textarea>
+{{with $f.Err "handover.message"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-3"><label class="form-label">Quiet minutes (0–1440)</label>
+<input type="text" name="handover.quiet_minutes" class="form-control" value="{{index $f.V "handover.quiet_minutes"}}">
+{{with $f.Err "handover.quiet_minutes"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<h3>Guardrails</h3>
+<div class="mb-2"><label class="form-label">Banned topics</label>
+<div id="banned-rows">
+{{range $f.Banned}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="guardrails.banned_topics" class="form-control" value="{{.}}">
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div>{{end}}
+</div>
+<button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/banned-row" hx-target="#banned-rows" hx-swap="beforeend">Add topic</button>
+{{with $f.Err "guardrails.banned_topics"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<div class="mb-3"><label class="form-label">Unknown answer</label>
+<select name="guardrails.unknown_answer" class="form-select">
+{{range $o := slice "say_not_listed" "escalate"}}<option value="{{$o}}" {{if eq (index $f.V "guardrails.unknown_answer") $o}}selected{{end}}>{{$o}}</option>{{end}}
+</select>
+{{with $f.Err "guardrails.unknown_answer"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
+<button type="submit" class="btn btn-primary">Save config</button>
+<span class="text-secondary ms-2">Editing version {{$f.ExpectedVersion}}.</span>
+</form>
+</div></div>
+</div>
+<div class="col-md-4">
+<div class="card"><div class="card-header"><h3 class="card-title">Version history</h3></div>
+<div class="table-responsive"><table class="table table-sm card-table">
+<thead><tr><th>Version</th><th>Saved</th><th>By</th></tr></thead>
+<tbody>{{range .Form.Versions}}<tr><td><code>{{.Version}}</code></td><td>{{.CreatedAt | fmtTime}}</td><td>{{.CreatedBy}}</td></tr>{{else}}<tr><td colspan="3" class="text-secondary">No versions.</td></tr>{{end}}</tbody>
+</table></div></div>
+</div>
+</div>
+</div></div>
+</div></div>
+</body>
+</html>
+{{end}}
+
+{{define "config-pm-row"}}<div data-row class="row g-2 mb-2">
+<div class="col-md-3"><label class="form-label">Method</label>
+<select name="commerce.payment_methods[{{.Index}}].method" class="form-select">
+<option value="">…</option>
+<option value="cod">cod</option>
+<option value="bkash">bkash</option>
+<option value="nagad">nagad</option>
+<option value="bank">bank</option>
+</select></div>
+<div class="col-md-3"><label class="form-label">Prepay</label>
+<select name="commerce.payment_methods[{{.Index}}].prepay" class="form-select">
+<option value="">…</option>
+<option value="none">none</option>
+<option value="delivery_charge">delivery_charge</option>
+<option value="full">full</option>
+</select></div>
+<div class="col-md-4"><label class="form-label">Instructions</label>
+<input type="text" name="commerce.payment_methods[{{.Index}}].instructions" class="form-control"></div>
+<div class="col-md-2"><label class="form-label">&nbsp;</label><div>
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div></div>
+</div>{{end}}
+
+{{define "config-faq-row"}}<div data-row class="row g-2 mb-2">
+<div class="col-md-5"><label class="form-label">Question</label>
+<input type="text" name="knowledge.faq[{{.Index}}].q" class="form-control"></div>
+<div class="col-md-5"><label class="form-label">Answer</label>
+<input type="text" name="knowledge.faq[{{.Index}}].a" class="form-control"></div>
+<div class="col-md-2"><label class="form-label">&nbsp;</label><div>
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div></div>
+</div>{{end}}
+
+{{define "config-kw-row"}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="handover.keywords" class="form-control">
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div>{{end}}
+
+{{define "config-banned-row"}}<div data-row class="d-flex gap-2 mb-1">
+<input type="text" name="guardrails.banned_topics" class="form-control">
+<button type="button" class="btn btn-sm btn-outline-danger" hx-on:click="this.closest('[data-row]').remove()">Remove</button>
+</div>{{end}}
