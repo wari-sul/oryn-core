@@ -50,12 +50,13 @@ func (q *Queries) GetConfigVersion(ctx context.Context, arg GetConfigVersionPara
 	return i, err
 }
 
-const insertAgentTurn = `-- name: InsertAgentTurn :exec
+const insertAgentTurn = `-- name: InsertAgentTurn :one
 INSERT INTO agent_turns (tenant_id, conversation_id, in_message_ids,
     config_version, provider, model, system_prompt_sha256, request,
     state_before, state_after, tool_calls, guardrail, reply_text,
     latency_ms, prompt_tokens, completion_tokens)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+RETURNING id
 `
 
 type InsertAgentTurnParams struct {
@@ -77,8 +78,8 @@ type InsertAgentTurnParams struct {
 	CompletionTokens   pgtype.Int4
 }
 
-func (q *Queries) InsertAgentTurn(ctx context.Context, arg InsertAgentTurnParams) error {
-	_, err := q.db.Exec(ctx, insertAgentTurn,
+func (q *Queries) InsertAgentTurn(ctx context.Context, arg InsertAgentTurnParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, insertAgentTurn,
 		arg.TenantID,
 		arg.ConversationID,
 		arg.InMessageIds,
@@ -96,7 +97,9 @@ func (q *Queries) InsertAgentTurn(ctx context.Context, arg InsertAgentTurnParams
 		arg.PromptTokens,
 		arg.CompletionTokens,
 	)
-	return err
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const insertConfigVersion = `-- name: InsertConfigVersion :exec

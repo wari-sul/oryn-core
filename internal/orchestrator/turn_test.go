@@ -82,7 +82,11 @@ func countTurnRows(t *testing.T, e env, tenant, conv uuid.UUID) int64 {
 // queue with the T7 runner wired — exactly one agent_turns row rides the
 // turn's transaction, holding the turn's request (system prompt from the
 // version the conversation PINS), prompt hash, tool call, guardrail and
-// accounting — and the conversation's state merge keeps the pin.
+// accounting — and the conversation's state merge keeps the pin. With T9
+// wired (pool), the same turn is a flow turn: the message rows persist, the
+// turn references its inbound batch in in_message_ids, and the T9 mapping
+// applies the turn's own results — greeted AND product_found (the text
+// search answered the product question in the same turn).
 func TestHandlerAgentTurnRow(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		psid := "psid-t7-" + uuid.NewString()
@@ -92,12 +96,16 @@ func TestHandlerAgentTurnRow(t *testing.T) {
 		d := o.NewDebouncer(redisFor(t), 10*time.Millisecond, nil)
 		h := o.NewHandler(d, quiet, nil)
 		h.TurnRunner = scriptedRunner(replyAndToolScript()...)
+		h.Pool = e.pool // T9: the flow (messages persistence + machine mapping) needs the pool
 		drain(t, e, consumer(t, e, 1), h.HandleMessageIn, tenantA)
 
-		// The T6 move still happened, on top of the turn.
-		convID, state, _ := convByPsid(t, e, tenantA, chanA, psid)
-		if state != o.StateGreeting {
-			t.Fatalf("conversation = %s, want greeting", state)
+		// The T6 move happened on top of the turn's product resolution.
+		convID, state, version := convByPsid(t, e, tenantA, chanA, psid)
+		if state != o.StateProductLookup {
+			t.Fatalf("conversation = %s, want product_lookup (greeted + product_found, the T9 mapping)", state)
+		}
+		if version <= 0 {
+			t.Fatalf("conversation version = %d, want both transitions saved", version)
 		}
 
 		// Exactly one agent_turns row (acceptance 5).
@@ -118,11 +126,11 @@ func TestHandlerAgentTurnRow(t *testing.T) {
 		if got, _ := row["system_prompt_sha256"].(string); len(got) != 64 {
 			t.Errorf("system_prompt_sha256 = %q", got)
 		}
-		if row["state_before"] != "new" || row["state_after"] != "greeting" {
-			t.Errorf("states = %v → %v, want new → greeting", row["state_before"], row["state_after"])
+		if row["state_before"] != "new" || row["state_after"] != "product_lookup" {
+			t.Errorf("states = %v → %v, want the one-turn main-path hop new → product_lookup", row["state_before"], row["state_after"])
 		}
-		if row["in_message_ids"] != 0 {
-			t.Errorf("in_message_ids cardinality = %v, want 0 until T9", row["in_message_ids"])
+		if got, ok := row["in_message_ids"].(int); !ok || got < 1 {
+			t.Errorf("in_message_ids cardinality = %v, want the answered inbound batch (T9)", row["in_message_ids"])
 		}
 		// latency_ms records the measured turn; a fast fake turn may
 		// legitimately land under the millisecond resolution.

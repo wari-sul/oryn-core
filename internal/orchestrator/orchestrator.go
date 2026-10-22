@@ -10,16 +10,16 @@ import (
 type State string
 
 const (
-	StateNew                 State = "new"
-	StateGreeting            State = "greeting"
-	StateProductLookup       State = "product_lookup"
-	StateVariantSelect       State = "variant_select"
-	StateAvailability        State = "availability"
-	StateCheckoutCollect     State = "checkout_collect"
-	StateOrderCommitted      State = "order_committed"
-	StatePaymentRoute        State = "payment_route"
+	StateNew                  State = "new"
+	StateGreeting             State = "greeting"
+	StateProductLookup        State = "product_lookup"
+	StateVariantSelect        State = "variant_select"
+	StateAvailability         State = "availability"
+	StateCheckoutCollect      State = "checkout_collect"
+	StateOrderCommitted       State = "order_committed"
+	StatePaymentRoute         State = "payment_route"
 	StateAwaitingVerification State = "awaiting_verification" // §7.3 spelling
-	StateConfirmed           State = "confirmed"
+	StateConfirmed            State = "confirmed"
 
 	StateSoldOut       State = "sold_out"
 	StateWaitlistOffer State = "waitlist_offer"
@@ -46,19 +46,19 @@ func TerminalStates() map[State]bool {
 type Event string
 
 const (
-	EventGreeted    Event = "greeted"
-	EventProductFound    = "product_found"
-	EventVariantSelected Event = "variant_selected"
-	EventInStock         = "in_stock"
-	EventOutOfStock      = "out_of_stock"
-	EventCheckoutCollected Event = "checkout_collected"
-	EventOrderCommitted    = "order_committed"
-	EventPaymentRouteNone  = "payment_route_none"   // plain COD → confirmed
-	EventPaymentRoutePrepay = "payment_route_prepay" // prepay (or COD with prepaid charge) → awaiting_verification
-	EventPaymentConfirmed  = "payment_confirmed"
-	EventEscalate          = "escalate"
-	EventTimeout           = "timeout" // TTL timer (§7.3 closed_timeout; the waitlist offer too)
-	EventWaitlistJoined    = "waitlist_joined"
+	EventGreeted            Event = "greeted"
+	EventProductFound             = "product_found"
+	EventVariantSelected    Event = "variant_selected"
+	EventInStock                  = "in_stock"
+	EventOutOfStock               = "out_of_stock"
+	EventCheckoutCollected  Event = "checkout_collected"
+	EventOrderCommitted           = "order_committed"
+	EventPaymentRouteNone         = "payment_route_none"   // plain COD → confirmed
+	EventPaymentRoutePrepay       = "payment_route_prepay" // prepay (or COD with prepaid charge) → awaiting_verification
+	EventPaymentConfirmed         = "payment_confirmed"
+	EventEscalate                 = "escalate"
+	EventTimeout                  = "timeout" // TTL timer (§7.3 closed_timeout; the waitlist offer too)
+	EventWaitlistJoined           = "waitlist_joined"
 )
 
 // Transition is one row of the table: the state the conversation moves to.
@@ -73,14 +73,14 @@ var transitions = map[State]map[Event]State{
 	// Main path: new → greeting → product_lookup → variant_select →
 	// availability → checkout_collect → order_committed → payment_route →
 	// awaiting_verification → confirmed.
-	StateNew:          {EventGreeted: StateGreeting},
-	StateGreeting:     {EventProductFound: StateProductLookup},
+	StateNew:           {EventGreeted: StateGreeting},
+	StateGreeting:      {EventProductFound: StateProductLookup},
 	StateProductLookup: {EventVariantSelected: StateVariantSelect},
 	StateVariantSelect: {
 		EventInStock:    StateAvailability,
 		EventOutOfStock: StateSoldOut,
 	},
-	StateAvailability: {EventCheckoutCollected: StateCheckoutCollect},
+	StateAvailability:    {EventCheckoutCollected: StateCheckoutCollect},
 	StateCheckoutCollect: {EventOrderCommitted: StateOrderCommitted},
 	StateOrderCommitted: {
 		EventPaymentRouteNone:   StateConfirmed,
