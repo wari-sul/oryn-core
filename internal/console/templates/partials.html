@@ -1,20 +1,43 @@
 {{define "head"}}<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<script src="/static/tabler-theme.min.js"></script>
 <link rel="stylesheet" href="/static/tabler.min.css">
+<link rel="stylesheet" href="/static/orphis.css">
 <script src="/static/htmx.min.js"></script>
 <script src="/static/ext/sse.js"></script>
-<script src="/static/tabler.min.js" defer></script>{{end}}
+<script src="/static/tabler.min.js" defer></script>
+<script src="/static/orphis.js" defer></script>{{end}}
 
-{{define "navbar"}}<header class="navbar navbar-expand-md d-print-none">
+{{define "theme-toggle"}}<button type="button" class="btn btn-icon btn-ghost-secondary" data-theme-toggle aria-pressed="false" aria-label="Switch between light and dark theme" title="Switch between light and dark theme">
+{{icon "moon" "theme-to-dark"}}{{icon "sun" "theme-to-light"}}
+</button>{{end}}
+
+{{define "navbar"}}<header class="navbar navbar-expand-md d-print-none sticky-top orphis-navbar">
 <div class="container-xl">
-<h1 class="navbar-brand navbar-brand-autodark d-none-navbar-horizontal pe-0 pe-md-3">Orphis console</h1>
-<div class="navbar-nav flex-row order-md-last">
-<div class="nav-item d-none d-md-flex me-3"><div class="btn-list">
-<a href="/" class="btn">Tenants</a>
-{{if .TenantID}}<a href="/t/{{.TenantID}}" class="btn">Inbox</a>
-<a href="/t/{{.TenantID}}/inventory" class="btn">Inventory</a>
-<a href="/t/{{.TenantID}}/config" class="btn">Config</a>{{end}}
-<button class="btn btn-outline-danger" hx-post="/logout" hx-swap="none">Log out</button>
-</div></div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar-menu" aria-controls="navbar-menu" aria-expanded="false" aria-label="Toggle navigation"><span class="navbar-toggler-icon"></span></button>
+<a href="/" class="navbar-brand navbar-brand-autodark pe-0 pe-md-3" aria-label="Orphis console, all workspaces"><span class="brand-mark">{{icon "message"}}</span><span>Orphis <span class="brand-sub">console</span></span></a>
+<div class="navbar-nav flex-row order-md-last align-items-center gap-1">
+<div class="nav-item">{{template "theme-toggle"}}</div>
+<div class="nav-item"><button type="button" class="btn btn-ghost-secondary" hx-post="/logout" hx-swap="none" aria-label="Log out">{{icon "logout"}}<span class="d-none d-lg-inline">Log out</span></button></div>
+</div>
+<div class="collapse navbar-collapse" id="navbar-menu">
+<ul class="navbar-nav align-items-md-center gap-md-1">
+{{if .TenantID}}<li class="nav-item dropdown tenant-switch">
+<a class="nav-link dropdown-toggle" href="#tenant-menu" data-bs-toggle="dropdown" data-bs-auto-close="true" role="button" aria-expanded="false" aria-label="Workspace: {{.TenantName}}. Open the workspace menu">{{icon "building-store"}}<span class="tenant-name">{{.TenantName}}</span></a>
+<div class="dropdown-menu" id="tenant-menu">
+<div class="dropdown-header">Current workspace</div>
+<span class="dropdown-item-text fw-semibold">{{.TenantName}}</span>
+<div class="dropdown-divider"></div>
+<a class="dropdown-item" href="/">{{icon "users" "icon-sm me-2"}}All workspaces</a>
+</div>
+</li>
+<li class="nav-item"><a class="nav-link{{if eq .Active "inbox"}} active{{end}}" href="/t/{{.TenantID}}"{{if eq .Active "inbox"}} aria-current="page"{{end}}>{{icon "inbox"}}Inbox</a></li>
+<li class="nav-item"><a class="nav-link{{if eq .Active "inventory"}} active{{end}}" href="/t/{{.TenantID}}/inventory"{{if eq .Active "inventory"}} aria-current="page"{{end}}>{{icon "package"}}Inventory</a></li>
+<li class="nav-item"><a class="nav-link{{if eq .Active "config"}} active{{end}}" href="/t/{{.TenantID}}/config"{{if eq .Active "config"}} aria-current="page"{{end}}>{{icon "settings"}}Config</a></li>
+{{else}}<li class="nav-item"><a class="nav-link active" href="/" aria-current="page">{{icon "users"}}Workspaces</a></li>
+{{end}}</ul>
 </div>
 </div>
 </header>{{end}}
+
+{{define "remove-btn"}}<button type="button" class="btn btn-icon btn-outline-danger" aria-label="Remove this row" title="Remove this row" hx-on:click="this.closest('[data-row]').remove()">{{icon "trash"}}</button>{{end}}

@@ -1,43 +1,44 @@
-{{define "convs"}}{{range .Convs}}<a href="/t/{{.TenantID}}/c/{{.ID}}" class="list-group-item list-group-item-action{{if .Active}} active{{end}}">
-<div class="row align-items-center"><div class="col text-truncate">
-<div><strong>{{.CustomerName}}</strong> <span class="{{if .Active}}text-white{{else}}text-secondary{{end}}">{{.CustomerExternal}}</span>
-<span class="badge {{if .Active}}bg-white text-blue{{else}}bg-blue-lt{{end}} ms-1">{{.StateName}}</span></div>
-<div class="{{if .Active}}text-white{{else}}text-secondary{{end}} text-truncate">{{.LastText}}</div>
+{{define "convs"}}{{range .Convs}}<a href="/t/{{.TenantID}}/c/{{.ID}}" class="list-group-item list-group-item-action conv-item{{if .Active}} active{{end}}"{{if .Active}} aria-current="true"{{end}}>
+<div class="d-flex align-items-start gap-2">
+<span class="avatar avatar-sm state-badge flex-shrink-0">{{initial .CustomerName}}</span>
+<div class="flex-fill min-w-0">
+<div class="d-flex justify-content-between gap-2"><strong class="text-truncate"{{if isBangla .CustomerName}} lang="bn"{{end}}>{{.CustomerName}}</strong><small class="text-secondary text-nowrap">{{.LastAt | fmtTime}}</small></div>
+<div class="text-secondary text-truncate"{{if isBangla .LastText}} lang="bn"{{end}}>{{.LastText}}</div>
+<div class="mt-1"><span class="badge state-badge">{{.StateName}}</span> <span class="text-secondary small">{{.CustomerExternal}}</span></div>
 </div>
-<div class="col-auto"><small class="{{if .Active}}text-white{{else}}text-secondary{{end}}">{{.LastAt | fmtTime}}</small></div>
 </div>
-</a>{{else}}<div class="list-group-item text-secondary">No conversations yet — create a test customer to start.</div>{{end}}{{end}}
+</a>{{else}}<div class="list-group-item empty py-4"><div class="empty-icon">{{icon "inbox"}}</div><p class="empty-title">No conversations yet</p><p class="empty-subtitle text-secondary">Create a test customer to start.</p></div>{{end}}{{end}}
 
-{{define "messages"}}{{range .Messages}}<div class="d-flex mb-2 {{if eq .Direction "out"}}justify-content-end{{else}}justify-content-start{{end}}">
-<div class="card {{if eq .Direction "out"}}bg-blue text-white{{end}}" style="max-width: 80%"><div class="card-body p-2">
-<div>{{.Text}}</div>
-<div class="{{if eq .Direction "out"}}text-white opacity-75{{else}}text-secondary{{end}}"><small>{{.CreatedAt | fmtTime}} · {{.Direction}}</small></div>
-</div></div>
-</div>{{else}}<p class="text-secondary">No messages yet. Send the first one below — it travels the real path: console → signed webhook → gateway → core.</p>{{end}}{{end}}
+{{define "messages"}}{{range .Messages}}<div class="chat-row {{if eq .Direction "out"}}chat-row-out{{else}}chat-row-in{{end}}">
+<div class="chat-bubble">
+<div class="chat-text"{{if isBangla .Text}} lang="bn"{{end}}>{{.Text}}</div>
+<div class="chat-meta">{{.CreatedAt | fmtTime}} · {{if eq .Direction "out"}}agent{{else}}customer{{end}}</div>
+</div>
+</div>{{else}}<p class="text-secondary mb-0">No messages yet. Send the first one below — it travels the real path: console → signed webhook → gateway → core.</p>{{end}}{{end}}
 
-{{define "debug"}}{{if .Order}}<h4>Order <code>{{.Order.OrderNo}}</code></h4>
-<table class="table table-sm"><tbody>
-<tr><td>Fulfillment</td><td><code>{{.Order.FulfillmentState}}</code></td></tr>
-<tr><td>Payment</td><td><code>{{.Order.PaymentState}}</code> via {{.Order.PaymentMethod}}</td></tr>
-<tr><td>Totals</td><td><code>{{.Order.Totals}}</code></td></tr>
-</tbody></table>{{end}}
-{{range .Turns}}<div class="card mb-2"><div class="card-body">
-<h4>Turn <span class="text-secondary">{{.CreatedAt | fmtFull}}</span></h4>
-<table class="table table-sm"><tbody>
-<tr><td>Config version</td><td><code>{{.ConfigVersion}}</code></td></tr>
-<tr><td>Model</td><td><code>{{.Provider}} / {{.Model}}</code></td></tr>
-<tr><td>State</td><td><code>{{.StateBefore}}</code> → <code>{{.StateAfter}}</code></td></tr>
-<tr><td>Latency</td><td>{{.LatencyMs}} ms · prompt {{.PromptTokens}} / completion {{.CompletionTokens}} tokens</td></tr>
-<tr><td>Guardrail</td><td><code>{{.Guardrail}}</code></td></tr>
-<tr><td>Prompt SHA</td><td><code>{{.PromptSHA}}</code></td></tr>
-</tbody></table>
-<div class="mb-2"><strong>System prompt</strong><pre class="bg-light p-2">{{.SystemPrompt}}</pre></div>
-<div class="mb-2"><strong>Reply</strong><div class="border rounded p-2">{{.Reply}}</div></div>
+{{define "debug"}}{{if .Order}}<h4 class="mb-2">Order <code>{{.Order.OrderNo}}</code></h4>
+<div class="datagrid mb-3">
+<div class="datagrid-item"><div class="datagrid-title">Fulfillment</div><div class="datagrid-content"><code>{{.Order.FulfillmentState}}</code></div></div>
+<div class="datagrid-item"><div class="datagrid-title">Payment</div><div class="datagrid-content"><code>{{.Order.PaymentState}}</code> via {{.Order.PaymentMethod}}</div></div>
+<div class="datagrid-item"><div class="datagrid-title">Totals</div><div class="datagrid-content"><code>{{.Order.Totals}}</code></div></div>
+</div>{{end}}
+{{range .Turns}}<div class="card mb-3"><div class="card-body">
+<h4 class="mb-3">Turn <span class="text-secondary fw-normal">{{.CreatedAt | fmtFull}}</span></h4>
+<div class="datagrid mb-3">
+<div class="datagrid-item"><div class="datagrid-title">Config version</div><div class="datagrid-content"><code>{{.ConfigVersion}}</code></div></div>
+<div class="datagrid-item"><div class="datagrid-title">Model</div><div class="datagrid-content"><code>{{.Provider}} / {{.Model}}</code></div></div>
+<div class="datagrid-item"><div class="datagrid-title">State</div><div class="datagrid-content"><code>{{.StateBefore}}</code> → <code>{{.StateAfter}}</code></div></div>
+<div class="datagrid-item"><div class="datagrid-title">Latency</div><div class="datagrid-content">{{.LatencyMs}} ms · prompt {{.PromptTokens}} / completion {{.CompletionTokens}} tokens</div></div>
+<div class="datagrid-item"><div class="datagrid-title">Guardrail</div><div class="datagrid-content"><code>{{.Guardrail}}</code></div></div>
+<div class="datagrid-item"><div class="datagrid-title">Prompt SHA</div><div class="datagrid-content"><code>{{.PromptSHA}}</code></div></div>
+</div>
+<details class="mb-3"><summary class="debug-summary mb-2">System prompt</summary><pre class="debug-prompt"{{if isBangla .SystemPrompt}} lang="bn"{{end}}>{{.SystemPrompt}}</pre></details>
+<div class="mb-3"><strong>Reply</strong><div class="border rounded p-2 mt-1"{{if isBangla .Reply}} lang="bn"{{end}}>{{.Reply}}</div></div>
 <div><strong>Tool calls</strong>
-{{range .ToolCalls}}<div class="border rounded p-2 mb-1">
+{{range .ToolCalls}}<div class="border rounded p-2 mt-1">
 <div><code>{{.Name}}</code> <span class="text-secondary">{{.Ms}} ms</span></div>
-<div><small class="text-secondary">args</small> <pre class="mb-1">{{.Args}}</pre></div>
-<div><small class="text-secondary">result</small> <pre class="mb-0">{{.Result}}</pre></div>
-</div>{{else}}<p class="text-secondary">No tool calls this turn.</p>{{end}}
+<div><small class="text-secondary">args</small> <pre class="debug-io mb-1">{{prettyJSON .Args}}</pre></div>
+<div><small class="text-secondary">result</small> <pre class="debug-io mb-0">{{prettyJSON .Result}}</pre></div>
+</div>{{else}}<p class="text-secondary mb-0">No tool calls this turn.</p>{{end}}
 </div>
-</div></div>{{else}}<p class="text-secondary">No agent turns recorded for this conversation yet.</p>{{end}}{{end}}
+</div></div>{{else}}<p class="text-secondary mb-0">No agent turns recorded for this conversation yet.</p>{{end}}{{end}}

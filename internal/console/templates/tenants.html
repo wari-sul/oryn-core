@@ -1,22 +1,28 @@
 {{define "page-tenants"}}<!doctype html>
 <html lang="en">
-<head><title>Tenants — Orphis console</title>{{template "head" .}}</head>
+<head><title>Workspaces — Orphis console</title>{{template "head" .}}</head>
 <body class="d-flex flex-column">
 <div class="page"><div class="page-wrapper">
-{{template "navbar" .}}
+{{template "navbar" (navctx . "tenants")}}
+<div class="page-header d-print-none"><div class="container-xl">
+<div class="page-pretitle">Orphis console</div>
+<h2 class="page-title">{{icon "users"}}Pick a workspace</h2>
+</div></div>
 <div class="page-body"><div class="container-xl">
-<h2 class="page-title mb-3">Pick a tenant</h2>
 <div class="row row-cards">
 {{range .Tenants}}<div class="col-md-6 col-lg-4"><div class="card"><div class="card-body">
-<h3 class="card-title">{{.Name}}</h3>
-<p class="text-secondary">{{.ID}}</p>
+<div class="d-flex align-items-center gap-3 mb-3">
+<span class="avatar bg-primary-lt state-badge">{{initial .Name}}</span>
+<div class="min-w-0"><h3 class="card-title mb-0 d-block text-truncate"><span{{if isBangla .Name}} lang="bn"{{end}}>{{.Name}}</span></h3>
+<div class="text-secondary small text-truncate"><code>{{.ID}}</code></div></div>
+</div>
 <div class="btn-list">
-<a href="/t/{{.ID}}" class="btn btn-primary">Inbox</a>
-<a href="/t/{{.ID}}/inventory" class="btn btn-outline-primary">Inventory</a>
-<a href="/t/{{.ID}}/config" class="btn btn-outline-primary">Config</a>
+<a href="/t/{{.ID}}" class="btn btn-primary">{{icon "inbox" "icon-sm me-1"}}Inbox</a>
+<a href="/t/{{.ID}}/inventory" class="btn btn-outline-primary">{{icon "package" "icon-sm me-1"}}Inventory</a>
+<a href="/t/{{.ID}}/config" class="btn btn-outline-primary">{{icon "settings" "icon-sm me-1"}}Config</a>
 </div>
 </div></div></div>
-{{else}}<div class="col-12"><div class="alert alert-warning">No tenants found.</div></div>{{end}}
+{{else}}<div class="col-12"><div class="card"><div class="card-body empty"><div class="empty-icon">{{icon "building-store"}}</div><p class="empty-title">No workspaces found</p><p class="empty-subtitle text-secondary">This login has no workspace to show yet.</p></div></div></div>{{end}}
 </div>
 </div></div>
 </div></div>

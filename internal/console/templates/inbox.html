@@ -3,50 +3,52 @@
 <head><title>{{.TenantName}} inbox — Orphis console</title>{{template "head" .}}</head>
 <body class="d-flex flex-column">
 <div class="page"><div class="page-wrapper">
-{{template "navbar" .}}
+{{template "navbar" (navctx . "inbox")}}
 <div class="page-header d-print-none"><div class="container-xl">
-<div class="row g-2 align-items-center"><div class="col">
-<h2 class="page-title">{{.TenantName}} — test inbox</h2>
-<div class="text-secondary">Tenant <code>{{.TenantID}}</code> · mock channel · replies arrive over SSE</div>
+<div class="row g-2 align-items-center"><div class="col min-w-0">
+<div class="page-pretitle">Test inbox</div>
+<h2 class="page-title">{{icon "inbox"}}<span class="min-w-0"><span{{if isBangla .TenantName}} lang="bn"{{end}}>{{.TenantName}}</span> — test inbox</span></h2>
+<div class="text-secondary d-none d-md-block">Workspace <code class="id-chip" title="{{.TenantID}}">{{.TenantID}}</code> · mock channel · replies arrive over SSE</div>
 </div>
-<div class="col-auto ms-auto d-print-none"><div class="btn-list">
-<button class="btn btn-primary" hx-post="/t/{{.TenantID}}/customers" hx-swap="none">New test customer</button>
+<div class="col-12 col-sm-auto ms-sm-auto d-print-none"><div class="btn-list">
+<button class="btn btn-primary" hx-post="/t/{{.TenantID}}/customers" hx-swap="none">{{icon "plus" "icon-sm me-1"}}New test customer</button>
 </div></div>
 </div>
 </div></div>
 <div class="page-body"><div class="container-xl">
-{{if .Notice}}<div class="alert alert-warning" role="alert">{{.Notice}}</div>{{end}}
+{{if .Notice}}<div class="alert alert-warning" role="alert">{{icon "alert-circle" "me-2"}}{{.Notice}}</div>{{end}}
 <div class="row g-3">
-<div class="col-md-4">
-<div class="card"><div class="card-header"><h3 class="card-title">Conversations</h3></div>
+<div class="col-md-4{{if .Conv}} order-2 order-md-1{{end}}">
+<div class="card"><div class="card-header"><h3 class="card-title">{{icon "message" "icon-sm"}}Conversations</h3></div>
 <div id="conv-list" class="list-group list-group-flush" hx-get="/t/{{.TenantID}}/convs" hx-trigger="every 2s">{{template "convs" .ConvList}}</div>
 </div>
 </div>
-<div class="col-md-8">
+<div class="col-md-8{{if .Conv}} order-1 order-md-2{{end}}">
 {{if .Conv}}
-<div class="card"><div class="card-header"><div>
-<h3 class="card-title">{{.Conv.CustomerName}} <span class="text-secondary">{{.Conv.CustomerExternal}}</span></h3>
-<div class="card-subtitle">State <span class="badge bg-blue">{{.Conv.StateName}}</span> · conversation <code>{{.Conv.ID}}</code></div>
+<div class="card"><div class="card-header"><div class="min-w-0">
+<a href="/t/{{.TenantID}}" class="btn btn-outline-secondary back-link d-md-none mb-2">{{icon "chevron-left" "icon-sm me-1"}}Conversations</a>
+<h3 class="card-title"><span{{if isBangla .Conv.CustomerName}} lang="bn"{{end}}>{{.Conv.CustomerName}}</span> <span class="text-secondary fw-normal">{{.Conv.CustomerExternal}}</span></h3>
+<div class="card-subtitle">State <span class="badge state-badge">{{.Conv.StateName}}</span> · conversation <code class="id-chip" title="{{.Conv.ID}}">{{.Conv.ID}}</code></div>
 </div></div>
 <div class="card-body">
-<div id="chat" hx-ext="sse" sse-connect="/t/{{.TenantID}}/c/{{.Conv.ID}}/events" sse-swap="message">{{template "messages" .Messages}}</div>
+<div id="chat" role="log" aria-live="polite" aria-label="Conversation messages" hx-ext="sse" sse-connect="/t/{{.TenantID}}/c/{{.Conv.ID}}/events" sse-swap="message">{{template "messages" .Messages}}</div>
 </div>
-<div class="card-footer">
+<div class="card-footer chat-composer">
 <form hx-post="/t/{{.TenantID}}/c/{{.Conv.ID}}/send" hx-target="#chat" hx-swap="innerHTML" hx-on::after-request="if(event.detail.successful) this.reset()">
 <div class="input-group">
-<input type="text" name="text" class="form-control" placeholder="Message as the customer…" autocomplete="off" maxlength="2000" required>
-<button type="submit" class="btn btn-primary">Send</button>
+<input type="text" name="text" class="form-control" placeholder="Message as the customer…" aria-label="Message as the customer" autocomplete="off" maxlength="2000" required>
+<button type="submit" class="btn btn-primary">{{icon "send" "icon-sm me-1"}}Send</button>
 </div>
 </form>
 </div>
 </div>
-<div class="card mt-3"><div class="card-header"><h3 class="card-title">Debug pane</h3>
-<div class="ms-auto"><button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{.TenantID}}/c/{{.Conv.ID}}/debug" hx-target="#debug" hx-swap="innerHTML">Load turns</button></div>
+<div class="card mt-3"><div class="card-header"><h3 class="card-title">{{icon "bug" "icon-sm"}}Debug pane</h3>
+<div class="ms-auto"><button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{.TenantID}}/c/{{.Conv.ID}}/debug" hx-target="#debug" hx-swap="innerHTML">{{icon "history" "icon-sm me-1"}}Load turns <span class="htmx-indicator text-shimmer ms-1" aria-hidden="true">loading…</span></button></div>
 </div>
-<div class="card-body" id="debug"><p class="text-secondary">Shows the latest agent turns: config version, system prompt, tool calls, guardrail, latency, tokens — and the order, if one exists.</p></div>
+<div class="card-body" id="debug"><p class="text-secondary mb-0">Shows the latest agent turns: config version, system prompt, tool calls, guardrail, latency, tokens — and the order, if one exists.</p></div>
 </div>
 {{else}}
-<div class="card"><div class="card-body empty"><p class="empty-title">No conversation selected</p>
+<div class="card"><div class="card-body empty"><div class="empty-icon">{{icon "message"}}</div><p class="empty-title">No conversation selected</p>
 <p class="empty-subtitle text-secondary">Pick one on the left, or create a new test customer to start chatting.</p></div></div>
 {{end}}
 </div>
