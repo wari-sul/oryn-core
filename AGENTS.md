@@ -4,7 +4,7 @@
 
 ## What this repo is
 
-**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 in progress (T1–T5 landed; plan v1.6 — ends in a test inbox + admin console)**; live progress is the GitHub project “Orphis v2 · Sprint 1” and the Sprint 1 milestone. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
+**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 shipped (all 14 cards T1–T9, T14–T18 merged; test inbox + admin console live)**; next is Sprint 2 (T19 → T10 → T11 → T12 → T13). Live progress is the GitHub project “Orphis v2 · Sprint 1” and the Sprint 1 (closed) / Sprint 2 milestones. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
 
 > **Predecessors (obsolete — do not use):** `wari-sul/orphis-ai-agent`, `wari-sul/orphis-web`, and `wari-sul/orphis-integration-engine` (planning/scaffold only, Sep 2026) are abandoned, unfinished earlier attempts. This project is a **fresh build** — never extend, import, or copy from the predecessor repos. Reference them only if the human explicitly asks for a historical comparison.
 
@@ -20,7 +20,7 @@
 
 ## How work is dispatched
 
-1. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8 (Sprint 1: T1 → T2 → T3 → T4 → T5 → T6 → T15 → T7 → T8 → T9 → T16 → T17 → T18 → T14; Sprint 2 in §8b). **One task = one PR**, on a branch `t<id>-<slug>`, squash-merged into one commit on `main`. Single writer, sequential (BUILD-PLAN §4.7): the next task starts only after the previous task's PR is merged. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card; the PR body says `Closes #<issue>`).
+1. Sprint 1 is done — all its cards are merged. Tasks execute **in the dispatch order** of `docs/BUILD-PLAN.md` §8b (Sprint 2: T19 → T10 → T11 → T12 → T13). **One task = one PR**, on a branch `t<id>-<slug>`, squash-merged into one commit on `main`. Prerequisite: T19’s CONCEPT messaging-window correction (§8b) lands in an audited PR *before* T19 is dispatched. Single writer, sequential (BUILD-PLAN §4.7): the next task starts only after the previous task’s PR is merged. Progress is tracked in GitHub project “Orphis v2 · Sprint 1” (one issue per card; the PR body says `Closes #<issue>`).
 2. **Do not start tasks out of order** or combine tasks.
 3. Before coding: re-read the task card, §4 ground rules, and §7 frozen interfaces.
 4. Done = the task's acceptance test(s) pass + `make test` green + a PR body per the template in *Audited PR workflow*.
@@ -61,7 +61,7 @@ make sqlc        # regenerate internal/store/db (committed; CI checks drift)
 make test        # all tests — must be green before any commit
 make down        # stop postgres + redis
 make run-gateway # channel gateway (needs DATABASE_URL, HMAC_MOCK_SECRET)
-make run-core    # core (workers + agent runtime + orchestrator) (T6 — before it, the core binary only serves `make migrate`)
+make run-core    # core (workers + agent runtime + orchestrator + console)
 make ack-smoke   # CP1: 300 req/s signed webhooks against a running gateway, no core → artifacts/cp1_ack.json
 make simulate    # 300-customer flash-sale simulation → artifacts/report.json (Sprint 2, T11)
 make burst       # stock-race test (must pass: exactly 20 of 100 commits) (T8)

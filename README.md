@@ -4,7 +4,7 @@ Multi-tenant AI sales & support agent platform for social-commerce merchants —
 
 **What Orphis is:** the merchant's catalog, stock and per-tenant agent configuration (persona, language, payment and delivery rules) live in Postgres; customers message on a chat channel; a gateway signs and enqueues every message; the core (agent runtime + orchestrator + tools) answers from tool results — prices, stock and orders come from the database, never from the model — and commits COD orders through an exactly-once stock transaction. The master spec is [`docs/CONCEPT.md`](docs/CONCEPT.md) (it wins on conflicts); the work plan is [`docs/BUILD-PLAN.md`](docs/BUILD-PLAN.md).
 
-**Status: Sprint 1 vertical spine + test inbox landed** (T1–T9, T15–T18; T14 is this change). Sprint 1 ends in a test inbox a person can use to talk to the agent, with wired inventory and per-tenant agent config, replies from DeepSeek in the demo and from the fake provider in tests. Live progress is the GitHub project “Orphis v2 · Sprint 1”.
+**Status: Sprint 1 vertical spine + test inbox landed** (T1–T9, T14–T18, all merged). Sprint 1 ends in a test inbox a person can use to talk to the agent, with wired inventory and per-tenant agent config, replies from DeepSeek in the demo and from the fake provider in tests. Live progress is the GitHub project “Orphis v2 · Sprint 1”.
 
 ## Start here
 
