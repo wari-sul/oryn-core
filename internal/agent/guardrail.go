@@ -9,7 +9,7 @@ import (
 // GuardrailFallbackText replaces a reply whose numeric stock/price claim has
 // no source (BUILD-PLAN §8 T7): the agent never states a number it cannot
 // back.
-const GuardrailFallbackText = "Sorry — I need to verify that detail. One moment while I check."
+const GuardrailFallbackText = "Sorry, I need to verify that detail. One moment while I check."
 
 // claimRe matches a numeric claim in the final reply: a number adjacent to
 // the taka/stock wording, from either side:
