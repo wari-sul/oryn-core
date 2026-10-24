@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
@@ -75,10 +76,16 @@ func channelMsgID(ev events.Event) (pgtype.Text, error) {
 // An empty reply writes nothing (a message.out payload must carry text): a
 // truncated turn stays recorded on its agent_turns row without a send task.
 // Returns the outbound row's id.
+//
+// Every reply path ends here (the agent runner's text, the scripted flow
+// replies, a handover message, an escalation text, tenant-authored config
+// text), so this is where no em dash is guaranteed to reach the customer:
+// the text is normalised once, before the row and the message.out payload.
 func persistOutbound(ctx context.Context, tx pgx.Tx, ev events.Event, msg events.MessageIn, convID uuid.UUID, reply string, now time.Time) (uuid.UUID, error) {
 	if reply == "" {
 		return uuid.Nil, nil
 	}
+	reply = agent.StripEmDash(reply)
 	mid := uuid.New()
 	if _, err := db.New(tx).InsertMessage(ctx, db.InsertMessageParams{
 		TenantID:         ev.TenantID,

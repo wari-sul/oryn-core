@@ -177,3 +177,38 @@ func (slowReply) Complete(ctx context.Context, msgs []providers.Message, tools [
 	time.Sleep(40 * time.Millisecond)
 	return providers.Response{Text: "hi"}, nil
 }
+
+// TestRunnerStripsEmDash: a provider reply with an em dash leaves the runner
+// without one, in the reply and in the transcript's final assistant message;
+// the guardrail's fallback text is covered too.
+func TestRunnerStripsEmDash(t *testing.T) {
+	res, err := runnerOf(&replyScript{steps: []providers.Response{
+		{Text: "we don't carry jeans \u2014 we sell shirts, 10\u201420 days"},
+	}}).Run(context.Background(), smallConfig(),
+		[]providers.Message{{Role: providers.RoleUser, Content: "jeans ache?"}}, nil, nil, CallContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "we don't carry jeans, we sell shirts, 10-20 days"
+	if res.Reply != want {
+		t.Fatalf("reply = %q, want %q", res.Reply, want)
+	}
+	last := res.Request[len(res.Request)-1]
+	if last.Role != providers.RoleAssistant || last.Content != want {
+		t.Fatalf("transcript tail = %+v, want the normalised assistant reply", last)
+	}
+
+	// Guardrail trip: the fallback text replaces the reply and is clean too.
+	res, err = runnerOf(&replyScript{steps: []providers.Response{
+		{Text: "Flash Sale Panjabi for ৳1,500 \u2014 today only!"},
+	}}).Run(context.Background(), smallConfig(), nil, nil, nil, CallContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Guardrail["tripped"] != true || strings.Contains(res.Reply, "\u2014") {
+		t.Fatalf("tripped reply = %q (%v), want a trip with no em dash", res.Reply, res.Guardrail)
+	}
+	if strings.Contains(res.Request[len(res.Request)-1].Content, "\u2014") {
+		t.Fatalf("transcript still carries an em dash: %q", res.Request[len(res.Request)-1].Content)
+	}
+}

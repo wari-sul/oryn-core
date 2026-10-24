@@ -584,7 +584,7 @@ func TestInboxEscapesCustomerText(t *testing.T) {
 				csrfHeaders(e.base), strings.NewReader(url.Values{"text": {payload}}.Encode()))
 			wantStatus(t, status, http.StatusOK, "POST", "send hostile text", nil)
 			drainInbox(t, e, tenantA)
-			page := pollPage(t, client, e.base+convPath, "Thanks — noted.")
+			page := pollPage(t, client, e.base+convPath, "Thanks, noted.")
 			if !strings.Contains(page, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 				t.Fatalf("hostile text is not escaped on the page: %.500s", page)
 			}

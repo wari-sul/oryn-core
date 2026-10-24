@@ -79,5 +79,13 @@ func (r *Runner) Run(ctx context.Context, cfg agentcfg.Config, history []provide
 		res.Guardrail["replaced_with"] = GuardrailFallbackText
 		res.Reply = fixed
 	}
+
+	// No em dash ever reaches the customer, the stored message or the
+	// transcript: normalise the final reply once, here, before the result
+	// leaves the runner (the guardrail's fallback text included).
+	res.Reply = StripEmDash(res.Reply)
+	if n := len(res.Request); n > 0 && res.Request[n-1].Role == providers.RoleAssistant && len(res.Request[n-1].ToolCalls) == 0 {
+		res.Request[n-1].Content = StripEmDash(res.Request[n-1].Content)
+	}
 	return res, nil
 }
