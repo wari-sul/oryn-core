@@ -126,7 +126,7 @@ func TestPagesConfigRoundTrip(t *testing.T) {
 			`name="knowledge.policies.warranty"`, `name="knowledge.faq[0].q"`,
 			`name="handover.keywords"`, `name="handover.message"`, `name="handover.quiet_minutes"`,
 			`name="guardrails.banned_topics"`, `name="guardrails.unknown_answer"`,
-			"Version history", "applies to NEW conversations",
+			"Version history", "Read-only", "applies to NEW conversations",
 		} {
 			if !strings.Contains(page, want) {
 				t.Fatalf("config page is missing %q", want)
@@ -164,6 +164,13 @@ func TestPagesConfigRoundTrip(t *testing.T) {
 		wantStatus(t, status, http.StatusOK, "GET", "config page after save", nil)
 		if !strings.Contains(page, ">2<") {
 			t.Fatalf("version history does not list version 2: %.500s", page)
+		}
+		// T21: the panel is read-only (no form, no write path) and marks the
+		// active version.
+		panel := page[strings.Index(page, "version-panel"):]
+		panel = panel[:strings.Index(panel, "History is append-only")]
+		if strings.Contains(panel, "<form") || strings.Contains(panel, "hx-post") || !strings.Contains(panel, "Active") {
+			t.Fatalf("version panel must be read-only and mark the active version: %.600s", panel)
 		}
 	})
 }

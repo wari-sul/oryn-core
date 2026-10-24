@@ -3,103 +3,106 @@
 <head><title>{{.TenantName}} inventory — Orphis console</title>{{template "head" .}}</head>
 <body class="d-flex flex-column">
 <div class="page"><div class="page-wrapper">
-{{template "navbar" .}}
+{{template "navbar" (navctx . "inventory")}}
 <div class="page-header d-print-none"><div class="container-xl">
-<div class="row g-2 align-items-center"><div class="col">
-<h2 class="page-title">{{.TenantName}} — inventory</h2>
+<div class="row g-2 align-items-center"><div class="col min-w-0">
+<div class="page-pretitle">Inventory</div>
+<h2 class="page-title">{{icon "package"}}<span class="min-w-0"><span{{if isBangla .TenantName}} lang="bn"{{end}}>{{.TenantName}}</span> — inventory</span></h2>
 <div class="text-secondary">Tenant <code>{{.TenantID}}</code> · products, variants and live stock</div>
 </div></div>
 </div></div>
 <div class="page-body"><div class="container-xl">
 {{$tid := .TenantID}}{{$form := .Form}}
-{{if .Notice}}<div class="alert alert-success" role="alert">{{.Notice}}</div>{{end}}
-{{if $form.Error}}<div class="alert alert-danger" role="alert">{{$form.Error}}</div>{{end}}
-<div class="row g-3">
-<div class="col-md-8">
-<div class="card mb-3"><div class="card-header"><h3 class="card-title">New product</h3></div>
+{{if .Notice}}<div class="alert alert-success" role="alert">{{icon "check" "me-2"}}{{.Notice}}</div>{{end}}
+{{if $form.Error}}<div class="alert alert-danger" role="alert">{{icon "alert-circle" "me-2"}}{{$form.Error}}</div>{{end}}
+<div class="row g-3 mb-3">
+<div class="col-lg-7">
+<div class="card h-100"><div class="card-header"><h3 class="card-title">{{icon "plus" "icon-sm"}}New product</h3></div>
 <div class="card-body"><form id="inv-product-new" hx-post="/t/{{$tid}}/inventory/products" hx-select="#inv-product-new" hx-target="#inv-product-new" hx-swap="outerHTML">
-{{if $form.ProductErr}}<div class="alert alert-danger" role="alert">{{$form.ProductErr}}</div>{{end}}
-<div class="mb-2"><label class="form-label">Title</label>
-<input type="text" name="title" class="form-control" value="{{index $form.Values "title"}}" required></div>
-<div class="mb-2"><label class="form-label">Description</label>
-<input type="text" name="description" class="form-control" value="{{index $form.Values "description"}}"></div>
-<div class="mb-2"><label class="form-label">Specs (JSON object)</label>
-<input type="text" name="specs" class="form-control" placeholder='{"fabric":"cotton"}' value="{{index $form.Values "specs"}}"></div>
-<button type="submit" class="btn btn-primary">Create product</button>
+{{if $form.ProductErr}}<div class="alert alert-danger" role="alert">{{icon "alert-circle" "me-2"}}{{$form.ProductErr}}</div>{{end}}
+<div class="row g-2 mb-2">
+<div class="col-md-6"><label class="form-label" for="np-title">Title</label>
+<input type="text" id="np-title" name="title" class="form-control" value="{{index $form.Values "title"}}" required></div>
+<div class="col-md-6"><label class="form-label" for="np-description">Description</label>
+<input type="text" id="np-description" name="description" class="form-control" value="{{index $form.Values "description"}}"></div>
+</div>
+<div class="mb-3"><label class="form-label" for="np-specs">Specs (JSON object)</label>
+<input type="text" id="np-specs" name="specs" class="form-control" placeholder='{"fabric":"cotton"}' value="{{index $form.Values "specs"}}"></div>
+<button type="submit" class="btn btn-primary">{{icon "plus" "icon-sm me-1"}}Create product</button>
 </form></div></div>
+</div>
+<div class="col-lg-5">
+<div class="card h-100" id="inv-import"><div class="card-header"><h3 class="card-title">{{icon "upload" "icon-sm"}}CSV import</h3></div>
+<div class="card-body"><form hx-post="/t/{{$tid}}/inventory/import" hx-select="#inv-import" hx-target="#inv-import" hx-swap="outerHTML" hx-encoding="multipart/form-data">
+<div class="mb-2"><label class="form-label" for="imp-file">Spreadsheet (.csv)</label>
+<input type="file" id="imp-file" name="file" class="form-control" accept=".csv" required></div>
+<div class="mb-3"><label class="form-check">
+<input type="checkbox" name="confirm_new_receipt" value="true" class="form-check-input" {{if $form.ConfirmChecked}}checked{{end}}>
+<span class="form-check-label">Confirm as new receipt (re-apply an already-applied file)</span>
+</label></div>
+<button type="submit" class="btn btn-primary">{{icon "upload" "icon-sm me-1"}}Upload</button>
+</form>
+{{if $form.ImportNotice}}<div class="alert alert-success mt-3" role="alert">{{icon "check" "me-2"}}{{$form.ImportNotice}}</div>{{end}}
+{{if $form.AlreadyApplied}}<div class="alert alert-warning mt-3" role="alert">{{icon "alert-circle" "me-2"}}{{$form.AlreadyApplied}}</div>{{end}}
+{{if $form.ImportErrors}}<div class="table-responsive mt-3"><table class="table table-sm table-dense">
+<thead><tr><th>Row</th><th>Column</th><th>Message</th></tr></thead>
+<tbody>{{range $form.ImportErrors}}<tr><td><code>{{.Row}}</code></td><td><code>{{.Column}}</code></td><td>{{.Message}}</td></tr>{{end}}</tbody>
+</table></div>
+<p class="text-secondary">Nothing was written.</p>{{end}}
+<p class="text-secondary small mt-3 mb-0">Columns: product_title, description, sku, attrs, price, sale_price, opening_stock, receive, specs. A file with any bad row writes nothing.</p>
+</div></div>
+</div>
+</div>
 {{range .Products}}{{$pid := .ID}}<div class="card mb-3" id="product-{{$pid}}">
-<div class="card-header"><div>
-<h3 class="card-title">{{.Title}}</h3>
-<div class="card-subtitle">{{.Description}} {{if .Specs}}<code>{{.Specs}}</code>{{end}}</div>
+<div class="card-header"><div class="min-w-0">
+<h3 class="card-title"><span{{if isBangla .Title}} lang="bn"{{end}}>{{.Title}}</span></h3>
+<div class="card-subtitle"><span{{if isBangla .Description}} lang="bn"{{end}}>{{.Description}}</span> {{if .Specs}}<code>{{.Specs}}</code>{{end}}</div>
 </div><div class="ms-auto">
-<button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{$tid}}/inventory/products/{{$pid}}/edit" hx-target="#product-body-{{$pid}}" hx-swap="innerHTML">Edit</button>
+<button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{$tid}}/inventory/products/{{$pid}}/edit" hx-target="#product-body-{{$pid}}" hx-swap="innerHTML">{{icon "pencil" "icon-sm me-1"}}Edit</button>
 </div></div>
 <div id="product-body-{{$pid}}">
-{{if $form.UpdateErr}}<div class="card-body"><div class="alert alert-danger" role="alert">{{$form.UpdateErr}}</div></div>{{end}}
-<div class="table-responsive"><table class="table table-sm card-table">
-<thead><tr><th>SKU</th><th>Attrs</th><th>Price</th><th>Sale</th><th>Window</th><th>Qty</th><th>Adjust</th><th></th></tr></thead>
+{{if $form.UpdateErr}}<div class="card-body"><div class="alert alert-danger" role="alert">{{icon "alert-circle" "me-2"}}{{$form.UpdateErr}}</div></div>{{end}}
+<div class="table-responsive"><table class="table table-sm table-dense table-vcenter card-table">
+<thead><tr><th>{{icon "tag" "icon-sm me-1"}}SKU</th><th>Attrs</th><th>{{icon "currency-taka" "icon-sm"}}Price</th><th>Sale</th><th>Window</th><th>Qty</th><th>Adjust</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{range .Variants}}<tr id="variant-{{.ID}}">
 <td><code>{{.SKU}}</code></td><td><code>{{.Attrs}}</code></td>
 <td>{{.Price}}</td><td>{{.SalePrice}}</td><td>{{.Window}}</td><td><strong>{{.Qty}}</strong></td>
 <td><div id="inv-stock-{{.ID}}">
-<form hx-post="/t/{{$tid}}/inventory/variants/{{.ID}}/stock" hx-select="#product-{{$pid}}" hx-target="#product-{{$pid}}" hx-swap="outerHTML" class="d-flex gap-1">
-<input type="number" name="delta" class="form-control form-control-sm" style="width:5rem" placeholder="±n" required>
-<select name="kind" class="form-select form-select-sm" required>
+<form hx-post="/t/{{$tid}}/inventory/variants/{{.ID}}/stock" hx-select="#product-{{$pid}}" hx-target="#product-{{$pid}}" hx-swap="outerHTML" class="d-flex gap-1 stock-form">
+<input type="number" name="delta" class="form-control form-control-sm" aria-label="Quantity change for {{.SKU}}" placeholder="±n" required>
+<select name="kind" class="form-select form-select-sm" aria-label="Movement kind for {{.SKU}}" required>
 <option value="">kind…</option>
 <option value="receive">receive</option>
 <option value="adjust">adjust</option>
 <option value="return">return</option>
 </select>
 <input type="hidden" name="idempotency_key" value="{{.StockKey}}">
-<button type="submit" class="btn btn-sm btn-primary">Move</button>
+<button type="submit" class="btn btn-sm btn-primary">{{icon "refresh" "icon-sm me-1"}}Move</button>
 </form>
 {{with index $form.StockErrors .ID}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div></td>
-<td><button class="btn btn-sm btn-outline-secondary" hx-get="/t/{{$tid}}/inventory/variants/{{.ID}}/edit" hx-target="#variant-{{.ID}}" hx-swap="outerHTML">Edit</button></td>
-</tr>{{else}}<tr><td colspan="8" class="text-secondary">No variants yet — add one below (its stock starts at 0).</td></tr>{{end}}
+<td><button class="btn btn-sm btn-ghost-secondary btn-icon" aria-label="Edit variant {{.SKU}}" title="Edit variant" hx-get="/t/{{$tid}}/inventory/variants/{{.ID}}/edit" hx-target="#variant-{{.ID}}" hx-swap="outerHTML">{{icon "pencil" "icon-sm"}}</button></td>
+</tr>{{else}}<tr><td colspan="8"><div class="empty py-3"><div class="empty-icon">{{icon "package"}}</div><p class="empty-title">No variants yet</p><p class="empty-subtitle text-secondary">Add one below (its stock starts at 0).</p></div></td></tr>{{end}}
 </tbody>
 </table></div>
-<div class="card-body"><form id="inv-variant-new-{{$pid}}" hx-post="/t/{{$tid}}/inventory/products/{{$pid}}/variants" hx-select="#inv-variant-new-{{$pid}}" hx-target="#inv-variant-new-{{$pid}}" hx-swap="outerHTML">
-<h4>New variant</h4>
-{{if eq $form.VariantProduct $pid}}{{if $form.VariantErr}}<div class="alert alert-danger" role="alert">{{$form.VariantErr}}</div>{{end}}{{end}}
+<div class="card-body border-top"><form id="inv-variant-new-{{$pid}}" hx-post="/t/{{$tid}}/inventory/products/{{$pid}}/variants" hx-select="#inv-variant-new-{{$pid}}" hx-target="#inv-variant-new-{{$pid}}" hx-swap="outerHTML">
+<h4 class="mb-2">New variant</h4>
+{{if eq $form.VariantProduct $pid}}{{if $form.VariantErr}}<div class="alert alert-danger" role="alert">{{icon "alert-circle" "me-2"}}{{$form.VariantErr}}</div>{{end}}{{end}}
 <div class="row g-2">
-<div class="col-md-3"><label class="form-label">SKU</label>
-<input type="text" name="sku" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "sku"}}"{{end}} required></div>
-<div class="col-md-3"><label class="form-label">Attrs (JSON)</label>
-<input type="text" name="attrs" class="form-control" placeholder='{"size":"M"}' {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "attrs"}}"{{end}}></div>
-<div class="col-md-3"><label class="form-label">Price</label>
-<input type="text" name="price" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "price"}}"{{end}} required></div>
-<div class="col-md-3"><label class="form-label">Sale price</label>
-<input type="text" name="sale_price" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "sale_price"}}"{{end}}></div>
+<div class="col-sm-6 col-lg-3"><label class="form-label" for="nv-{{$pid}}-sku">SKU</label>
+<input type="text" id="nv-{{$pid}}-sku" name="sku" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "sku"}}"{{end}} required></div>
+<div class="col-sm-6 col-lg-3"><label class="form-label" for="nv-{{$pid}}-attrs">Attrs (JSON)</label>
+<input type="text" id="nv-{{$pid}}-attrs" name="attrs" class="form-control" placeholder='{"size":"M"}' {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "attrs"}}"{{end}}></div>
+<div class="col-sm-6 col-lg-3"><label class="form-label" for="nv-{{$pid}}-price">Price</label>
+<input type="text" id="nv-{{$pid}}-price" name="price" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "price"}}"{{end}} required></div>
+<div class="col-sm-6 col-lg-3"><label class="form-label" for="nv-{{$pid}}-sale">Sale price</label>
+<input type="text" id="nv-{{$pid}}-sale" name="sale_price" class="form-control" {{if eq $form.VariantProduct $pid}}value="{{index $form.Values "sale_price"}}"{{end}}></div>
 </div>
-<div class="mt-2"><button type="submit" class="btn btn-primary btn-sm">Create variant</button>
+<div class="mt-2"><button type="submit" class="btn btn-primary btn-sm">{{icon "plus" "icon-sm me-1"}}Create variant</button>
 <span class="text-secondary ms-2">A new variant gets its stock row at qty 0.</span></div>
 </form></div>
 </div>
-</div>{{else}}<div class="card"><div class="card-body text-secondary">No products yet — create the first one above.</div></div>{{end}}
-</div>
-<div class="col-md-4">
-<div class="card" id="inv-import"><div class="card-header"><h3 class="card-title">CSV import</h3></div>
-<div class="card-body"><form hx-post="/t/{{$tid}}/inventory/import" hx-select="#inv-import" hx-target="#inv-import" hx-swap="outerHTML" hx-encoding="multipart/form-data">
-<div class="mb-2"><label class="form-label">Spreadsheet (.csv)</label>
-<input type="file" name="file" class="form-control" accept=".csv" required></div>
-<div class="mb-2"><label class="form-check">
-<input type="checkbox" name="confirm_new_receipt" value="true" class="form-check-input" {{if $form.ConfirmChecked}}checked{{end}}>
-<span class="form-check-label">Confirm as new receipt (re-apply an already-applied file)</span>
-</label></div>
-<button type="submit" class="btn btn-primary">Upload</button>
-</form>
-{{if $form.ImportNotice}}<div class="alert alert-success mt-2" role="alert">{{$form.ImportNotice}}</div>{{end}}
-{{if $form.AlreadyApplied}}<div class="alert alert-warning mt-2" role="alert">{{$form.AlreadyApplied}}</div>{{end}}
-{{if $form.ImportErrors}}<div class="table-responsive mt-2"><table class="table table-sm">
-<thead><tr><th>Row</th><th>Column</th><th>Message</th></tr></thead>
-<tbody>{{range $form.ImportErrors}}<tr><td><code>{{.Row}}</code></td><td><code>{{.Column}}</code></td><td>{{.Message}}</td></tr>{{end}}</tbody>
-</table></div>
-<p class="text-secondary">Nothing was written.</p>{{end}}
-<p class="text-secondary mt-2">Columns: product_title, description, sku, attrs, price, sale_price, opening_stock, receive, specs. A file with any bad row writes nothing.</p>
-</div></div>
-</div>
-</div>
+</div>{{else}}<div class="card"><div class="card-body empty"><div class="empty-icon">{{icon "package"}}</div><p class="empty-title">No products yet</p><p class="empty-subtitle text-secondary">Create the first one above, or import a CSV.</p></div></div>{{end}}
 </div></div>
 </div></div>
 </body>
@@ -109,25 +112,25 @@
 {{define "inv-product-edit"}}<div id="product-body-{{.Product.ID}}">
 <form hx-post="/t/{{.TenantID}}/inventory/products/{{.Product.ID}}" hx-select="#product-{{.Product.ID}}" hx-target="#product-{{.Product.ID}}" hx-swap="outerHTML">
 <div class="card-body">
-<div class="mb-2"><label class="form-label">Title</label>
-<input type="text" name="title" class="form-control" value="{{.Product.Title}}" placeholder="(blank keeps the stored value)"></div>
-<div class="mb-2"><label class="form-label">Description</label>
-<input type="text" name="description" class="form-control" value="{{.Product.Description}}"></div>
-<div class="mb-2"><label class="form-label">Specs (JSON object, blank keeps)</label>
-<input type="text" name="specs" class="form-control" value="{{.Product.Specs}}"></div>
-<button type="submit" class="btn btn-primary btn-sm">Save</button>
+<div class="mb-2"><label class="form-label" for="ep-{{.Product.ID}}-title">Title</label>
+<input type="text" id="ep-{{.Product.ID}}-title" name="title" class="form-control" value="{{.Product.Title}}" placeholder="(blank keeps the stored value)"></div>
+<div class="mb-2"><label class="form-label" for="ep-{{.Product.ID}}-description">Description</label>
+<input type="text" id="ep-{{.Product.ID}}-description" name="description" class="form-control" value="{{.Product.Description}}"></div>
+<div class="mb-3"><label class="form-label" for="ep-{{.Product.ID}}-specs">Specs (JSON object, blank keeps)</label>
+<input type="text" id="ep-{{.Product.ID}}-specs" name="specs" class="form-control" value="{{.Product.Specs}}"></div>
+<button type="submit" class="btn btn-primary btn-sm">{{icon "check" "icon-sm me-1"}}Save</button>
 <a href="/t/{{.TenantID}}/inventory" class="btn btn-sm btn-link">Cancel</a>
 </div></form></div>{{end}}
 
 {{define "inv-variant-edit"}}<tr id="variant-{{.Variant.ID}}"><td colspan="8">
-<form hx-post="/t/{{.TenantID}}/inventory/variants/{{.Variant.ID}}" hx-select="#product-{{.ProductID}}" hx-target="#product-{{.ProductID}}" hx-swap="outerHTML" class="d-flex gap-2 align-items-end">
+<form hx-post="/t/{{.TenantID}}/inventory/variants/{{.Variant.ID}}" hx-select="#product-{{.ProductID}}" hx-target="#product-{{.ProductID}}" hx-swap="outerHTML" class="d-flex flex-wrap gap-2 align-items-end">
 <div><span class="form-label">SKU (immutable)</span><div><code>{{.Variant.SKU}}</code></div></div>
-<div><label class="form-label">Attrs</label>
-<input type="text" name="attrs" class="form-control form-control-sm" value="{{.Variant.Attrs}}"></div>
-<div><label class="form-label">Price</label>
-<input type="text" name="price" class="form-control form-control-sm" value="{{.Variant.Price}}"></div>
-<div><label class="form-label">Sale price (blank clears)</label>
-<input type="text" name="sale_price" class="form-control form-control-sm" value="{{.Variant.SalePrice}}"></div>
-<button type="submit" class="btn btn-sm btn-primary">Save</button>
+<div><label class="form-label" for="ev-{{.Variant.ID}}-attrs">Attrs</label>
+<input type="text" id="ev-{{.Variant.ID}}-attrs" name="attrs" class="form-control form-control-sm" value="{{.Variant.Attrs}}"></div>
+<div><label class="form-label" for="ev-{{.Variant.ID}}-price">Price</label>
+<input type="text" id="ev-{{.Variant.ID}}-price" name="price" class="form-control form-control-sm" value="{{.Variant.Price}}"></div>
+<div><label class="form-label" for="ev-{{.Variant.ID}}-sale">Sale price (blank clears)</label>
+<input type="text" id="ev-{{.Variant.ID}}-sale" name="sale_price" class="form-control form-control-sm" value="{{.Variant.SalePrice}}"></div>
+<button type="submit" class="btn btn-sm btn-primary">{{icon "check" "icon-sm me-1"}}Save</button>
 <a href="/t/{{.TenantID}}/inventory" class="btn btn-sm btn-link">Cancel</a>
 </form></td></tr>{{end}}

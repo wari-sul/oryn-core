@@ -2,15 +2,18 @@
 <html lang="en">
 <head><title>Log in — Orphis console</title>{{template "head" .}}</head>
 <body class="d-flex flex-column">
-<div class="page page-center"><div class="container container-tight py-4">
-<div class="text-center mb-4"><h1>Orphis console</h1><p class="text-secondary">Test inbox &amp; admin</p></div>
+<div class="login-theme d-print-none">{{template "theme-toggle"}}</div>
+<div class="page page-center"><div class="container container-tight py-4 login-card">
+<div class="text-center mb-4">
+<span class="brand-mark mb-3">{{icon "message"}}</span>
+<h1 class="h2 mb-1">Orphis console</h1><p class="text-secondary mb-0">Test inbox &amp; admin</p></div>
 <div class="card card-md"><div class="card-body">
-<h2 class="h2 text-center mb-4">Log in with the admin token</h2>
-{{if .Error}}<div class="alert alert-danger" role="alert">{{.Error}}</div>{{end}}
+<h2 class="h3 text-center mb-4">Log in with the admin token</h2>
+{{if .Error}}<div class="alert alert-danger" role="alert">{{icon "alert-circle" "me-2"}}{{.Error}}</div>{{end}}
 <form action="/login" method="post" autocomplete="off">
-<div class="mb-3"><label class="form-label">Admin token</label>
-<input type="password" name="token" class="form-control" placeholder="ADMIN_TOKEN" autofocus></div>
-<div class="form-footer"><button type="submit" class="btn btn-primary w-100">Log in</button></div>
+<div class="mb-3"><label class="form-label" for="login-token">Admin token</label>
+<input type="password" id="login-token" name="token" class="form-control" placeholder="ADMIN_TOKEN" autofocus></div>
+<div class="form-footer"><button type="submit" class="btn btn-primary w-100">{{icon "login" "icon-sm me-1"}}Log in</button></div>
 </form>
 </div></div>
 <p class="text-center text-secondary mt-3">The session lasts 12 hours. A core restart logs everyone out.</p>
