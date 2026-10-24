@@ -2,7 +2,7 @@
 
 **Multi-tenant AI sales & support agent platform for social-commerce merchants**
 
-> Draft v0.8 — **Messenger messaging window corrected (§12): 24 h, not 7 days; the 7-day window is human-agent only** (AUDIT §15). v0.7: layered platform/tenant config hierarchy (**§4.14**) + Platform Intelligence Layer (**§4.15**, §10, §14). v0.6: **A3-1 Option A applied**: order created and stock committed at checkout completion, payment verified against the existing order (§4.2, §5 Flow A step 7, §8.2). v0.5: SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13); v0.4: frontend-deployment clarification + gateway/IE alias (§10). Full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
+> Draft v0.9 — **Flow B rewritten: order help is gated on a customer-supplied order number or phone, channel identity is only a hint** (BUILD-PLAN v1.7 T20). v0.8 — **Messenger messaging window corrected (§12): 24 h, not 7 days; the 7-day window is human-agent only** (AUDIT §15). v0.7: layered platform/tenant config hierarchy (**§4.14**) + Platform Intelligence Layer (**§4.15**, §10, §14). v0.6: **A3-1 Option A applied**: order created and stock committed at checkout completion, payment verified against the existing order (§4.2, §5 Flow A step 7, §8.2). v0.5: SMS fallback for out-of-window confirmations (§4.8) + burst no-hold rule in the oversell risk row (§13); v0.4: frontend-deployment clarification + gateway/IE alias (§10). Full audit trail in `AUDIT.md` (§10–§14), Oct 2026.
 > **Locked decisions:** pilot market **Bangladesh** · **ICP: medium-to-large f-commerce shops** · **core wedge: flash-sale burst capacity** (100+ concurrent DMs vs a handful of staff; 24/7; first-come-first-served) · channels **Messenger → WhatsApp → others** · backend **Go** · own inventory system + CSV/Excel import from day one · catalog doubles as product **knowledge base** (custom specs/FAQ) · returns/refunds by support agent from day one · **courier & payment operations manual from day one** (staff-confirmed loop; API integrations a later release, premium tiers only) · **v1 staff confirm/approve via one-tap notification actions** (Telegram inline buttons / email signed links) · escalation: v1 staff notifications → v1.5 staff inbox → v1.6 unified inbox · ASR in v1.3 · **bargaining: tenant-configurable** (on/off, ranges, floor-refusal) · **onboard tenants only after prod deploy + 2 package tiers ship** (platform-side onboarding, platform admin dashboard) · pricing/packages owned by management.
 > Primary model candidate: DeepSeek V4.1 Flash (`deepseek-flash`) — pending validation.
 
@@ -205,12 +205,12 @@ PIL reads `agent_turns` and conversation data produced by the runtime from T7/T9
 
 **Config points (tenant-adjustable):** default payment method, whether delivery charge is prepaid, required fields, tone/language, alternatives behavior.
 
-### Flow B — Order status inquiry
+### Flow B — Order status inquiry / order help
 
-1. Customer: "how long for delivery / where is my order?" (possibly days later, possibly from a different thread).
-2. Agent identifies customer by channel identity → reads tenant-scoped order history → most recent order → status + tracking if available.
-3. If ambiguous or none found: asks for order ID (validated format), or escalates to human.
-4. Relays: "shipped on <date>, courier tracking: <id>". If status stale > N days → optionally pings Delivery team.
+1. Customer: "how long for delivery / where is my order / I need help with my order" (possibly days later, possibly in a new thread).
+2. Treat the asker as an existing customer — they must be in our system — but **do not trust the channel identity as proof**. On Messenger the sender id (PSID) is page-scoped, says nothing about who the person is, and may not match across threads, accounts or channels; whether it returns reliably is observed in T19 phase B, not assumed. A sender-id match may at most narrow candidates; it never releases order details by itself.
+3. Agent asks for something only the customer would have: the **order number** (validated format) or the **phone number** the order was placed with (normalised to the BD format). Lookup is tenant-scoped (`order_lookup`, T20); "no match" looks the same whether the order does not exist, belongs to another phone or to another tenant (no enumeration); repeated misses escalate to a human.
+4. After a match the flow continues from the order: status, courier tracking if available ("shipped on <date>, courier tracking: <id>"). The reply carries no address and no full phone number. If status is stale > N days → optionally pings the Delivery team. Returns/refund help (Flow D) starts from the same verified order.
 
 ### Flow C — Human escalation (implicit in A/B)
 Complaint, refund demand, abuse, unusual request → handoff with full context transcript to a Sales/Support staff member.
