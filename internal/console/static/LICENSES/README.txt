@@ -6,7 +6,7 @@ tabler.min.css, tabler.min.js, tabler-theme.min.js
     (dist/css/tabler.min.css, dist/js/tabler.min.js, dist/js/tabler-theme.min.js)
     MIT — MIT-tabler.txt
 
-icons/*.svg (24 files)
+icons/*.svg (25 files)
     Tabler Icons 3.49.0, outline set — https://www.npmjs.com/package/@tabler/icons/v/3.49.0
     (icons/outline/<name>.svg, unmodified)
     MIT — MIT-tabler-icons.txt

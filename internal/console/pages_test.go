@@ -127,6 +127,11 @@ func TestPagesConfigRoundTrip(t *testing.T) {
 			`name="handover.keywords"`, `name="handover.message"`, `name="handover.quiet_minutes"`,
 			`name="guardrails.banned_topics"`, `name="guardrails.unknown_answer"`,
 			"Version history", "Read-only", "applies to NEW conversations",
+			// T21 r1: long-text fields are textareas (same names, so the form contract is unchanged).
+			`<textarea id="cfg-agent.greeting" name="agent.greeting"`,
+			`<textarea id="cfg-business.service_area" name="business.service_area"`,
+			`<textarea id="cfg-business.delivery_time" name="business.delivery_time"`,
+			`<textarea id="cfg-commerce.payment_methods[0].instructions" name="commerce.payment_methods[0].instructions"`,
 		} {
 			if !strings.Contains(page, want) {
 				t.Fatalf("config page is missing %q", want)

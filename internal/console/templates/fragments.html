@@ -37,8 +37,8 @@
 <div><strong>Tool calls</strong>
 {{range .ToolCalls}}<div class="border rounded p-2 mt-1">
 <div><code>{{.Name}}</code> <span class="text-secondary">{{.Ms}} ms</span></div>
-<div><small class="text-secondary">args</small> <pre class="debug-io mb-1">{{.Args}}</pre></div>
-<div><small class="text-secondary">result</small> <pre class="debug-io mb-0">{{.Result}}</pre></div>
+<div><small class="text-secondary">args</small> <pre class="debug-io mb-1">{{prettyJSON .Args}}</pre></div>
+<div><small class="text-secondary">result</small> <pre class="debug-io mb-0">{{prettyJSON .Result}}</pre></div>
 </div>{{else}}<p class="text-secondary mb-0">No tool calls this turn.</p>{{end}}
 </div>
 </div></div>{{else}}<p class="text-secondary mb-0">No agent turns recorded for this conversation yet.</p>{{end}}{{end}}

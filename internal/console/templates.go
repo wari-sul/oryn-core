@@ -20,7 +20,9 @@
 package console
 
 import (
+	"bytes"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -59,11 +61,12 @@ func parseTemplates() (*template.Template, error) {
 			}
 			return t.Local().Format(time.RFC3339)
 		},
-		"lower":    strings.ToLower,
-		"icon":     iconSVG,
-		"isBangla": hasBengali,
-		"navctx":   navContext,
-		"initial":  initialRune,
+		"lower":      strings.ToLower,
+		"icon":       iconSVG,
+		"isBangla":   hasBengali,
+		"navctx":     navContext,
+		"initial":    initialRune,
+		"prettyJSON": prettyJSON,
 	}).ParseFS(tmplFS, "templates/*.html")
 }
 
@@ -153,6 +156,41 @@ func hasBengali(s string) bool {
 		}
 	}
 	return false
+}
+
+// prettyJSON renders a stored tool argument/result for the debug pane: valid
+// JSON is indented (key order and numbers untouched), and a JSON *string* that
+// itself holds a JSON object or array (the result column stores some tool
+// results double-encoded: "{\"found\":false}") is unwrapped first. Anything
+// that is not JSON comes back unchanged. The result is plain text — templates
+// still HTML-escape it.
+func prettyJSON(raw string) string {
+	cur := strings.TrimSpace(raw)
+	for range 3 { // at most three layers of string wrapping
+		if cur == "" || !json.Valid([]byte(cur)) {
+			return raw
+		}
+		if cur[0] == '{' || cur[0] == '[' {
+			var buf bytes.Buffer
+			if err := json.Indent(&buf, []byte(cur), "", "  "); err != nil {
+				return raw
+			}
+			return buf.String()
+		}
+		if cur[0] != '"' {
+			return raw
+		}
+		var inner string
+		if err := json.Unmarshal([]byte(cur), &inner); err != nil {
+			return raw
+		}
+		inner = strings.TrimSpace(inner)
+		if inner == "" || (inner[0] != '{' && inner[0] != '[' && inner[0] != '"') {
+			return raw // a plain string value: leave it as stored
+		}
+		cur = inner
+	}
+	return raw
 }
 
 // initialRune is the first letter of s, upper-cased, for avatar chips ("?" if

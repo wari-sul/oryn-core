@@ -8,7 +8,7 @@
 <div class="row g-2 align-items-center"><div class="col min-w-0">
 <div class="page-pretitle">Agent config</div>
 <h2 class="page-title">{{icon "robot"}}<span class="min-w-0"><span{{if isBangla .TenantName}} lang="bn"{{end}}>{{.TenantName}}</span> — agent config</span></h2>
-<div class="text-secondary">Tenant <code>{{.TenantID}}</code> · version <code>{{.Form.ActiveVersion}}</code></div>
+<div class="text-secondary">Workspace <code class="id-chip" title="{{.TenantID}}">{{.TenantID}}</code> · version <code>{{.Form.ActiveVersion}}</code></div>
 </div></div>
 </div></div>
 <div class="page-body"><div class="container-xl">
@@ -27,7 +27,7 @@
 <input type="text" id="cfg-agent.name" name="agent.name" class="form-control" value="{{index $f.V "agent.name"}}">
 {{with $f.Err "agent.name"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 <div class="mb-2"><label class="form-label" for="cfg-agent.disclosure">Disclosure (required — the agent never presents as human)</label>
-<input type="text" id="cfg-agent.disclosure" name="agent.disclosure" class="form-control" value="{{index $f.V "agent.disclosure"}}">
+<textarea id="cfg-agent.disclosure" name="agent.disclosure" class="form-control" rows="2">{{index $f.V "agent.disclosure"}}</textarea>
 {{with $f.Err "agent.disclosure"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 <div class="row g-2">
 <div class="col-md-4 mb-2"><label class="form-label" for="cfg-agent.tone">Tone</label>
@@ -47,7 +47,7 @@
 {{with $f.Err "agent.language"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 </div>
 <div class="mb-2"><label class="form-label" for="cfg-agent.greeting">Greeting</label>
-<input type="text" id="cfg-agent.greeting" name="agent.greeting" class="form-control" value="{{index $f.V "agent.greeting"}}">
+<textarea id="cfg-agent.greeting" name="agent.greeting" class="form-control" rows="3">{{index $f.V "agent.greeting"}}</textarea>
 {{with $f.Err "agent.greeting"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 <div class="mb-3"><label class="form-label" for="cfg-agent.max_reply_chars">Max reply chars (100–2000)</label>
 <input type="text" id="cfg-agent.max_reply_chars" name="agent.max_reply_chars" class="form-control" value="{{index $f.V "agent.max_reply_chars"}}">
@@ -59,39 +59,38 @@
 <div class="mb-2"><label class="form-label" for="cfg-business.about">About</label>
 <textarea id="cfg-business.about" name="business.about" class="form-control">{{index $f.V "business.about"}}</textarea>
 {{with $f.Err "business.about"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="row g-2">
-<div class="col-md-4 mb-2"><label class="form-label" for="cfg-business.hours">Hours</label>
+<div>
+<div class="mb-2"><label class="form-label" for="cfg-business.hours">Hours</label>
 <input type="text" id="cfg-business.hours" name="business.hours" class="form-control" value="{{index $f.V "business.hours"}}">
 {{with $f.Err "business.hours"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-4 mb-2"><label class="form-label" for="cfg-business.service_area">Service area</label>
-<input type="text" id="cfg-business.service_area" name="business.service_area" class="form-control" value="{{index $f.V "business.service_area"}}">
+<div class="mb-2"><label class="form-label" for="cfg-business.service_area">Service area</label>
+<textarea id="cfg-business.service_area" name="business.service_area" class="form-control" rows="2">{{index $f.V "business.service_area"}}</textarea>
 {{with $f.Err "business.service_area"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-4 mb-2"><label class="form-label" for="cfg-business.delivery_time">Delivery time</label>
-<input type="text" id="cfg-business.delivery_time" name="business.delivery_time" class="form-control" value="{{index $f.V "business.delivery_time"}}">
+<div class="mb-2"><label class="form-label" for="cfg-business.delivery_time">Delivery time</label>
+<textarea id="cfg-business.delivery_time" name="business.delivery_time" class="form-control" rows="2">{{index $f.V "business.delivery_time"}}</textarea>
 {{with $f.Err "business.delivery_time"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 </div>
 <h3 class="section-title">{{icon "currency-taka"}}Commerce</h3>
 {{with $f.Err "commerce.payment_methods"}}<div class="text-danger mb-2"><small>{{.}}</small></div>{{end}}
 <div id="pm-rows">
-{{range $i, $pm := $f.PaymentMethods}}<div data-row class="row g-2 mb-2">
-<div class="col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].method">Method</label>
+{{range $i, $pm := $f.PaymentMethods}}<div data-row class="config-row"><div class="row g-2">
+<div class="col-6 col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].method">Method</label>
 <select id="cfg-commerce.payment_methods[{{$i}}].method" name="commerce.payment_methods[{{$i}}].method" class="form-select">
 <option value="">…</option>
 {{range $o := slice "cod" "bkash" "nagad" "bank"}}<option value="{{$o}}" {{if eq (index $pm "method") $o}}selected{{end}}>{{$o}}</option>{{end}}
 </select>
 {{with $f.Err (printf "commerce.payment_methods[%d].method" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].prepay">Prepay</label>
+<div class="col-6 col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].prepay">Prepay</label>
 <select id="cfg-commerce.payment_methods[{{$i}}].prepay" name="commerce.payment_methods[{{$i}}].prepay" class="form-select">
 <option value="">…</option>
 {{range $o := slice "none" "delivery_charge" "full"}}<option value="{{$o}}" {{if eq (index $pm "prepay") $o}}selected{{end}}>{{$o}}</option>{{end}}
 </select>
 {{with $f.Err (printf "commerce.payment_methods[%d].prepay" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-4"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].instructions">Instructions</label>
-<input type="text" id="cfg-commerce.payment_methods[{{$i}}].instructions" name="commerce.payment_methods[{{$i}}].instructions" class="form-control" value="{{index $pm "instructions"}}">
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-commerce.payment_methods[{{$i}}].instructions">Instructions</label>
+<textarea id="cfg-commerce.payment_methods[{{$i}}].instructions" name="commerce.payment_methods[{{$i}}].instructions" class="form-control" rows="3">{{index $pm "instructions"}}</textarea>
 {{with $f.Err (printf "commerce.payment_methods[%d].instructions" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-2"><span class="form-label d-block" aria-hidden="true">&nbsp;</span><div>
-{{template "remove-btn"}}
-</div></div>
+</div>
+<div class="config-row-action">{{template "remove-btn"}}</div>
 </div>{{end}}
 </div>
 <div class="mb-3"><button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/pm-row?index={{len $f.PaymentMethods}}" hx-target="#pm-rows" hx-swap="beforeend">{{icon "plus" "icon-sm me-1"}}Add payment method</button></div>
@@ -120,16 +119,15 @@
 {{with $f.Err "knowledge.policies.warranty"}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
 {{with $f.Err "knowledge.faq"}}<div class="text-danger mb-2"><small>{{.}}</small></div>{{end}}
 <div id="faq-rows">
-{{range $i, $item := $f.FAQs}}<div data-row class="row g-2 mb-2">
-<div class="col-md-5"><label class="form-label" for="cfg-knowledge.faq[{{$i}}].q">Question</label>
-<input type="text" id="cfg-knowledge.faq[{{$i}}].q" name="knowledge.faq[{{$i}}].q" class="form-control" value="{{index $item "q"}}">
+{{range $i, $item := $f.FAQs}}<div data-row class="config-row"><div class="row g-2">
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-knowledge.faq[{{$i}}].q">Question</label>
+<textarea id="cfg-knowledge.faq[{{$i}}].q" name="knowledge.faq[{{$i}}].q" class="form-control" rows="2">{{index $item "q"}}</textarea>
 {{with $f.Err (printf "knowledge.faq[%d].q" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-5"><label class="form-label" for="cfg-knowledge.faq[{{$i}}].a">Answer</label>
-<input type="text" id="cfg-knowledge.faq[{{$i}}].a" name="knowledge.faq[{{$i}}].a" class="form-control" value="{{index $item "a"}}">
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-knowledge.faq[{{$i}}].a">Answer</label>
+<textarea id="cfg-knowledge.faq[{{$i}}].a" name="knowledge.faq[{{$i}}].a" class="form-control" rows="3">{{index $item "a"}}</textarea>
 {{with $f.Err (printf "knowledge.faq[%d].a" $i)}}<div class="text-danger"><small>{{.}}</small></div>{{end}}</div>
-<div class="col-md-2"><span class="form-label d-block" aria-hidden="true">&nbsp;</span><div>
-{{template "remove-btn"}}
-</div></div>
+</div>
+<div class="config-row-action">{{template "remove-btn"}}</div>
 </div>{{end}}
 </div>
 <div class="mb-3"><button type="button" class="btn btn-sm btn-outline-primary" hx-get="/t/{{$tid}}/config/faq-row?index={{len $f.FAQs}}" hx-target="#faq-rows" hx-swap="beforeend">{{icon "plus" "icon-sm me-1"}}Add FAQ</button></div>
@@ -192,8 +190,8 @@
 </html>
 {{end}}
 
-{{define "config-pm-row"}}<div data-row class="row g-2 mb-2">
-<div class="col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].method">Method</label>
+{{define "config-pm-row"}}<div data-row class="config-row"><div class="row g-2">
+<div class="col-6 col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].method">Method</label>
 <select id="cfg-commerce.payment_methods[{{.Index}}].method" name="commerce.payment_methods[{{.Index}}].method" class="form-select">
 <option value="">…</option>
 <option value="cod">cod</option>
@@ -201,28 +199,26 @@
 <option value="nagad">nagad</option>
 <option value="bank">bank</option>
 </select></div>
-<div class="col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].prepay">Prepay</label>
+<div class="col-6 col-md-3"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].prepay">Prepay</label>
 <select id="cfg-commerce.payment_methods[{{.Index}}].prepay" name="commerce.payment_methods[{{.Index}}].prepay" class="form-select">
 <option value="">…</option>
 <option value="none">none</option>
 <option value="delivery_charge">delivery_charge</option>
 <option value="full">full</option>
 </select></div>
-<div class="col-md-4"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].instructions">Instructions</label>
-<input type="text" id="cfg-commerce.payment_methods[{{.Index}}].instructions" name="commerce.payment_methods[{{.Index}}].instructions" class="form-control"></div>
-<div class="col-md-2"><span class="form-label d-block" aria-hidden="true">&nbsp;</span><div>
-{{template "remove-btn"}}
-</div></div>
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-commerce.payment_methods[{{.Index}}].instructions">Instructions</label>
+<textarea id="cfg-commerce.payment_methods[{{.Index}}].instructions" name="commerce.payment_methods[{{.Index}}].instructions" class="form-control" rows="3"></textarea></div>
+</div>
+<div class="config-row-action">{{template "remove-btn"}}</div>
 </div>{{end}}
 
-{{define "config-faq-row"}}<div data-row class="row g-2 mb-2">
-<div class="col-md-5"><label class="form-label" for="cfg-knowledge.faq[{{.Index}}].q">Question</label>
-<input type="text" id="cfg-knowledge.faq[{{.Index}}].q" name="knowledge.faq[{{.Index}}].q" class="form-control"></div>
-<div class="col-md-5"><label class="form-label" for="cfg-knowledge.faq[{{.Index}}].a">Answer</label>
-<input type="text" id="cfg-knowledge.faq[{{.Index}}].a" name="knowledge.faq[{{.Index}}].a" class="form-control"></div>
-<div class="col-md-2"><span class="form-label d-block" aria-hidden="true">&nbsp;</span><div>
-{{template "remove-btn"}}
-</div></div>
+{{define "config-faq-row"}}<div data-row class="config-row"><div class="row g-2">
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-knowledge.faq[{{.Index}}].q">Question</label>
+<textarea id="cfg-knowledge.faq[{{.Index}}].q" name="knowledge.faq[{{.Index}}].q" class="form-control" rows="2"></textarea></div>
+<div class="col-12 col-md-6"><label class="form-label" for="cfg-knowledge.faq[{{.Index}}].a">Answer</label>
+<textarea id="cfg-knowledge.faq[{{.Index}}].a" name="knowledge.faq[{{.Index}}].a" class="form-control" rows="3"></textarea></div>
+</div>
+<div class="config-row-action">{{template "remove-btn"}}</div>
 </div>{{end}}
 
 {{define "config-kw-row"}}<div data-row class="d-flex gap-2 mb-1">

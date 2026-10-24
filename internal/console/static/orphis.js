@@ -34,16 +34,23 @@
     if (t && t.id === "chat") toBottom(t);
   });
 
+  function jumpToNewest() {
+    var chat = document.getElementById("chat");
+    if (!chat) return;
+    chat.style.scrollBehavior = "auto";
+    toBottom(chat);
+    chat.style.scrollBehavior = "";
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     var dark = document.documentElement.getAttribute("data-bs-theme") === "dark";
     document.querySelectorAll("[data-theme-toggle]").forEach(function (b) {
       b.setAttribute("aria-pressed", dark ? "true" : "false");
     });
-    var chat = document.getElementById("chat");
-    if (chat) {
-      chat.style.scrollBehavior = "auto";
-      toBottom(chat);
-      chat.style.scrollBehavior = "";
-    }
+    jumpToNewest();
   });
+  // Web fonts (Bengali) change line heights after first layout: re-pin to the
+  // newest message once they and the page have loaded.
+  window.addEventListener("load", jumpToNewest);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(jumpToNewest);
 })();

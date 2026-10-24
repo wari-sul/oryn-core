@@ -299,3 +299,90 @@ func TestHeadLoadsThemeScriptFirst(t *testing.T) {
 		t.Fatal("the theme script must not be deferred (flash of the wrong theme)")
 	}
 }
+
+func TestPrettyJSON(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"object is indented, order kept": {`{"qty": 1, "a": {"b": 2}}`, "{\n  \"qty\": 1,\n  \"a\": {\n    \"b\": 2\n  }\n}"},
+		"double-encoded object":          {`"{\"found\":false,\"variants\":[]}"`, "{\n  \"found\": false,\n  \"variants\": []\n}"},
+		"triple-encoded":                 {`"\"{\\\"ok\\\":true}\""`, "{\n  \"ok\": true\n}"},
+		"big numbers untouched":          {`{"n":12345678901234567890}`, "{\n  \"n\": 12345678901234567890\n}"},
+		"array":                          {`[1,2]`, "[\n  1,\n  2\n]"},
+		"plain string stays as stored":   {`"hello"`, `"hello"`},
+		"string holding non-JSON":        {`"{not json"`, `"{not json"`},
+		"not json at all":                {`rate limited`, `rate limited`},
+		"empty":                          {``, ``},
+		"number":                         {`42`, `42`},
+	} {
+		if got := prettyJSON(tc.in); got != tc.want {
+			t.Errorf("%s: prettyJSON(%q) =\n%q\nwant\n%q", name, tc.in, got, tc.want)
+		}
+	}
+}
+
+// The debug fragment shows tool results unescaped and pretty-printed, and
+// still HTML-escapes whatever the tool returned.
+func TestDebugPaneRendersToolResultUnescaped(t *testing.T) {
+	tmpl, err := parseTemplates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err = tmpl.ExecuteTemplate(&buf, "debug", map[string]any{"Turns": []turnDebug{{
+		CreatedAt: time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC),
+		ToolCalls: []toolCallDebug{{
+			Name:   "catalog_lookup",
+			Args:   `{"text": "pant"}`,
+			Result: `"{\"found\":false,\"note\":\"<b>x</b>\"}"`,
+		}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, `\&#34;`) || strings.Contains(out, `\"`) {
+		t.Fatalf("result still shows escaped JSON:\n%s", out)
+	}
+	if !strings.Contains(out, "&#34;found&#34;: false") {
+		t.Fatalf("result is not pretty-printed:\n%s", out)
+	}
+	if strings.Contains(out, "<b>x</b>") || !strings.Contains(out, "&lt;b&gt;x&lt;/b&gt;") {
+		t.Fatalf("tool output must stay HTML-escaped:\n%s", out)
+	}
+}
+
+// Mobile inbox: with a conversation open the page offers a way back to the
+// list and a composer that is sticky (always on screen).
+func TestInboxMobileBackLinkAndStickyComposer(t *testing.T) {
+	tmpl, err := parseTemplates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	err = tmpl.ExecuteTemplate(&buf, "page-inbox", map[string]any{
+		"TenantID": "a0000000-0000-4000-8000-000000000001", "TenantName": "Dhaka Threads",
+		"ConvList": map[string]any{"Convs": []convSummary{}},
+		"Conv":     &convDetail{ID: "798102ed-2845-4b45-a54d-376b0fbff503", StateName: "greeting", CustomerName: "Rina"},
+		"Messages": map[string]any{"Messages": []chatMessage{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`class="btn btn-outline-secondary back-link d-md-none mb-2"`,
+		`href="/t/a0000000-0000-4000-8000-000000000001"`,
+		`class="card-footer chat-composer"`,
+		`title="798102ed-2845-4b45-a54d-376b0fbff503"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("inbox page is missing %q", want)
+		}
+	}
+	css, _ := fs.ReadFile(staticFS, "static/orphis.css")
+	if !strings.Contains(string(css), ".chat-composer {\n  position: sticky;\n  bottom: 0;") {
+		t.Error("the composer is not sticky in orphis.css")
+	}
+	if strings.Contains(string(css), "mask-image") {
+		t.Error("the chat pane must not fade its top edge (it hid message text)")
+	}
+}
