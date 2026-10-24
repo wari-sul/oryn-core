@@ -753,3 +753,43 @@ func TestTranscriptJSONLWritten(t *testing.T) {
 		}
 	})
 }
+
+// TestOutboundRepliesCarryNoEmDash: the COD confirmation is a scripted reply
+// built in code ("... confirm hoyeche — mote ..."), never the runner's text.
+// persistOutbound normalises it, so neither the stored messages row nor the
+// enqueued message.out payload carries U+2014, and the text reads cleanly.
+func TestOutboundRepliesCarryNoEmDash(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		convID := flowAPurchase(t, e, "cod")
+		var orderNo string
+		queryTenantRow(t, e, tenantA, `SELECT order_no FROM orders WHERE tenant_id = $1 AND conversation_id = $2`,
+			[]any{tenantA, convID}, &orderNo)
+
+		// No outbound row or job of the whole conversation may keep one.
+		const dash = "\u2014"
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM messages WHERE tenant_id = $1 AND direction = 'out' AND text LIKE '%'||chr(8212)||'%'`); n != 0 {
+			t.Errorf("%d outbound messages rows carry an em dash", n)
+		}
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'message.out' AND payload::text LIKE '%'||chr(8212)||'%'`); n != 0 {
+			t.Errorf("%d message.out job payloads carry an em dash", n)
+		}
+
+		want := fmt.Sprintf("Dhonnobad! Order %s confirm hoyeche, mote ", orderNo)
+		var rowText string
+		queryTenantRow(t, e, tenantA, `
+			SELECT text FROM messages
+			WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'out' AND text LIKE $3
+			ORDER BY created_at DESC LIMIT 1`, []any{tenantA, convID, want + "%"}, &rowText)
+		if !strings.HasPrefix(rowText, want) || !strings.HasSuffix(rowText, " BDT cash on delivery.") || strings.Contains(rowText, dash) {
+			t.Errorf("confirmation messages row = %q, want %q... BDT cash on delivery.", rowText, want)
+		}
+		var jobText string
+		queryTenantRow(t, e, tenantA, `
+			SELECT payload->'payload'->>'text' FROM jobs
+			WHERE tenant_id = $1 AND kind = 'message.out' AND payload->'payload'->>'text' LIKE $2
+			ORDER BY id DESC LIMIT 1`, []any{tenantA, want + "%"}, &jobText)
+		if jobText != rowText {
+			t.Errorf("message.out text = %q, want the stored row's %q", jobText, rowText)
+		}
+	})
+}
