@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 )
 
 // InboundMessage is one customer message, normalised by a channel adapter. The
@@ -30,6 +31,18 @@ const (
 	SigningApp
 )
 
+// Limits bounds the work one webhook request may cause.
+type Limits struct {
+	// MaxBody is the largest accepted POST body in bytes (larger gets 413); zero
+	// means MaxBodyBytes.
+	MaxBody int
+	// DBTimeout, when positive, bounds the account lookups and the enqueue of
+	// one request; running out answers 503 so the channel retries (its dedupe
+	// key absorbs a write that did commit). Zero means no bound beyond the
+	// request's own context.
+	DBTimeout time.Duration
+}
+
 // ErrNoHandshake is returned by VerifyWebhook for a channel without a GET
 // handshake; the route then answers GET with 405.
 var ErrNoHandshake = errors.New("gateway: channel has no webhook handshake")
@@ -47,6 +60,8 @@ type Adapter interface {
 	Channel() string
 	// Signing tells the route how to authenticate POST bodies.
 	Signing() Signing
+	// Limits bounds the work one request may cause.
+	Limits() Limits
 	// VerifyWebhook answers the channel's GET handshake from the query: the
 	// challenge to echo, or an error (ErrNoHandshake if the channel has none).
 	VerifyWebhook(query url.Values) (challenge string, err error)

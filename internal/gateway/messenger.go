@@ -20,9 +20,22 @@ import (
 const MessengerChannel = "messenger"
 
 // Defaults of the Graph API endpoint (overridable for tests and version bumps).
+//
+// DefaultGraphVersion is v26.0 per Meta's docs as fetched in October 2026; the
+// phase B live run must confirm it (older versions reach end of life and Graph
+// then rejects or silently upgrades them).
 const (
 	DefaultGraphBase    = "https://graph.facebook.com"
-	DefaultGraphVersion = "v21.0"
+	DefaultGraphVersion = "v26.0"
+)
+
+// Meta batches up to 1,000 updates in one POST and disables a subscription that
+// keeps failing, so the Messenger route accepts far more than the mock's 64 KiB,
+// and must answer inside Meta's 5 s: the database work of one request is cut off
+// at DefaultMessengerDBTimeout (503, Meta retries).
+const (
+	MessengerMaxBodyBytes     = 1 << 20
+	DefaultMessengerDBTimeout = 4 * time.Second
 )
 
 // maxGraphResponse bounds how much of a Graph response is read.
@@ -36,6 +49,9 @@ type MessengerConfig struct {
 	BaseURL     string       // default DefaultGraphBase
 	Version     string       // default DefaultGraphVersion
 	Client      *http.Client // default: 10 s timeout, no redirects
+	// DBTimeout bounds the database work of one webhook request; default
+	// DefaultMessengerDBTimeout.
+	DBTimeout time.Duration
 }
 
 // Messenger is the Facebook Messenger adapter: Meta's webhook shapes in, the
@@ -46,6 +62,7 @@ type Messenger struct {
 	base       string
 	version    string
 	client     *http.Client
+	dbTimeout  time.Duration
 }
 
 // NewMessenger validates cfg and returns the adapter.
@@ -63,12 +80,17 @@ func NewMessenger(cfg MessengerConfig) (*Messenger, error) {
 	if client == nil {
 		client = defaultGraphClient()
 	}
+	dbTimeout := cfg.DBTimeout
+	if dbTimeout <= 0 {
+		dbTimeout = DefaultMessengerDBTimeout
+	}
 	return &Messenger{
 		verifyHash: sha256.Sum256([]byte(cfg.VerifyToken)),
 		hasToken:   cfg.VerifyToken != "",
 		base:       base,
 		version:    version,
 		client:     client,
+		dbTimeout:  dbTimeout,
 	}, nil
 }
 
@@ -98,6 +120,10 @@ func defaultGraphClient() *http.Client {
 
 func (*Messenger) Channel() string  { return MessengerChannel }
 func (*Messenger) Signing() Signing { return SigningApp }
+
+func (m *Messenger) Limits() Limits {
+	return Limits{MaxBody: MessengerMaxBodyBytes, DBTimeout: m.dbTimeout}
+}
 
 var errHandshake = errors.New("gateway: webhook verification refused")
 
@@ -140,8 +166,9 @@ type messengerEvent struct {
 // ParseWebhook flattens Meta's batched payload (entry[].messaging[]) into
 // customer messages. Echoes of the Page's own sends, delivery and read receipts,
 // postbacks and every other event without a message are ignored, as are
-// messages with neither text nor an attachment url or with missing/oversize ids;
-// a body that is not a JSON object is ErrBadWebhook.
+// messages with neither text nor an attachment url or with missing, oversize or
+// NUL-bearing ids (U+0000 is stripped from text and media urls, nothing else is
+// altered); a body that is not a JSON object is ErrBadWebhook.
 func (*Messenger) ParseWebhook(body []byte) ([]InboundMessage, error) {
 	var env map[string]json.RawMessage
 	if err := json.Unmarshal(body, &env); err != nil {
@@ -154,7 +181,7 @@ func (*Messenger) ParseWebhook(body []byte) ([]InboundMessage, error) {
 	var out []InboundMessage
 	for _, rawEntry := range entries {
 		var entry messengerEntry
-		if json.Unmarshal(rawEntry, &entry) != nil || entry.ID == "" || len(entry.ID) > MaxIDBytes {
+		if json.Unmarshal(rawEntry, &entry) != nil || !validID(entry.ID) {
 			continue
 		}
 		for _, rawEvent := range entry.Messaging {
@@ -163,25 +190,45 @@ func (*Messenger) ParseWebhook(body []byte) ([]InboundMessage, error) {
 				continue
 			}
 			msg := ev.Message
-			if msg.MID == "" || len(msg.MID) > MaxIDBytes || ev.Sender.ID == "" || len(ev.Sender.ID) > MaxIDBytes {
+			if !validID(msg.MID) || !validID(ev.Sender.ID) {
 				continue
 			}
 			var media *string
 			for _, a := range msg.Attachments {
-				if a.Payload.URL != "" {
-					media = &a.Payload.URL
+				if u := stripNUL(a.Payload.URL); u != "" {
+					media = &u
 					break
 				}
 			}
-			if msg.Text == "" && media == nil {
+			text := stripNUL(msg.Text)
+			if text == "" && media == nil {
 				continue
 			}
 			out = append(out, InboundMessage{
-				AccountExternalID: entry.ID, SenderID: ev.Sender.ID, MessageID: msg.MID, Text: msg.Text, MediaRef: media,
+				AccountExternalID: entry.ID, SenderID: ev.Sender.ID, MessageID: msg.MID, Text: text, MediaRef: media,
 			})
 		}
 	}
 	return out, nil
+}
+
+// validID reports whether s can be an account, sender or message id: non-empty,
+// bounded, and free of U+0000 (which no text column or jsonb value can hold; an
+// id cannot be repaired without changing its identity, so such a message is
+// skipped).
+func validID(s string) bool {
+	return s != "" && len(s) <= MaxIDBytes && !strings.ContainsRune(s, 0)
+}
+
+// stripNUL removes U+0000 and nothing else. Postgres cannot store it in text or
+// jsonb, so one such character in a customer's message would fail the write,
+// get 503 on every retry by Meta and, left long enough, get the webhook
+// subscription disabled.
+func stripNUL(s string) string {
+	if !strings.ContainsRune(s, 0) {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
 }
 
 type graphSendRequest struct {
@@ -250,25 +297,34 @@ func (m *Messenger) Send(ctx context.Context, token, recipientRef, text string) 
 	}
 }
 
-// graphSubcodeOutsideWindow: "message sent outside of allowed window".
-const graphSubcodeOutsideWindow = 2018278
+// Graph subcodes for "message sent outside of allowed window": Messenger
+// (2018278) and Page/Instagram messaging (2534022).
+const (
+	graphSubcodeOutsideWindow     = 2018278
+	graphSubcodeOutsideWindowPage = 2534022
+)
 
 // graphPermanent classifies a non-2xx Graph response: true when retrying cannot
-// help. The closed messaging window (subcode 2018278) is permanent whatever
-// else the error says. Rate limits and server trouble are transient whatever
-// status carries them; auth errors, invalid parameters, missing permissions
-// (codes 200-299) are permanent, as is any other 4xx.
+// help. A closed messaging window (subcodes above) is permanent whatever else
+// the error says. Rate limits and server trouble are transient whatever status
+// carries them (Graph often uses 400/403 for them): codes 1 and 2 (unknown,
+// temporary), 4 (app), 17 (user), 32 (Page), 341 (application request limit),
+// 613 (custom limit), 80001 and 80006 (Page and Messenger business-use-case
+// limits), and any error flagged is_transient. Auth errors (190, subcodes
+// 458/460/463/467), invalid parameters (100), 10 (permission, incl. 2018065 and
+// 2018108), permissions 200-299 and 551 (recipient unavailable) are permanent,
+// as is any other 4xx.
 func graphPermanent(status, code, subcode int, isTransient bool) bool {
 	switch {
-	case subcode == graphSubcodeOutsideWindow: // definitive whatever generic code carries it
+	case subcode == graphSubcodeOutsideWindow || subcode == graphSubcodeOutsideWindowPage:
 		return true
 	case isTransient:
 		return false
 	case status == http.StatusTooManyRequests || status >= 500:
 		return false
-	case code == 1 || code == 2 || code == 4 || code == 17 || code == 32 || code == 613: // unknown/temporary, API and Page rate limits
+	case code == 1 || code == 2 || code == 4 || code == 17 || code == 32 || code == 341 || code == 613 || code == 80001 || code == 80006:
 		return false
-	case code == 100 || code == 190 || code == 10 || (code >= 200 && code <= 299):
+	case code == 100 || code == 190 || code == 10 || code == 551 || (code >= 200 && code <= 299):
 		return true
 	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
 		return true

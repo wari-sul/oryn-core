@@ -36,7 +36,8 @@ const (
 // raw body>" (the Messenger header and format).
 const SignatureHeader = "X-Hub-Signature-256"
 
-// MaxBodyBytes bounds a webhook body.
+// MaxBodyBytes bounds a webhook body unless the adapter says otherwise (Limits);
+// the mock channel keeps it.
 const MaxBodyBytes = 64 << 10
 
 // MaxIDBytes bounds account, sender and message ids: they end up in index keys
@@ -177,7 +178,12 @@ func (in *Inbound) serve(a Adapter, appSecret []byte, r *http.Request) result {
 	default:
 		return fail(http.StatusMethodNotAllowed, OutcomeBadRequest)
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxBodyBytes))
+	lim := a.Limits()
+	maxBody := int64(lim.MaxBody)
+	if maxBody <= 0 {
+		maxBody = MaxBodyBytes
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
 	if err != nil {
 		if errors.As(err, new(*http.MaxBytesError)) {
 			return fail(http.StatusRequestEntityTooLarge, OutcomeBadRequest)
@@ -197,6 +203,13 @@ func (in *Inbound) serve(a Adapter, appSecret []byte, r *http.Request) result {
 		return fail(http.StatusBadRequest, OutcomeBadRequest)
 	}
 	ctx := r.Context()
+	if lim.DBTimeout > 0 {
+		// The channel wants its 200 within seconds (Meta: 5 s): past this bound the
+		// request is refused with 503 and retried rather than left hanging.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, lim.DBTimeout)
+		defer cancel()
+	}
 	channel := a.Channel()
 	accounts := map[string]resolved{}
 	for _, m := range msgs {

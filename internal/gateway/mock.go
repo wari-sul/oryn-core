@@ -18,6 +18,9 @@ type MockAdapter struct{}
 func (MockAdapter) Channel() string  { return MockChannel }
 func (MockAdapter) Signing() Signing { return SigningPerAccount }
 
+// Limits: the mock keeps the gateway-wide body cap and no database bound.
+func (MockAdapter) Limits() Limits { return Limits{MaxBody: MaxBodyBytes} }
+
 func (MockAdapter) VerifyWebhook(url.Values) (string, error) { return "", ErrNoHandshake }
 
 // ParseWebhook reads the single message. The sender and message ids are checked

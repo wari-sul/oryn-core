@@ -123,18 +123,40 @@ func TestMessengerReplayIsDeduplicated(t *testing.T) {
 }
 
 // One tenant's batch is one transaction: when a message of the batch cannot be
-// written (a NUL in the text is not valid jsonb), none of the batch is queued
-// and Meta is told to retry (503).
+// written (injected here: a trigger on jobs refuses one dedupe key), none of the
+// batch is queued and Meta is told to retry (503). Once the fault is gone the
+// same delivery queues everything.
 func TestMessengerBatchIsOneTransactionPerTenant(t *testing.T) {
 	eachMenv(t, func(t *testing.T, e menv) {
+		for _, stmt := range []string{
+			`CREATE FUNCTION inject_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+			 BEGIN
+			   IF NEW.dedupe_key LIKE '%:msg:m_fail' THEN RAISE EXCEPTION 'injected failure'; END IF;
+			   RETURN NEW;
+			 END $$`,
+			`CREATE TRIGGER inject_failure BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION inject_failure()`,
+		} {
+			if _, err := e.owner.Exec(e.ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
 		b := []byte(`{"object":"page","entry":[{"id":"` + msgPageA + `","messaging":[
 			{"sender":{"id":"1"},"message":{"mid":"m_ok","text":"fine"}},
-			{"sender":{"id":"2"},"message":{"mid":"m_nul","text":"bad\u0000text"}}]}]}`)
+			{"sender":{"id":"2"},"message":{"mid":"m_fail","text":"refused by the injected fault"}}]}]}`)
 		if code := signed(t, e, b); code != http.StatusServiceUnavailable {
 			t.Fatalf("POST = %d, want 503", code)
 		}
 		if n := len(jobs(t, e.env, tenantA)); n != 0 {
 			t.Fatalf("%d jobs queued from a failed batch, want 0 (atomic per tenant)", n)
+		}
+		if _, err := e.owner.Exec(e.ctx, `DROP TRIGGER inject_failure ON jobs`); err != nil {
+			t.Fatal(err)
+		}
+		if code := signed(t, e, b); code != http.StatusOK {
+			t.Fatalf("redelivery = %d, want 200", code)
+		}
+		if n := len(jobs(t, e.env, tenantA)); n != 2 {
+			t.Fatalf("%d jobs after the redelivery, want 2", n)
 		}
 	})
 }

@@ -103,7 +103,7 @@ provider: fake
 | `MESSENGER_APP_SECRET` | _(empty)_ | the Meta **app** secret; verifies `X-Hub-Signature-256` on `POST /webhooks/messenger`. Empty → the Messenger routes are not mounted (the mock channel runs alone) |
 | `MESSENGER_VERIFY_TOKEN` | _(empty)_ | the token Meta echoes in the `GET /webhooks/messenger` subscription handshake; empty refuses every handshake |
 | `GRAPH_API_BASE` | `https://graph.facebook.com` | Graph API base URL for Messenger sends (tests point it at a local stub) |
-| `GRAPH_API_VERSION` | `v21.0` | Graph API version in the send URL |
+| `GRAPH_API_VERSION` | `v26.0` | Graph API version in the send URL (default from Meta docs, Oct 2026 — confirm in the T19 phase B live run) |
 
 ## Repo layout
 

@@ -132,7 +132,10 @@ func logText(b *syncBuffer) string {
 }
 
 // newMenv is newEnv plus a Messenger account per tenant and the Messenger route.
-func newMenv(t *testing.T, owner storetest.Owner) menv {
+func newMenv(t *testing.T, owner storetest.Owner) menv { return newMenvTraced(t, owner, nil) }
+
+// newMenvTraced is newMenv with a query tracer on the app pool (nil for none).
+func newMenvTraced(t *testing.T, owner storetest.Owner, tracer pgx.QueryTracer) menv {
 	t.Helper()
 	ctx := context.Background()
 	d := storetest.NewDB(t, owner)
@@ -156,7 +159,20 @@ func newMenv(t *testing.T, owner storetest.Owner) menv {
 	if err := store.Seed(ctx, conn, f); err != nil {
 		t.Fatal(err)
 	}
-	pool, err := store.NewPool(ctx, d.OwnerURL)
+	var pool *pgxpool.Pool
+	if tracer == nil {
+		pool, err = store.NewPool(ctx, d.OwnerURL)
+	} else { // store.NewPool's recipe, plus the tracer
+		var cfg *pgxpool.Config
+		if cfg, err = pgxpool.ParseConfig(d.OwnerURL); err == nil {
+			cfg.ConnConfig.Tracer = tracer
+			cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+				_, err := c.Exec(ctx, "SET ROLE "+store.AppRole)
+				return err
+			}
+			pool, err = pgxpool.NewWithConfig(ctx, cfg)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,9 +297,14 @@ func TestMessengerRouteMethods(t *testing.T) {
 	} else {
 		resp.Body.Close()
 	}
-	big := bytes.Repeat([]byte("x"), gateway.MaxBodyBytes+1)
+	big := bytes.Repeat([]byte("x"), 1<<20+1)
 	if code, _ := postMsg(t, e.url, big, gateway.Sign(appSecretBytes, big)); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversize POST = %d, want 413", code)
+	}
+	// The mock route keeps its own, smaller cap.
+	mockBig := bytes.Repeat([]byte("x"), gateway.MaxBodyBytes+1)
+	if code := post(t, e.env, mockBig, gateway.Sign(secret, mockBig)); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversize mock POST = %d, want 413", code)
 	}
 }
 
@@ -359,6 +380,25 @@ func failingPool(t *testing.T) (*pgxpool.Pool, *atomic.Int32) {
 	}
 	t.Cleanup(pool.Close)
 	return pool, &dials
+}
+
+// blockingPool is a pool whose connection attempts hang until their context ends.
+func blockingPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(storetest.DefaultURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 // Nothing unauthenticated reaches the database or the JSON decoder: with a pool

@@ -140,6 +140,16 @@ func TestSendClassifiesResponses(t *testing.T) {
 		{400, `{"error":{"message":"x","code":32}}`, false},
 		{400, `{"error":{"message":"x","code":613}}`, false},
 		{400, `{"error":{"message":"x","code":1}}`, false},
+		{400, `{"error":{"message":"x","code":341}}`, false},
+		{400, `{"error":{"message":"x","code":80001}}`, false},
+		{403, `{"error":{"message":"x","code":80006}}`, false},
+		{400, `{"error":{"code":10,"error_subcode":2534022}}`, true},
+		{400, `{"error":{"code":2,"error_subcode":2534022}}`, true},
+		{403, `{"error":{"code":10,"error_subcode":2018065}}`, true},
+		{403, `{"error":{"code":10,"error_subcode":2018108}}`, true},
+		{400, `{"error":{"code":100,"error_subcode":2018001}}`, true},
+		{400, `{"error":{"code":190,"error_subcode":460}}`, true},
+		{400, `{"error":{"code":551}}`, true},
 		{400, `{"error":{"message":"x","code":0,"is_transient":true}}`, false},
 		{302, ``, false},
 		{400, ``, true},
@@ -298,5 +308,47 @@ func TestSinkSentAtIsTheLimiterGrantTime(t *testing.T) {
 	}
 	if recs[0].Text != "reply 0" || recs[0].ChannelAccountID != chanA || recs[0].ConversationRef != "psid:c" || recs[0].EventID == uuid.Nil {
 		t.Errorf("sink record changed shape: %+v", recs[0])
+	}
+}
+
+// U+0000 is removed from text and media urls, nothing else is touched; a
+// message whose ids carry one is skipped (an id cannot be repaired).
+func TestParseWebhookStripsNUL(t *testing.T) {
+	m := newMessenger(t, "http://unused.invalid")
+	body := `{"object":"page","entry":[{"id":"1","messaging":[
+		{"sender":{"id":"2"},"message":{"mid":"m1","text":"a\u0000b ✓ \u0001 \u00e9\u0000"}},
+		{"sender":{"id":"2"},"message":{"mid":"m2","text":"\u0000","attachments":[{"payload":{"url":"https://x/\u0000y"}}]}},
+		{"sender":{"id":"2"},"message":{"mid":"m3","text":"\u0000"}},
+		{"sender":{"id":"2"},"message":{"mid":"m\u00004","text":"x"}},
+		{"sender":{"id":"2\u0000"},"message":{"mid":"m5","text":"x"}}]},
+		{"id":"1\u0000","messaging":[{"sender":{"id":"2"},"message":{"mid":"m6","text":"x"}}]}]}`
+	got, err := m.ParseWebhook([]byte(body))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %+v, %v; want m1 and m2 only", got, err)
+	}
+	if got[0].MessageID != "m1" || got[0].Text != "ab ✓ \x01 é" {
+		t.Errorf("m1 = %+v", got[0])
+	}
+	if got[1].MessageID != "m2" || got[1].Text != "" || got[1].MediaRef == nil || *got[1].MediaRef != "https://x/y" {
+		t.Errorf("m2 = %+v", got[1])
+	}
+}
+
+// With no version configured, sends go to Meta's current default (v26.0 per
+// Meta's docs, Oct 2026; the phase B live run confirms it).
+func TestSendUsesTheDefaultGraphVersion(t *testing.T) {
+	g := newGraphFake(t)
+	m, err := gateway.NewMessenger(gateway.MessengerConfig{BaseURL: g.srv.URL + "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Send(context.Background(), tokenA, "psid:1", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if reqs := g.requests(); len(reqs) != 1 || reqs[0].Path != "/v26.0/me/messages" {
+		t.Fatalf("requests = %+v, want one to /v26.0/me/messages", reqs)
+	}
+	if gateway.DefaultGraphVersion != "v26.0" || gateway.DefaultGraphBase != "https://graph.facebook.com" {
+		t.Errorf("defaults = %s %s", gateway.DefaultGraphBase, gateway.DefaultGraphVersion)
 	}
 }
