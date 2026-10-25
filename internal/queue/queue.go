@@ -51,6 +51,31 @@ type snoozeError struct{ d time.Duration }
 
 func (e *snoozeError) Error() string { return fmt.Sprintf("queue: snoozed for %s", e.d) }
 
+// Permanent wraps err to tell the consumer that retrying cannot help (a channel
+// rejected the message for good, say): a Handler that returns it (directly or
+// wrapped with %w) dead-letters the job on this attempt instead of burning its
+// remaining retries. The handler's writes are rolled back like for any error,
+// and the original error stays reachable with errors.Is / errors.As. Permanent(nil)
+// is nil. During shutdown the job is released and retried like any other
+// failure: errors seen while stopping are not trusted (see finish).
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent reports whether err is, or wraps, a Permanent error.
+func IsPermanent(err error) bool {
+	_, ok := errors.AsType[*permanentError](err)
+	return ok
+}
+
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return "queue: permanent failure: " + e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
 // ErrLeaseLost means the claim was superseded (it stalled past its lease before
 // its handler started); nothing was run or committed under it.
 var ErrLeaseLost = errors.New("queue: lease lost")
@@ -725,7 +750,7 @@ func (c *Consumer) finish(fin, consumerCtx context.Context, tx, sp pgx.Tx, q *db
 	}
 	// Any other error outside shutdown — including the handler Timeout or a
 	// statement_timeout — is a failure that counts toward MaxAttempts.
-	status, err := c.recordFailure(fin, q, j)
+	status, err := c.recordFailure(fin, q, j, herr)
 	if err != nil {
 		return err
 	}
@@ -851,7 +876,7 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	var status string
 	err := c.tenantTx(ctx, j.TenantID, func(q *db.Queries) error {
 		var err error
-		status, err = c.recordFailure(ctx, q, j)
+		status, err = c.recordFailure(ctx, q, j, cause)
 		return err
 	})
 	switch {
@@ -864,10 +889,16 @@ func (c *Consumer) fail(ctx context.Context, j Job, log *slog.Logger, cause erro
 	}
 }
 
-// recordFailure requeues j with backoff, or dead-letters it at MaxAttempts.
-func (c *Consumer) recordFailure(ctx context.Context, q *db.Queries, j Job) (status string, err error) {
+// recordFailure requeues j with backoff, or dead-letters it at MaxAttempts — at
+// once when cause is Permanent (FailJob dead-letters when attempts reach its
+// limit, and a running job has at least one attempt).
+func (c *Consumer) recordFailure(ctx context.Context, q *db.Queries, j Job, cause error) (status string, err error) {
+	maxAttempts := c.cfg.MaxAttempts
+	if IsPermanent(cause) {
+		maxAttempts = 1
+	}
 	return q.FailJob(ctx, db.FailJobParams{
-		MaxAttempts: c.cfg.MaxAttempts,
+		MaxAttempts: maxAttempts,
 		Backoff:     interval(c.cfg.Backoff(j.Attempts)),
 		TenantID:    j.TenantID,
 		ID:          j.ID,

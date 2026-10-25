@@ -83,7 +83,7 @@ provider: fake
 |---|---|---|
 | `DATABASE_URL` | `postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable` | owner DSN for migrate/seed; the app pool re-roles to `orphis_app` |
 | `REDIS_URL` | `redis://localhost:6379/0` | debounce ZSET (demo-check shares it; CI overrides) |
-| `GATEWAY_PORT` | `8081` | webhook listener (`/webhooks/mock`, `/healthz`, `/metrics`) |
+| `GATEWAY_PORT` | `8081` | webhook listener (`/webhooks/mock`, `/webhooks/messenger` when enabled, `/healthz`, `/metrics`) |
 | `GATEWAY_URL` | `http://localhost:8081` | where the console POSTs the inbox's signed webhooks |
 | `OUTBOUND_RATE_PER_SEC` | `10` | mock channel sends per account per second (T4) |
 | `MOCK_SINK_PATH` | `artifacts/mock_sink.jsonl` | outbound mock sink (T4) |
@@ -100,7 +100,10 @@ provider: fake
 | `FAKE_SCRIPT` | _(empty)_ | script file: `fixtures/demo_script.yaml` for demo-check, `fixtures/fake_rules.yaml` for rules mode |
 | `SIM_CONCURRENCY` | `300` | simulator customers (Sprint 2, T11) |
 | `SIM_SEED` | `42` | simulator RNG seed (Sprint 2, T11) |
-| `MESSENGER_APP_SECRET` | _(empty)_ | real Messenger adapter (Sprint 2, T19) |
+| `MESSENGER_APP_SECRET` | _(empty)_ | the Meta **app** secret; verifies `X-Hub-Signature-256` on `POST /webhooks/messenger`. Empty → the Messenger routes are not mounted (the mock channel runs alone) |
+| `MESSENGER_VERIFY_TOKEN` | _(empty)_ | the token Meta echoes in the `GET /webhooks/messenger` subscription handshake; empty refuses every handshake |
+| `GRAPH_API_BASE` | `https://graph.facebook.com` | Graph API base URL for Messenger sends (tests point it at a local stub) |
+| `GRAPH_API_VERSION` | `v21.0` | Graph API version in the send URL |
 
 ## Repo layout
 

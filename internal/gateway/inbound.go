@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -99,89 +100,206 @@ const (
 	OutcomeUnauthorized = "unauthorized"
 	OutcomeBadRequest   = "bad_request"
 	OutcomeError        = "error"
+	OutcomeVerified     = "verified" // a GET handshake answered
+	OutcomeIgnored      = "ignored"  // authentic, but nothing to queue (receipts, echoes, unknown Pages)
 )
 
 // MockHandler serves /webhooks/mock (POST; other methods get 405 here, so the
 // metrics see every request).
-func (in *Inbound) MockHandler() http.Handler {
+func (in *Inbound) MockHandler() http.Handler { return in.handler(MockAdapter{}, nil) }
+
+// Handler serves adapter a's webhook route: GET answers the channel's handshake
+// (405 if it has none), POST carries messages. appSecret is the app-wide secret
+// of a SigningApp adapter and is required for it; it is unused otherwise.
+func (in *Inbound) Handler(a Adapter, appSecret []byte) (http.Handler, error) {
+	if a.Signing() == SigningApp && len(appSecret) == 0 {
+		return nil, fmt.Errorf("gateway: %s webhook needs an app secret", a.Channel())
+	}
+	return in.handler(a, appSecret), nil
+}
+
+func (in *Inbound) handler(a Adapter, appSecret []byte) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		status, outcome := in.serveMock(r)
-		if status == http.StatusMethodNotAllowed {
-			w.Header().Set("Allow", http.MethodPost)
+		res := in.serve(a, appSecret, r)
+		if res.status == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", allowed(a))
 		}
-		w.WriteHeader(status)
+		if res.challenge != "" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+		}
+		w.WriteHeader(res.status)
+		if res.challenge != "" {
+			io.WriteString(w, res.challenge)
+		}
 		in.ack.Observe(time.Since(start).Seconds())
-		in.outcomes.Inc(outcome)
+		in.outcomes.Inc(res.outcome)
 	})
 }
 
-func (in *Inbound) serveMock(r *http.Request) (status int, outcome string) {
-	if r.Method != http.MethodPost {
-		return http.StatusMethodNotAllowed, OutcomeBadRequest
+// allowed is the Allow header of a 405: GET only where the channel has a handshake.
+func allowed(a Adapter) string {
+	if _, err := a.VerifyWebhook(url.Values{}); errors.Is(err, ErrNoHandshake) {
+		return http.MethodPost
+	}
+	return http.MethodGet + ", " + http.MethodPost
+}
+
+// result is a webhook response. Failures carry no body, the same for every
+// kind, so a caller learns nothing about why it was refused.
+type result struct {
+	status    int
+	outcome   string
+	challenge string // body of a successful handshake
+}
+
+func fail(status int, outcome string) result { return result{status: status, outcome: outcome} }
+
+type resolved struct {
+	acct, tenant uuid.UUID
+	secretRef    string
+	found        bool
+}
+
+func (in *Inbound) serve(a Adapter, appSecret []byte, r *http.Request) result {
+	switch r.Method {
+	case http.MethodPost:
+	case http.MethodGet:
+		challenge, err := a.VerifyWebhook(r.URL.Query())
+		switch {
+		case errors.Is(err, ErrNoHandshake):
+			return fail(http.StatusMethodNotAllowed, OutcomeBadRequest)
+		case err != nil:
+			return fail(http.StatusForbidden, OutcomeUnauthorized)
+		}
+		return result{status: http.StatusOK, outcome: OutcomeVerified, challenge: challenge}
+	default:
+		return fail(http.StatusMethodNotAllowed, OutcomeBadRequest)
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxBodyBytes))
 	if err != nil {
 		if errors.As(err, new(*http.MaxBytesError)) {
-			return http.StatusRequestEntityTooLarge, OutcomeBadRequest
+			return fail(http.StatusRequestEntityTooLarge, OutcomeBadRequest)
 		}
-		return http.StatusBadRequest, OutcomeBadRequest
+		return fail(http.StatusBadRequest, OutcomeBadRequest)
 	}
-	// The account must be read from the (not yet verified) body to know whose
-	// secret verifies it; nothing else is trusted until the signature checks out.
-	var msg MockWebhook
-	if err := json.Unmarshal(body, &msg); err != nil || msg.AccountID == "" || len(msg.AccountID) > MaxIDBytes {
-		return http.StatusBadRequest, OutcomeBadRequest
+	// An app-wide secret is checked before anything is parsed or looked up: an
+	// unauthenticated request never reaches the JSON decoder or the database.
+	if a.Signing() == SigningApp && !validSignature(appSecret, body, r.Header.Get(SignatureHeader)) {
+		return fail(http.StatusUnauthorized, OutcomeUnauthorized)
+	}
+	// Per-account secrets: the account must be read from the (not yet verified)
+	// body to know whose secret verifies it; nothing else is trusted until the
+	// signature checks out.
+	msgs, err := a.ParseWebhook(body)
+	if err != nil {
+		return fail(http.StatusBadRequest, OutcomeBadRequest)
 	}
 	ctx := r.Context()
-	acct, tenant, ref, found, err := resolveAccount(ctx, in.pool, "mock", msg.AccountID)
-	if err != nil {
-		in.log.Error("gateway: resolve channel account", "err", err)
-		return http.StatusServiceUnavailable, OutcomeError
-	}
-	if !found {
-		// Same response as a bad signature: don't reveal which accounts exist.
-		return http.StatusUnauthorized, OutcomeUnauthorized
-	}
-	secret, err := in.secrets(ref)
-	if err != nil {
-		in.log.Error("gateway: channel account secret", "channel_account_id", acct, "tenant_id", tenant, "err", err)
-		return http.StatusInternalServerError, OutcomeError
-	}
-	if !validSignature(secret, body, r.Header.Get(SignatureHeader)) {
-		return http.StatusUnauthorized, OutcomeUnauthorized
-	}
-	if msg.SenderID == "" || msg.MessageID == "" || len(msg.SenderID) > MaxIDBytes || len(msg.MessageID) > MaxIDBytes {
-		return http.StatusBadRequest, OutcomeBadRequest
+	channel := a.Channel()
+	accounts := map[string]resolved{}
+	for _, m := range msgs {
+		if _, done := accounts[m.AccountExternalID]; done {
+			continue
+		}
+		acct, tenant, ref, found, err := resolveAccount(ctx, in.pool, channel, m.AccountExternalID)
+		if err != nil {
+			in.log.Error("gateway: resolve channel account", "err", err)
+			return fail(http.StatusServiceUnavailable, OutcomeError)
+		}
+		accounts[m.AccountExternalID] = resolved{acct: acct, tenant: tenant, secretRef: ref, found: found}
+		if a.Signing() == SigningApp {
+			if !found {
+				// Authentic but not ours (a Page we have no account for): ACK, or
+				// Meta retries it; log it with the id masked.
+				in.log.Warn("gateway: webhook for an unknown channel account", "channel", channel, "external_id", mask(m.AccountExternalID))
+			}
+			continue
+		}
+		if !found {
+			// Same response as a bad signature: don't reveal which accounts exist.
+			return fail(http.StatusUnauthorized, OutcomeUnauthorized)
+		}
+		secret, err := in.secrets(ref)
+		if err != nil {
+			in.log.Error("gateway: channel account secret", "channel_account_id", acct, "tenant_id", tenant, "err", err)
+			return fail(http.StatusInternalServerError, OutcomeError)
+		}
+		if !validSignature(secret, body, r.Header.Get(SignatureHeader)) {
+			return fail(http.StatusUnauthorized, OutcomeUnauthorized)
+		}
 	}
 
-	ev, err := events.New(KindMessageIn, tenant, acct, events.MessageInKey("mock", acct, msg.MessageID), in.now(),
-		events.MessageIn{ConversationRef: "psid:" + msg.SenderID, Text: msg.Text, MediaRef: msg.MediaRef})
-	if err != nil {
-		return http.StatusInternalServerError, OutcomeError
-	}
-	raw, err := json.Marshal(ev) // New has validated it
-	if err != nil {
-		return http.StatusInternalServerError, OutcomeError
-	}
-	var inserted bool
-	err = pgx.BeginFunc(ctx, in.pool, func(tx pgx.Tx) error {
-		if err := store.WithTenant(ctx, tx, tenant); err != nil {
-			return err
+	// Build every event first (one tenant's batch is queued in one transaction).
+	var order []uuid.UUID
+	byTenant := map[uuid.UUID][]events.Event{}
+	for _, m := range msgs {
+		acc := accounts[m.AccountExternalID]
+		if !acc.found {
+			continue
 		}
-		_, inserted, err = queue.Enqueue(ctx, tx, tenant, KindMessageIn, raw, ev.DedupeKey, time.Time{})
-		return err
-	})
-	if err != nil {
-		// Not ACKed: the channel retries, and the dedupe key absorbs a retry of a
-		// write that did commit.
-		in.log.Error("gateway: enqueue message.in", "channel_account_id", acct, "tenant_id", tenant, "err", err)
-		return http.StatusServiceUnavailable, OutcomeError
+		if m.SenderID == "" || m.MessageID == "" || len(m.SenderID) > MaxIDBytes || len(m.MessageID) > MaxIDBytes {
+			return fail(http.StatusBadRequest, OutcomeBadRequest)
+		}
+		ev, err := newMessageIn(channel, acc.acct, acc.tenant, events.MessageInKey(channel, acc.acct, m.MessageID), m, in.now())
+		if err != nil {
+			in.log.Error("gateway: build message.in", "channel_account_id", acc.acct, "tenant_id", acc.tenant, "err", err)
+			return fail(http.StatusInternalServerError, OutcomeError)
+		}
+		if _, seen := byTenant[acc.tenant]; !seen {
+			order = append(order, acc.tenant)
+		}
+		byTenant[acc.tenant] = append(byTenant[acc.tenant], ev)
 	}
-	if !inserted {
-		return http.StatusOK, OutcomeDuplicate
+	if len(order) == 0 {
+		return result{status: http.StatusOK, outcome: OutcomeIgnored}
 	}
-	return http.StatusOK, OutcomeQueued
+	inserted := 0
+	for _, tenant := range order {
+		evs := byTenant[tenant]
+		err := pgx.BeginFunc(ctx, in.pool, func(tx pgx.Tx) error {
+			if err := store.WithTenant(ctx, tx, tenant); err != nil {
+				return err
+			}
+			for _, ev := range evs {
+				raw, err := json.Marshal(ev) // New has validated it
+				if err != nil {
+					return err
+				}
+				_, ok, err := queue.Enqueue(ctx, tx, tenant, KindMessageIn, raw, ev.DedupeKey, time.Time{})
+				if err != nil {
+					return err
+				}
+				if ok {
+					inserted++
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			// Not ACKed: the channel retries, and the dedupe key absorbs a retry of
+			// a write that did commit.
+			in.log.Error("gateway: enqueue message.in", "channel_account_id", evs[0].ChannelAccountID, "tenant_id", tenant, "err", err)
+			return fail(http.StatusServiceUnavailable, OutcomeError)
+		}
+	}
+	if inserted == 0 {
+		return result{status: http.StatusOK, outcome: OutcomeDuplicate}
+	}
+	return result{status: http.StatusOK, outcome: OutcomeQueued}
+}
+
+// newMessageIn builds the message.in event for m. The dedupe key's channel must
+// be the channel the account was resolved under: an adapter builds keys only for
+// its own channel, and this is where key and account meet (a mismatch would
+// dedupe, or fail to dedupe, across channels).
+func newMessageIn(resolvedChannel string, acct, tenant uuid.UUID, key string, m InboundMessage, at time.Time) (events.Event, error) {
+	if keyChannel, _, _ := strings.Cut(key, ":"); keyChannel != resolvedChannel {
+		return events.Event{}, fmt.Errorf("gateway: message.in key channel %q is not the resolved account's channel %q", keyChannel, resolvedChannel)
+	}
+	return events.New(KindMessageIn, tenant, acct, key, at,
+		events.MessageIn{ConversationRef: "psid:" + m.SenderID, Text: m.Text, MediaRef: m.MediaRef})
 }
 
 // resolveAccount calls the SECURITY DEFINER function — the gateway's only

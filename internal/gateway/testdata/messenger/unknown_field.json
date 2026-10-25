@@ -1,0 +1,31 @@
+{
+  "object": "page",
+  "future_top_level_field": {"anything": [1, 2, 3]},
+  "entry": [
+    {
+      "id": "1100000000000001",
+      "time": 1761350600123,
+      "standby_hint": true,
+      "messaging": [
+        {
+          "sender": {"id": "7000000000000001"},
+          "recipient": {"id": "1100000000000001"},
+          "timestamp": 1761350600000,
+          "reaction": {"mid": "m_text_0001", "action": "react", "reaction": "love", "emoji": "❤"}
+        },
+        {
+          "sender": {"id": "7000000000000001"},
+          "recipient": {"id": "1100000000000001"},
+          "timestamp": 1761350600100,
+          "message": {
+            "mid": "m_unknown_0001",
+            "text": "Yes please",
+            "quick_reply": {"payload": "CONFIRM"},
+            "nlp": {"entities": {}},
+            "a_field_meta_added_later": {"nested": true}
+          }
+        }
+      ]
+    }
+  ]
+}

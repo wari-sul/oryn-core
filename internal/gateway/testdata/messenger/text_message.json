@@ -1,0 +1,20 @@
+{
+  "object": "page",
+  "entry": [
+    {
+      "id": "1100000000000001",
+      "time": 1761350000123,
+      "messaging": [
+        {
+          "sender": {"id": "7000000000000001"},
+          "recipient": {"id": "1100000000000001"},
+          "timestamp": 1761350000000,
+          "message": {
+            "mid": "m_text_0001",
+            "text": "PJB-BLU-M আছে? Is the blue panjabi in stock?"
+          }
+        }
+      ]
+    }
+  ]
+}

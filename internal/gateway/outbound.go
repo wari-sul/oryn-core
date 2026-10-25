@@ -3,8 +3,10 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"sync"
@@ -77,6 +79,13 @@ func NewRateLimiter(perSecond int, clock Clock) *RateLimiter {
 // Reserve asks to send key through account now. wait = 0: send now (the slot
 // is used). Otherwise come back after wait; key keeps its place in line.
 func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration) {
+	wait, _ = l.ReserveAt(account, key)
+	return wait
+}
+
+// ReserveAt is Reserve that also returns the time the slot was granted (the
+// limiter's own clock reading, the one its window arithmetic used) when wait is 0.
+func (l *RateLimiter) ReserveAt(account uuid.UUID, key string) (wait time.Duration, granted time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock.Now()
@@ -93,7 +102,7 @@ func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration
 	if pos < 0 {
 		if len(a.line) == 0 && room > 0 {
 			a.sent = l.push(a.sent, now)
-			return 0
+			return 0, now
 		}
 		a.line = append(a.line, waiter{key: key})
 		pos = len(a.line) - 1
@@ -101,12 +110,12 @@ func (l *RateLimiter) Reserve(account uuid.UUID, key string) (wait time.Duration
 	if pos < room {
 		a.line = slices.Delete(a.line, pos, pos+1)
 		a.sent = l.push(a.sent, now)
-		return 0
+		return 0, now
 	}
 	at := l.turn(a.sent, now, room, pos)
 	wait = at.Sub(now)
 	a.line[pos].due = at
-	return wait
+	return wait, time.Time{}
 }
 
 // room is how many more sends the window ending now allows.
@@ -179,7 +188,8 @@ type SinkRecord struct {
 	SentAt           time.Time `json:"sent_at"`
 }
 
-// Outbound sends message.out events to the mock channel — a JSON-lines sink —
+// Outbound sends message.out events through the channel account's channel —
+// the mock channel's JSON-lines sink, or an Adapter registered with WithSender —
 // throttled per channel account. Delivery is at-least-once: the send happens
 // before the job's completion commits, so a crash or a failed commit in between
 // sends the message again on retry. Sink records carry the event's dedupe key so
@@ -187,15 +197,35 @@ type SinkRecord struct {
 // so this window is inherent to any sender.
 type Outbound struct {
 	limiter *RateLimiter
-	clock   Clock
+	secrets SecretLookup
+	senders map[string]Adapter // by channel; the mock channel is the sink
+	log     *slog.Logger
 
 	mu   sync.Mutex
 	sink io.Writer
 }
 
-// NewOutbound writes sent messages to sink, one JSON object per line.
+// NewOutbound writes the mock channel's sent messages to sink, one JSON object
+// per line. The sink line's sent_at is the limiter's grant time, so clock is
+// unused (kept so callers do not change).
 func NewOutbound(sink io.Writer, limiter *RateLimiter, clock Clock) *Outbound {
-	return &Outbound{sink: sink, limiter: limiter, clock: clock}
+	return &Outbound{sink: sink, limiter: limiter, senders: map[string]Adapter{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+// WithSender routes the accounts of a.Channel() through a.Send, with the token
+// each account's secret_ref names (resolved by secrets). Call it at startup,
+// before Handle runs. It returns o.
+func (o *Outbound) WithSender(a Adapter, secrets SecretLookup) *Outbound {
+	o.senders[a.Channel()] = a
+	o.secrets = secrets
+	return o
+}
+
+// WithLogger sets the logger for send outcomes (ids and text are masked). It
+// returns o.
+func (o *Outbound) WithLogger(l *slog.Logger) *Outbound {
+	o.log = l
+	return o
 }
 
 // Handle is the queue.Handler for message.out jobs.
@@ -212,17 +242,45 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 		return fmt.Errorf("event tenant %s does not match job tenant %s", ev.TenantID, j.TenantID)
 	}
 	// Send only through an account of the job's own tenant (tx is scoped to it).
-	var ok bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM channel_accounts WHERE tenant_id = $1 AND id = $2)`, j.TenantID, ev.ChannelAccountID).Scan(&ok); err != nil {
+	var channel, secretRef string
+	err = tx.QueryRow(ctx, `SELECT channel, secret_ref FROM channel_accounts WHERE tenant_id = $1 AND id = $2`, j.TenantID, ev.ChannelAccountID).Scan(&channel, &secretRef)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("channel account %s is not the tenant's", ev.ChannelAccountID)
+	}
+	if err != nil {
 		return err
 	}
-	if !ok {
-		return fmt.Errorf("channel account %s is not the tenant's", ev.ChannelAccountID)
+	sender, viaSender := o.senders[channel]
+	if channel != MockChannel && !viaSender {
+		return queue.Permanent(fmt.Errorf("no sender for channel %q (account %s)", channel, ev.ChannelAccountID))
+	}
+	var token string
+	if viaSender {
+		// Before taking a slot: a missing secret must not use up the account's budget.
+		t, err := o.secrets(secretRef)
+		if err != nil {
+			return queue.Permanent(fmt.Errorf("channel account %s token: %w", ev.ChannelAccountID, err))
+		}
+		token = string(t)
 	}
 	// Over the account's budget: run again at this job's turn in the account's
 	// line, without counting an attempt or holding up other accounts' sends.
-	if wait := o.limiter.Reserve(ev.ChannelAccountID, strconv.FormatInt(j.ID, 10)); wait > 0 {
+	wait, granted := o.limiter.ReserveAt(ev.ChannelAccountID, strconv.FormatInt(j.ID, 10))
+	if wait > 0 {
 		return queue.Snooze(wait)
+	}
+	if viaSender {
+		if err := sender.Send(ctx, token, p.ConversationRef, p.Text); err != nil {
+			log := o.log.With("channel", channel, "channel_account_id", ev.ChannelAccountID, "tenant_id", ev.TenantID, "recipient", mask(p.ConversationRef))
+			if IsPermanentSend(err) {
+				log.Warn("gateway: send rejected permanently", "err", err)
+				return queue.Permanent(err)
+			}
+			log.Warn("gateway: send failed; will retry", "err", err)
+			return err
+		}
+		o.log.Info("gateway: message sent", "channel", channel, "channel_account_id", ev.ChannelAccountID, "tenant_id", ev.TenantID, "recipient", mask(p.ConversationRef), "text", mask(p.Text))
+		return nil
 	}
 	line, err := json.Marshal(SinkRecord{
 		EventID:          ev.EventID,
@@ -231,7 +289,7 @@ func (o *Outbound) Handle(ctx context.Context, tx pgx.Tx, j queue.Job) error {
 		ChannelAccountID: ev.ChannelAccountID,
 		ConversationRef:  p.ConversationRef,
 		Text:             p.Text,
-		SentAt:           o.clock.Now().UTC(),
+		SentAt:           granted.UTC(),
 	})
 	if err != nil {
 		return err
