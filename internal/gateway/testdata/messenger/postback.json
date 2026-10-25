@@ -1,0 +1,17 @@
+{
+  "object": "page",
+  "entry": [
+    {
+      "id": "1100000000000001",
+      "time": 1761350400123,
+      "messaging": [
+        {
+          "sender": {"id": "7000000000000001"},
+          "recipient": {"id": "1100000000000001"},
+          "timestamp": 1761350400000,
+          "postback": {"title": "Get Started", "payload": "GET_STARTED"}
+        }
+      ]
+    }
+  ]
+}

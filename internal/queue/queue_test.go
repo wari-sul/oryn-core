@@ -1371,3 +1371,80 @@ func TestSnoozeRequeuesWithoutCountingAttempts(t *testing.T) {
 		}
 	})
 }
+
+// A Permanent error dead-letters the job on the attempt that returned it —
+// whatever MaxAttempts says — rolls the handler's writes back, and never runs
+// the handler again. A plain error with the same budget is still retried.
+func TestPermanentErrorDeadLettersOnFirstAttempt(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		cause := errors.New("channel said no")
+		var calls atomic.Int32
+		rejected := func(ctx context.Context, tx pgx.Tx, j queue.Job) error {
+			calls.Add(1)
+			if _, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, payload) VALUES ($1, 'side-effect', '{}')`, j.TenantID); err != nil {
+				return err
+			}
+			return fmt.Errorf("send: %w", queue.Permanent(cause)) // wrapped further: still permanent
+		}
+		id, _ := enqueue(t, e, tenantA, "perm", "", time.Time{})
+		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 5, Backoff: func(int32) time.Duration { return 0 }})
+		for range 3 {
+			if _, err := c.RunOnce(e.ctx, "perm", rejected); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "dead" || r.attempts != 1 || r.lockedBy != nil || calls.Load() != 1 {
+			t.Fatalf("permanently failed job: %+v after %d calls, want dead after 1 attempt, unlocked", r, calls.Load())
+		}
+		if n := ownerCount(t, e, tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'side-effect'`, tenantA); n != 0 {
+			t.Fatalf("a permanently failed handler's writes were kept (%d rows)", n)
+		}
+
+		// Control: the same budget retries a plain error.
+		id, _ = enqueue(t, e, tenantA, "plain", "", time.Time{})
+		plain := func(context.Context, pgx.Tx, queue.Job) error { return cause }
+		if _, err := c.RunOnce(e.ctx, "plain", plain); err != nil {
+			t.Fatal(err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "queued" || r.attempts != 1 {
+			t.Fatalf("plain failure: %+v, want queued for retry", r)
+		}
+	})
+}
+
+// A permanent failure on a later attempt dead-letters at once too.
+func TestPermanentErrorAfterRetriesDeadLetters(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "perm-late", "", time.Time{})
+		var calls atomic.Int32
+		h := func(context.Context, pgx.Tx, queue.Job) error {
+			if calls.Add(1) < 3 {
+				return errors.New("transient")
+			}
+			return queue.Permanent(errors.New("rejected"))
+		}
+		c := consumer(t, e, queue.Config{Worker: "w", MaxAttempts: 10, Backoff: func(int32) time.Duration { return 0 }})
+		for range 5 {
+			if _, err := c.RunOnce(e.ctx, "perm-late", h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "dead" || r.attempts != 3 || calls.Load() != 3 {
+			t.Fatalf("job: %+v after %d calls, want dead on attempt 3", r, calls.Load())
+		}
+	})
+}
+
+func TestPermanentWrapsAndDetects(t *testing.T) {
+	if queue.Permanent(nil) != nil {
+		t.Fatal("Permanent(nil) must be nil")
+	}
+	cause := errors.New("cause")
+	p := queue.Permanent(cause)
+	if !errors.Is(p, cause) || !queue.IsPermanent(p) || !queue.IsPermanent(fmt.Errorf("ctx: %w", p)) {
+		t.Fatalf("Permanent(%v) = %v: unwrap or detection failed", cause, p)
+	}
+	if queue.IsPermanent(cause) || queue.IsPermanent(nil) || queue.IsPermanent(queue.Snooze(time.Second)) {
+		t.Fatal("a plain error, nil or a snooze must not be permanent")
+	}
+}

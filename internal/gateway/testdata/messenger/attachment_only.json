@@ -1,0 +1,23 @@
+{
+  "object": "page",
+  "entry": [
+    {
+      "id": "1100000000000001",
+      "time": 1761350500123,
+      "messaging": [
+        {
+          "sender": {"id": "7000000000000001"},
+          "recipient": {"id": "1100000000000001"},
+          "timestamp": 1761350500000,
+          "message": {
+            "mid": "m_attach_0001",
+            "attachments": [
+              {"type": "image", "payload": {"url": "https://scontent.xx.fbcdn.net/v/t1.15752-9/screenshot_1.jpg?_nc_cat=100&oh=abc"}},
+              {"type": "image", "payload": {"url": "https://scontent.xx.fbcdn.net/v/t1.15752-9/screenshot_2.jpg?_nc_cat=100&oh=def"}}
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

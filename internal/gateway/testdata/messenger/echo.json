@@ -1,0 +1,22 @@
+{
+  "object": "page",
+  "entry": [
+    {
+      "id": "1100000000000001",
+      "time": 1761350200123,
+      "messaging": [
+        {
+          "sender": {"id": "1100000000000001"},
+          "recipient": {"id": "7000000000000001"},
+          "timestamp": 1761350200000,
+          "message": {
+            "is_echo": true,
+            "app_id": 1234567890,
+            "mid": "m_echo_0001",
+            "text": "Yes, blue M is in stock."
+          }
+        }
+      ]
+    }
+  ]
+}
