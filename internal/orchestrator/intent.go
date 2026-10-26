@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"encoding/json"
 	"strings"
+	"unicode"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
 )
@@ -14,11 +15,24 @@ import (
 // frozen §7.3 machine owns every move (§4 rule 5); a false classification
 // either maps to no event (no transition) or to an event the machine refuses.
 //
-// Matching rule: every keyword is matched as a whole TOKEN (whitespace and
-// punctuation split, lowercased) or — for multi-word phrases — a lowercase
-// substring of the whole text. Token matching keeps "no" from matching
-// "now"/"know" and "ok" from matching "okay"… distinct tokens match distinct
-// intents; substrings keep the long Banglish phrases intact.
+// Matching rule: the text is lowercased and split into TOKENS (runs of
+// letters, combining marks and digits; everything else — whitespace,
+// punctuation, emoji — separates; ZWJ/ZWNJ are dropped so a Bangla conjunct
+// written with or without them is the same token). Every keyword is matched
+// as a whole token; a multi-word phrase matches as a run of consecutive
+// tokens, so it must start and end on token boundaries. There is NO substring
+// fallback: "no" does not match "now"/"know", "na" does not match "nagad" or
+// "Banani", "pack" does not match "packaging", "hobe na" does not match
+// "hobe nai". A single-word entry in a *Phrases list is a whole-token match.
+//
+// Question guard: a message that reads as a question is never Affirm. It is a
+// question when it contains '?' or '？' (U+FF1F), or one of the question words
+// in questionTokens as a whole token ("koto", "kobe", "kemon", "keno", "ki",
+// "naki", "kothay", "কত", "কবে", "কেমন", "কি", "কী"). "total koto hobe?" and
+// "delivery kobe hobe?" carry the affirm token "hobe" but ask something; the
+// checkout affirm-commit decrements stock, so a question must not commit.
+// Deny and Status are unaffected by the guard. A bare "hobe" / "ha hobe"
+// reply still affirms.
 
 // statusKeywords raise the Flow B branch (read-only order status reply; no
 // machine event).
@@ -51,6 +65,13 @@ var denyPhrases = []string{
 	"hobe na", "bad dao", "lagbe na", "nage hobe", "kinbo na",
 }
 
+// questionTokens are the Bangla/Banglish question words; any one as a whole
+// token makes the message a question (see the question guard above).
+var questionTokens = []string{
+	"koto", "kobe", "kemon", "keno", "ki", "naki", "kothay",
+	"কত", "কবে", "কেমন", "কি", "কী",
+}
+
 // Intent is the classified customer message.
 type Intent struct {
 	Status bool
@@ -65,13 +86,13 @@ func Classify(text string) Intent {
 	tokens := tokenize(lower)
 	has := func(list []string) bool {
 		for _, k := range list {
-			if contains(tokens, k) || strings.Contains(lower, k) {
+			if contains(tokens, k) {
 				return true
 			}
 		}
 		return false
 	}
-	phrases := func(list []string) bool { return hasPhrase(list, lower) }
+	phrases := func(list []string) bool { return hasPhrase(list, tokens) }
 	want := Intent{
 		Status: has(statusTokens) || phrases(statusPhrases),
 		Affirm: has(affirmTokens) || phrases(affirmPhrases),
@@ -83,13 +104,37 @@ func Classify(text string) Intent {
 	if want.Deny {
 		want.Affirm = false
 	}
+	// A question is never a confirmation (see the question guard above).
+	if want.Affirm && isQuestion(lower, tokens) {
+		want.Affirm = false
+	}
 	return want
+}
+
+// isQuestion reports whether the message reads as a question: a '?' / '？'
+// anywhere, or a question word as a whole token.
+func isQuestion(lower string, tokens []string) bool {
+	if strings.ContainsAny(lower, "?？") {
+		return true
+	}
+	for _, q := range questionTokens {
+		if contains(tokens, q) {
+			return true
+		}
+	}
+	return false
 }
 
 // HandoverKeyword reports whether the §7.4 code-enforced handover keywords
 // (from the conversation's pinned config) appear in the message — checked
 // FIRST in any non-terminal state (§7.4: a keyword match moves the
 // conversation to escalated and sends handover.message).
+//
+// Same token rule as Classify: a single-word keyword matches a whole token, a
+// multi-word keyword matches a run of consecutive tokens; no substrings
+// ("manager" does not fire on "managerial"). A keyword with no letters, marks
+// or digits at all (an emoji such as "😡") has no tokens to match, so it is
+// matched as a plain substring of the lowercased text.
 func HandoverKeyword(text string, keywords []string) bool {
 	lower := strings.ToLower(text)
 	tokens := tokenize(lower)
@@ -98,25 +143,32 @@ func HandoverKeyword(text string, keywords []string) bool {
 		if k == "" {
 			continue
 		}
-		if contains(tokens, k) || strings.Contains(lower, k) {
+		if kt := tokenize(k); len(kt) > 0 {
+			if hasRun(tokens, kt) {
+				return true
+			}
+		} else if strings.Contains(lower, k) {
 			return true
 		}
 	}
 	return false
 }
 
+// tokenize splits lowercased text into tokens: maximal runs of letters,
+// combining marks (Bangla virama, vowel signs, candrabindu: Mn/Mc) and digits.
+// Everything else separates. ZWJ/ZWNJ (U+200D/U+200C, category Cf) are removed
+// first so they neither split a Bangla word nor make "হ্যাঁ" with and without
+// them differ; keywords and phrases go through the same function.
 func tokenize(lower string) []string {
-	split := func(r rune) bool {
-		switch {
-		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
-			return true
-		// punctuation / emoji separators; Bangla letters stay inside tokens
-		case r < '0' || (r > '9' && r < 'a') || r > 'z':
-			return true
+	lower = strings.Map(func(r rune) rune {
+		if r == '\u200c' || r == '\u200d' {
+			return -1
 		}
-		return false
-	}
-	return strings.FieldsFunc(lower, split)
+		return r
+	}, lower)
+	return strings.FieldsFunc(lower, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsDigit(r)
+	})
 }
 
 func contains(list []string, want string) bool {
@@ -128,9 +180,29 @@ func contains(list []string, want string) bool {
 	return false
 }
 
-func hasPhrase(list []string, lower string) bool {
+// hasPhrase reports whether any phrase occurs in tokens as a run of
+// consecutive whole tokens (a one-word phrase is a plain token match).
+func hasPhrase(list []string, tokens []string) bool {
 	for _, p := range list {
-		if strings.Contains(lower, p) {
+		if hasRun(tokens, tokenize(p)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRun reports whether run occurs in tokens as consecutive elements. An
+// empty run never matches.
+func hasRun(tokens, run []string) bool {
+	if len(run) == 0 {
+		return false
+	}
+	for i := 0; i+len(run) <= len(tokens); i++ {
+		j := 0
+		for j < len(run) && tokens[i+j] == run[j] {
+			j++
+		}
+		if j == len(run) {
 			return true
 		}
 	}
