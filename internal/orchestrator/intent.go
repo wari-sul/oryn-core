@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
 )
@@ -17,22 +18,36 @@ import (
 //
 // Matching rule: the text is lowercased and split into TOKENS (runs of
 // letters, combining marks and digits; everything else — whitespace,
-// punctuation, emoji — separates; ZWJ/ZWNJ are dropped so a Bangla conjunct
-// written with or without them is the same token). Every keyword is matched
-// as a whole token; a multi-word phrase matches as a run of consecutive
-// tokens, so it must start and end on token boundaries. There is NO substring
-// fallback: "no" does not match "now"/"know", "na" does not match "nagad" or
-// "Banani", "pack" does not match "packaging", "hobe na" does not match
-// "hobe nai". A single-word entry in a *Phrases list is a whole-token match.
+// punctuation, emoji — separates; ZWJ/ZWNJ and the variation selectors / keycap
+// mark are dropped so a Bangla conjunct or an emoji written with or without
+// them is the same token, and a token with no letter or digit is ignored).
+// Every keyword is matched as a whole token; a multi-word phrase matches as a
+// run of consecutive tokens, so it must start and end on token boundaries.
+// There is NO substring fallback: "no" does not match "now"/"know", "na" does
+// not match "nagad" or "Banani", "pack" does not match "packaging", "hobe na"
+// does not match "hobe nai". A single-word entry in a *Phrases list is a
+// whole-token match. (Handover keywords are the one deliberate exception: see
+// HandoverKeyword.)
 //
-// Question guard: a message that reads as a question is never Affirm. It is a
-// question when it contains '?' or '？' (U+FF1F), or one of the question words
-// in questionTokens as a whole token ("koto", "kobe", "kemon", "keno", "ki",
-// "naki", "kothay", "কত", "কবে", "কেমন", "কি", "কী"). "total koto hobe?" and
-// "delivery kobe hobe?" carry the affirm token "hobe" but ask something; the
-// checkout affirm-commit decrements stock, so a question must not commit.
-// Deny and Status are unaffected by the guard. A bare "hobe" / "ha hobe"
-// reply still affirms.
+// Affirm is the COMMIT signal: at checkout_collect it commits the order and
+// decrements stock, so it is an allowlist, not a keyword hit. A message is
+// Affirm only when ALL hold:
+//   - it carries no '?' / '？' and no question word (questionTokens, whole
+//     token: "koto", "kobe", "kemon", "keno", "ki", "naki", "kothay", "kto",
+//     "kmn", "kokhon", "kivabe", "কত", "কবে", "কেমন", "কি", "কী", ...);
+//   - Deny is false;
+//   - at least one STRONG affirm token or phrase is present (affirmStrong*);
+//   - EVERY token is in the affirm/filler allowlist (affirmFiller plus the
+//     strong words). A message with any other word ("exchange hobe", "kalke
+//     confirm korbo", "ok wait", "thik ache, Banani te pathan") is not a clean
+//     confirmation; it goes to the LLM turn, which fails safe as a lost sale
+//     and never as a wrong order.
+//
+// Deny is deliberately broader than Affirm, because a false Deny only loses a
+// commit: besides the whole-token refusals it catches a refusal glued onto a
+// verb or need-word ("korbona", "lagbena", "chaina", "নিবোনা"; gluedNegation)
+// and "not", "nai", "nei", "naa", "noo…", "cancel…". Deny clears Affirm. Deny
+// and Status are not affected by the question guard.
 
 // statusKeywords raise the Flow B branch (read-only order status reply; no
 // machine event).
@@ -44,35 +59,94 @@ var statusPhrases = []string{
 	"order number", "order id", "kothay amar order", "track koro", "order er khobor",
 }
 
-// affirmTokens accept the confirmation the checkout quote asks for
-// (checkout_collect state + stored quote). The bare "ache" deliberately is
-// NOT one: every availability question ("r blue L ache?") contains it; the
-// acceptance sense rides the phrases ("thik ache", "order kore dao").
-var affirmTokens = []string{
-	"yes", "yeah", "yeps", "ok", "okay", "confirm", "hae", "হ্যাঁ",
-	"thik", "hobe", "koren", "korbo", "pack", "kori",
+// affirmStrongTokens / affirmStrongPhrases are the words that say "yes, order
+// it" on their own; Affirm needs at least one of them. The bare "ache" is NOT
+// one (every availability question "r blue L ache?" contains it), nor are
+// "hobe", "koren", "korbo", "kinbo": they ride along as filler only.
+var affirmStrongTokens = []string{
+	"ha", "hae", "haa", "haan", "ji", "jee", "yes", "yess", "yeah", "yep", "yeps",
+	"ok", "okk", "okkk", "okay", "okey", "confirm", "confirmed", "thikache",
+	"হ্যাঁ", "হ্যা", "জি", "ওকে", "কনফার্ম",
 }
-var affirmPhrases = []string{
-	"confirm koren", "confirm korbo", "thik ache", "order kore dao",
-	"order ta dao", "kinbo", "nibo", "paiso",
+var affirmStrongPhrases = []string{
+	"thik ache", "ঠিক আছে", "order kore dao", "order kore den",
+	"confirm koren", "confirm korun",
 }
 
-// denyTokens refuse (stay; the agent's reply already asks again).
+// affirmFillerTokens may surround a strong affirm token without spoiling it
+// ("ok bhai confirm koren", "yes please confirm"). Together with the strong
+// tokens and the words of the strong phrases they are the allowlist: every
+// token of an Affirm message must be one of them.
+var affirmFillerTokens = []string{
+	"koren", "korun", "korben", "kore", "den", "din", "dao", "order", "ta", "eta",
+	"thik", "ache", "ase", "hobe", "please", "plz", "pls", "bhai", "vai", "apu",
+	"sir", "accha", "acha", "nibo", "kinbo", "ami",
+	"ঠিক", "আছে", "করুন", "অর্ডার", "দিন", "করে", "দেন", "ভাই", "আপু",
+}
+
+// affirmAllowed is the allowlist as a set (strong tokens, filler, and the
+// words of the strong phrases).
+var affirmAllowed = func() map[string]bool {
+	m := map[string]bool{}
+	for _, list := range [][]string{affirmStrongTokens, affirmFillerTokens} {
+		for _, w := range list {
+			m[w] = true
+		}
+	}
+	for _, p := range affirmStrongPhrases {
+		for _, w := range tokenize(p) {
+			m[w] = true
+		}
+	}
+	return m
+}()
+
+// denyTokens refuse (stay; the agent's reply already asks again). Repeated-o
+// "noo…", "cancel…" (cancelled, canceled) and glued negations are handled in
+// denyToken.
 var denyTokens = []string{
 	"no", "nah", "nope", "na", "না", "cancel", "nao", "niyo", "bad",
+	"not", "nai", "nei", "naa", "dont", "don", "never",
+	"নাই", "নেই", "চাইনা",
 }
 var denyPhrases = []string{
 	"hobe na", "bad dao", "lagbe na", "nage hobe", "kinbo na",
+	"lagbe nai", "dorkar nai", "dorkar na", "দরকার নাই", "দরকার নেই", "দরকার না",
 }
+
+// negSuffixes are the refusal words that get glued onto the end of a verb or
+// need-word ("korbo"+"na"). Longest first is not required: every one is tried.
+var negSuffixes = []string{"nai", "naa", "na", "নাই", "না"}
+
+// negStems are the verbs and need-words a glued negation may follow. The
+// generic rule (negStemEndings) covers the rest of the future/need forms.
+var negStems = map[string]bool{
+	"korbo": true, "korbe": true, "korben": true, "kori": true, "nibo": true, "nebo": true,
+	"nite": true, "lagbe": true, "lage": true, "kinbo": true, "kinbe": true, "hobe": true,
+	"hoy": true, "chai": true, "chaibo": true, "dibo": true, "debo": true, "dite": true,
+	"pabo": true, "jabo": true, "parbo": true, "dorkar": true,
+	"করব": true, "করবো": true, "নিব": true, "নিবো": true, "নেব": true, "নেবো": true,
+	"কিনব": true, "কিনবো": true, "লাগবে": true, "লাগে": true, "হবে": true, "চাই": true,
+	"দিব": true, "দিবো": true, "দেব": true, "দেবো": true, "পাব": true, "পাবো": true,
+	"যাব": true, "যাবো": true, "দরকার": true,
+}
+
+// negStemEndings are the future/polite verb endings a longer stem may end in
+// ("lagbe", "kinbo", "korben", "লাগবে", "নিবো"); the stem needs at least four
+// runes so "bona", "kamna", "banana" never qualify.
+var negStemEndings = []string{"bo", "be", "ben", "বো", "বে", "বেন"}
 
 // questionTokens are the Bangla/Banglish question words; any one as a whole
-// token makes the message a question (see the question guard above).
+// token makes the message a question (see the Affirm rule above).
 var questionTokens = []string{
 	"koto", "kobe", "kemon", "keno", "ki", "naki", "kothay",
-	"কত", "কবে", "কেমন", "কি", "কী",
+	"kto", "kmn", "kno", "koi", "kokhon", "kivabe", "kon", "koydin", "kotodin", "kothai",
+	"কত", "কবে", "কেমন", "কি", "কী", "কখন", "কিভাবে", "কোন", "কেন", "কয়",
 }
 
-// Intent is the classified customer message.
+// Intent is the classified customer message. Affirm is the commit signal and
+// means "a clean confirmation and nothing else" (see the file comment), not
+// "an affirm word occurs".
 type Intent struct {
 	Status bool
 	Affirm bool
@@ -84,31 +158,88 @@ type Intent struct {
 func Classify(text string) Intent {
 	lower := strings.ToLower(text)
 	tokens := tokenize(lower)
-	has := func(list []string) bool {
-		for _, k := range list {
-			if contains(tokens, k) {
+	hasStatus := false
+	for _, k := range statusTokens {
+		if contains(tokens, k) {
+			hasStatus = true
+			break
+		}
+	}
+	want := Intent{
+		Status: hasStatus || hasPhrase(statusPhrases, tokens),
+		Deny:   hasDeny(tokens),
+	}
+	// A refusal is a refusal even when its words also carry an affirm token
+	// ("hobe na", "ok nibona"): Affirm commits the order, so it is only ever
+	// computed for a message that is not refused.
+	want.Affirm = !want.Deny && affirmOnly(lower, tokens)
+	return want
+}
+
+// hasDeny reports whether any token (or phrase) refuses.
+func hasDeny(tokens []string) bool {
+	for _, t := range tokens {
+		if denyToken(t) {
+			return true
+		}
+	}
+	return hasPhrase(denyPhrases, tokens)
+}
+
+// denyToken reports whether one token is a refusal: a denyTokens entry,
+// "cancel…", "noo…" (an n and two or more o), or a glued negation.
+func denyToken(t string) bool {
+	if contains(denyTokens, t) || strings.HasPrefix(t, "cancel") {
+		return true
+	}
+	if len(t) >= 3 && t[0] == 'n' && strings.Trim(t[1:], "o") == "" {
+		return true
+	}
+	return gluedNegation(t)
+}
+
+// gluedNegation reports a refusal glued onto a verb or need-word:
+// "korbona", "nibonaa", "lagbena", "chaina", "কিনবোনা", "লাগবেনা". The stem
+// must be a known verb/need-word (negStems) or a longer word ending in a
+// future/polite verb ending (negStemEndings), so "nagad" (no suffix), "banani"
+// (suffix "ni") and "kamna" (stem "kam") are not refusals.
+func gluedNegation(t string) bool {
+	for _, s := range negSuffixes {
+		stem, ok := strings.CutSuffix(t, s)
+		if !ok || stem == "" {
+			continue
+		}
+		if negStems[stem] {
+			return true
+		}
+		if utf8.RuneCountInString(stem) < 4 {
+			continue
+		}
+		for _, e := range negStemEndings {
+			if strings.HasSuffix(stem, e) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// affirmOnly is the commit gate: a clean confirmation with nothing else in
+// it (see the file comment). The caller has already ruled out Deny.
+func affirmOnly(lower string, tokens []string) bool {
+	if isQuestion(lower, tokens) {
 		return false
 	}
-	phrases := func(list []string) bool { return hasPhrase(list, tokens) }
-	want := Intent{
-		Status: has(statusTokens) || phrases(statusPhrases),
-		Affirm: has(affirmTokens) || phrases(affirmPhrases),
-		Deny:   has(denyTokens) || phrases(denyPhrases),
+	strong := hasPhrase(affirmStrongPhrases, tokens)
+	for _, t := range tokens {
+		if !affirmAllowed[t] {
+			return false
+		}
+		if contains(affirmStrongTokens, t) {
+			strong = true
+		}
 	}
-	// A refusal is a refusal even when its words also carry an affirm token
-	// ("hobe na", "nage hobe"): the checkout affirm-commit reads Affirm, so a
-	// coincidental token must never read as a confirmation.
-	if want.Deny {
-		want.Affirm = false
-	}
-	// A question is never a confirmation (see the question guard above).
-	if want.Affirm && isQuestion(lower, tokens) {
-		want.Affirm = false
-	}
-	return want
+	return strong
 }
 
 // isQuestion reports whether the message reads as a question: a '?' / '？'
@@ -130,45 +261,66 @@ func isQuestion(lower string, tokens []string) bool {
 // FIRST in any non-terminal state (§7.4: a keyword match moves the
 // conversation to escalated and sends handover.message).
 //
-// Same token rule as Classify: a single-word keyword matches a whole token, a
-// multi-word keyword matches a run of consecutive tokens; no substrings
-// ("manager" does not fire on "managerial"). A keyword with no letters, marks
-// or digits at all (an emoji such as "😡") has no tokens to match, so it is
-// matched as a plain substring of the lowercased text.
+// Handover is the one place a prefix is allowed, because a missed handover
+// loses a customer who asked for a person: for a keyword of n tokens the first
+// n-1 tokens must equal consecutive text tokens and the LAST keyword token
+// must be a prefix of the next text token. "manager" fires on "manager",
+// "managerke", "managers" and "managerial" (accepted), not on "submanager";
+// "talk to human" fires on "talk to humans". A keyword with no letters or
+// digits at all (an emoji such as "😡") has no tokens to match, so it is
+// matched as a plain substring of the text (invisible marks stripped from both).
 func HandoverKeyword(text string, keywords []string) bool {
 	lower := strings.ToLower(text)
 	tokens := tokenize(lower)
+	folded := stripInvisible(lower)
 	for _, k := range keywords {
 		k = strings.ToLower(strings.TrimSpace(k))
 		if k == "" {
 			continue
 		}
 		if kt := tokenize(k); len(kt) > 0 {
-			if hasRun(tokens, kt) {
+			if hasRunPrefix(tokens, kt) {
 				return true
 			}
-		} else if strings.Contains(lower, k) {
+		} else if fk := stripInvisible(k); fk != "" && strings.Contains(folded, fk) {
 			return true
 		}
 	}
 	return false
 }
 
-// tokenize splits lowercased text into tokens: maximal runs of letters,
-// combining marks (Bangla virama, vowel signs, candrabindu: Mn/Mc) and digits.
-// Everything else separates. ZWJ/ZWNJ (U+200D/U+200C, category Cf) are removed
-// first so they neither split a Bangla word nor make "হ্যাঁ" with and without
-// them differ; keywords and phrases go through the same function.
-func tokenize(lower string) []string {
-	lower = strings.Map(func(r rune) rune {
-		if r == '\u200c' || r == '\u200d' {
+// stripInvisible removes the code points that carry no word of their own and
+// must not split or distinguish tokens: ZWJ/ZWNJ (U+200D/U+200C, category Cf;
+// Bangla conjuncts), the variation selectors VS15/VS16 (U+FE0E/U+FE0F; emoji
+// vs text presentation) and the combining keycap (U+20E3).
+func stripInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200c', '\u200d', '\ufe0e', '\ufe0f', '\u20e3':
 			return -1
 		}
 		return r
-	}, lower)
-	return strings.FieldsFunc(lower, func(r rune) bool {
+	}, s)
+}
+
+// tokenize splits lowercased text into tokens: maximal runs of letters,
+// combining marks (Bangla virama, vowel signs, candrabindu: Mn/Mc) and digits.
+// Everything else separates. stripInvisible runs first so ZWJ/ZWNJ neither
+// split a Bangla word nor make "হ্যাঁ" with and without them differ, and a
+// lone variation selector (which is category Mn) never becomes a token; a
+// token with no letter or digit is dropped. Keywords and phrases go through
+// the same function.
+func tokenize(lower string) []string {
+	fields := strings.FieldsFunc(stripInvisible(lower), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsDigit(r)
 	})
+	out := fields[:0]
+	for _, f := range fields {
+		if strings.IndexFunc(f, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func contains(list []string, want string) bool {
@@ -203,6 +355,26 @@ func hasRun(tokens, run []string) bool {
 			j++
 		}
 		if j == len(run) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRunPrefix is hasRun with a prefix match on the last element: run[:n-1]
+// equal consecutive tokens and run[n-1] is a prefix of the token after them.
+// An empty run never matches.
+func hasRunPrefix(tokens, run []string) bool {
+	if len(run) == 0 {
+		return false
+	}
+	last := len(run) - 1
+	for i := 0; i+len(run) <= len(tokens); i++ {
+		j := 0
+		for j < last && tokens[i+j] == run[j] {
+			j++
+		}
+		if j == last && strings.HasPrefix(tokens[i+last], run[last]) {
 			return true
 		}
 	}
