@@ -269,6 +269,62 @@ func flowAPurchase(t *testing.T, e env, method string) uuid.UUID {
 	return convID
 }
 
+// TestFlowCheckoutGateBlocksQuestionsAndRefusals: at checkout_collect with a
+// stored quote, a question or a (glued) refusal is NOT a confirmation. The
+// turn goes to the LLM: no order, no stock decrement, no order_commit call,
+// the state stays put. A clean "confirm koren" afterwards still commits once.
+func TestFlowCheckoutGateBlocksQuestionsAndRefusals(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		psid := "psid-gate-" + uuid.NewString()
+		fh := newFlowHarness(t, e, tenantA, chanA, psid)
+		flowAPurchaseOn(fh, "cod")
+		stockBefore := stockOf(t, e, tenantA, variantBlueM)
+
+		for _, text := range []string{
+			"total koto hobe?",
+			"confirm korbona",
+			"ok lagbe nai",
+			"kalke confirm korbo",
+			"ok wait",
+		} {
+			fh.send(text, fake.Step{Reply: "Total 1350 takay. Confirm korben?"})
+			fh.drain()
+
+			convID, state, _ := convByPsid(t, e, tenantA, chanA, psid)
+			if state != o.StateCheckoutCollect {
+				t.Fatalf("after %q = %s, want still checkout_collect", text, state)
+			}
+			if n := countRows(t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1`); n != 0 {
+				t.Fatalf("after %q: orders = %d, want 0", text, n)
+			}
+			if got := stockOf(t, e, tenantA, variantBlueM); got != stockBefore {
+				t.Fatalf("after %q: stock = %d, want untouched %d", text, got, stockBefore)
+			}
+			if n := countRows(t, e, tenantA,
+				`SELECT count(*) FROM agent_turns WHERE tenant_id = $1 AND tool_calls::text LIKE $2`, "%order_commit%"); n != 0 {
+				t.Fatalf("after %q: %d agent_turns carry an order_commit call, want 0", text, n)
+			}
+			if _, _, _, provider, _ := latestTurn(t, e, tenantA, convID); provider == "orchestrator" {
+				t.Fatalf("after %q the turn was decided in code (provider %q), want the LLM turn", text, provider)
+			}
+		}
+
+		// The positive control: a clean confirmation commits exactly once.
+		fh.send("confirm koren")
+		fh.drain()
+		convID, state, _ := convByPsid(t, e, tenantA, chanA, psid)
+		if state != o.StateConfirmed {
+			t.Fatalf("after confirm koren = %s, want confirmed", state)
+		}
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1 AND conversation_id = $2`, convID); n != 1 {
+			t.Errorf("orders after confirm koren = %d, want 1", n)
+		}
+		if got := stockOf(t, e, tenantA, variantBlueM); got != stockBefore-1 {
+			t.Errorf("stock after confirm koren = %d, want %d", got, stockBefore-1)
+		}
+	})
+}
+
 func TestFlowACODEndToEnd(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		convID := flowAPurchase(t, e, "cod")
