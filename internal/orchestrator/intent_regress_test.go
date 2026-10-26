@@ -145,6 +145,7 @@ func TestClassifyAffirm(t *testing.T) {
 		"অর্ডার কনফার্ম করুন", "order kore den", "order kore dao", "confirm koren",
 		"yes confirm", "yes, please confirm", "ok bhai confirm koren", "OK!", "Yes.",
 		"hae kinbo", "yes thik ache", "ha hobe", "ok ami nibo",
+		"thik ase", "order koren", "order ta dao", "confirm koro", "yes confirm the order",
 	} {
 		t.Run(text, func(t *testing.T) {
 			got := Classify(text)
@@ -204,7 +205,7 @@ func TestTokenizeBangla(t *testing.T) {
 	}
 }
 
-func TestHandoverKeywordPrefixOfLastToken(t *testing.T) {
+func TestHandoverKeywordInflectedLastToken(t *testing.T) {
 	cases := []struct {
 		name     string
 		text     string
@@ -223,7 +224,19 @@ func TestHandoverKeywordPrefixOfLastToken(t *testing.T) {
 		{"refund past tense and question", "refunded?", []string{"refund"}, true},
 		{"refund suffix", "refundta koben", []string{"refund"}, true},
 		{"seeded keywords together", "refundta koben", []string{"manager", "human", "complaint", "refund"}, true},
-		{"longer word with the keyword inside is accepted", "managerial", []string{"manager"}, true},
+		{"managerial is not an inflection", "managerial", []string{"manager"}, false},
+		{"humanity is not an inflection", "humanity", []string{"human"}, false},
+		{"humanity after a multi-word keyword", "talk to humanity", []string{"talk to human"}, false},
+		{"refundable is not an inflection", "eta ki refundable?", []string{"refund"}, false},
+		{"helpful", "very helpful, thanks", []string{"help"}, false},
+		{"personal", "personal use er jonno", []string{"person"}, false},
+		{"administration", "administration", []string{"admin"}, false},
+		{"ownership", "ownership", []string{"owner"}, false},
+		{"callback", "callback", []string{"call"}, false},
+		{"managerer", "managerer sathe", []string{"manager"}, true},
+		{"bangla genitive suffix", "ম্যানেজারের সাথে", []string{"ম্যানেজার"}, true},
+		{"bangla plural suffix", "ম্যানেজাররা", []string{"ম্যানেজার"}, true},
+		{"bangla unrelated continuation", "ম্যানেজারিয়াল", []string{"ম্যানেজার"}, false},
 		{"keyword only as a suffix of the token", "submanager", []string{"manager"}, false},
 		{"keyword in the middle of the token", "xmanagerx", []string{"manager"}, false},
 		{"truncated keyword", "manag er sathe kotha bolbo", []string{"manager"}, false},
@@ -254,5 +267,41 @@ func TestHandoverKeywordPrefixOfLastToken(t *testing.T) {
 				t.Errorf("HandoverKeyword(%q, %q) = %v, want %v", c.text, c.keywords, got, c.want)
 			}
 		})
+	}
+}
+
+// The Affirm allowlist must never contain a word that refuses or asks: a
+// future filler such as "na" or "ki" would reopen the commit gate. Deny and
+// the question words are also checked in Classify, but this pins the lists
+// themselves (T11 reuses them).
+func TestAffirmAllowlistInvariants(t *testing.T) {
+	for w := range affirmAllowed {
+		if denyToken(w) {
+			t.Errorf("allowlisted %q is a deny token", w)
+		}
+		if contains(questionTokens, w) {
+			t.Errorf("allowlisted %q is a question word", w)
+		}
+	}
+	for _, p := range affirmStrongPhrases {
+		for _, w := range tokenize(p) {
+			if denyToken(w) {
+				t.Errorf("strong phrase %q has deny token %q", p, w)
+			}
+			if contains(questionTokens, w) {
+				t.Errorf("strong phrase %q has question word %q", p, w)
+			}
+		}
+		if hasDeny(tokenize(p)) {
+			t.Errorf("strong phrase %q reads as Deny", p)
+		}
+		if got := Classify(p); !got.Affirm {
+			t.Errorf("strong phrase %q does not classify as Affirm: %+v", p, got)
+		}
+	}
+	for _, w := range affirmStrongTokens {
+		if got := Classify(w); !got.Affirm {
+			t.Errorf("strong token %q does not classify as Affirm: %+v", w, got)
+		}
 	}
 }

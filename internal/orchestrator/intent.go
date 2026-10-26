@@ -48,6 +48,13 @@ import (
 // verb or need-word ("korbona", "lagbena", "chaina", "নিবোনা"; gluedNegation)
 // and "not", "nai", "nei", "naa", "noo…", "cancel…". Deny clears Affirm. Deny
 // and Status are not affected by the question guard.
+//
+// Defence in depth: the allowlist alone already rejects every refusal and
+// question word (none of them is an allowed token), so the Deny check and the
+// question words are a second layer. T11 reuses these lists, and
+// TestAffirmAllowlistInvariants pins that no allowlisted word is a deny token or
+// a question word, so a future filler such as "na" or "ki" cannot reopen the
+// gate.
 
 // statusKeywords raise the Flow B branch (read-only order status reply; no
 // machine event).
@@ -69,8 +76,8 @@ var affirmStrongTokens = []string{
 	"হ্যাঁ", "হ্যা", "জি", "ওকে", "কনফার্ম",
 }
 var affirmStrongPhrases = []string{
-	"thik ache", "ঠিক আছে", "order kore dao", "order kore den",
-	"confirm koren", "confirm korun",
+	"thik ache", "thik ase", "ঠিক আছে", "order kore dao", "order kore den",
+	"order koren", "order ta dao", "confirm koren", "confirm korun", "confirm koro",
 }
 
 // affirmFillerTokens may surround a strong affirm token without spoiling it
@@ -80,7 +87,7 @@ var affirmStrongPhrases = []string{
 var affirmFillerTokens = []string{
 	"koren", "korun", "korben", "kore", "den", "din", "dao", "order", "ta", "eta",
 	"thik", "ache", "ase", "hobe", "please", "plz", "pls", "bhai", "vai", "apu",
-	"sir", "accha", "acha", "nibo", "kinbo", "ami",
+	"sir", "accha", "acha", "nibo", "kinbo", "ami", "the",
 	"ঠিক", "আছে", "করুন", "অর্ডার", "দিন", "করে", "দেন", "ভাই", "আপু",
 }
 
@@ -261,12 +268,13 @@ func isQuestion(lower string, tokens []string) bool {
 // FIRST in any non-terminal state (§7.4: a keyword match moves the
 // conversation to escalated and sends handover.message).
 //
-// Handover is the one place a prefix is allowed, because a missed handover
-// loses a customer who asked for a person: for a keyword of n tokens the first
-// n-1 tokens must equal consecutive text tokens and the LAST keyword token
-// must be a prefix of the next text token. "manager" fires on "manager",
-// "managerke", "managers" and "managerial" (accepted), not on "submanager";
-// "talk to human" fires on "talk to humans". A keyword with no letters or
+// Handover is the one place a token may carry a suffix, because a missed
+// handover loses a customer who asked for a person: for a keyword of n tokens
+// the first n-1 tokens must equal consecutive text tokens and the LAST text
+// token must equal the keyword's last token or that token plus one of
+// inflectionSuffixes. "manager" fires on "manager", "managerke", "managers"
+// and "managerer", not on "managerial" or "submanager"; "talk to human" fires
+// on "talk to humans", not on "talk to humanity". A keyword with no letters or
 // digits at all (an emoji such as "😡") has no tokens to match, so it is
 // matched as a plain substring of the text (invisible marks stripped from both).
 func HandoverKeyword(text string, keywords []string) bool {
@@ -279,7 +287,7 @@ func HandoverKeyword(text string, keywords []string) bool {
 			continue
 		}
 		if kt := tokenize(k); len(kt) > 0 {
-			if hasRunPrefix(tokens, kt) {
+			if hasRunInflected(tokens, kt) {
 				return true
 			}
 		} else if fk := stripInvisible(k); fk != "" && strings.Contains(folded, fk) {
@@ -361,10 +369,22 @@ func hasRun(tokens, run []string) bool {
 	return false
 }
 
-// hasRunPrefix is hasRun with a prefix match on the last element: run[:n-1]
-// equal consecutive tokens and run[n-1] is a prefix of the token after them.
-// An empty run never matches.
-func hasRunPrefix(tokens, run []string) bool {
+// inflectionSuffixes are the English and Banglish/Bangla endings a handover
+// keyword's last token may carry in the customer's text: plurals and tenses
+// ("managers", "refunded"), possessives and case markers ("managerer",
+// "humanke", "complaintta"). A fixed list, not an open prefix, so unrelated
+// words that merely start with the keyword ("managerial", "humanity",
+// "refundable", "helpful", "personal", "callback") do not escalate.
+var inflectionSuffixes = []string{
+	"s", "es", "ed", "er", "ere", "ke", "ta", "ti", "re", "ra", "der",
+	"কে", "এর", "ের", "টা", "টি", "রা", "রে", "দের",
+}
+
+// hasRunInflected is hasRun with an inflected match on the last element:
+// run[:n-1] equal consecutive tokens and the token after them is run[n-1]
+// itself or run[n-1] plus one of inflectionSuffixes. An empty run never
+// matches.
+func hasRunInflected(tokens, run []string) bool {
 	if len(run) == 0 {
 		return false
 	}
@@ -374,7 +394,11 @@ func hasRunPrefix(tokens, run []string) bool {
 		for j < last && tokens[i+j] == run[j] {
 			j++
 		}
-		if j == last && strings.HasPrefix(tokens[i+last], run[last]) {
+		if j != last {
+			continue
+		}
+		suffix, ok := strings.CutPrefix(tokens[i+last], run[last])
+		if ok && (suffix == "" || contains(inflectionSuffixes, suffix)) {
 			return true
 		}
 	}
