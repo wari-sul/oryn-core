@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 )
 
 // ErrConflict is returned when Save's optimistic check fails: another save

@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
 )
 
 // Runner is the per-turn agent execution the orchestrator handler hangs off

@@ -19,9 +19,9 @@ import (
 
 	"github.com/google/uuid"
 
-	fake "github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/fake"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
+	fake "github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers/fake"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
 )
 
 // bearer is the Authorization header for the static admin token.

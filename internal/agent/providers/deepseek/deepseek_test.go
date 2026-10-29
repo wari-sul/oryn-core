@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
 )
 
 // chatBody mirrors what the provider must POST (asserted in the tool-call

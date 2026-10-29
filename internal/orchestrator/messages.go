@@ -10,10 +10,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 )
 
 // Messages persistence (§8 T9): core persists every inbound and outbound

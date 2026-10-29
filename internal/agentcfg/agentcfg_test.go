@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
 )
 
 // valid returns a valid v1 config to mutate in tests: the platform default,

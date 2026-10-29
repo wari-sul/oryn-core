@@ -8,11 +8,11 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	fake "github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/fake"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	o "github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	fake "github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers/fake"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	o "github.com/wari-sul/orphis-agent-v2-backend/internal/orchestrator"
 )
 
 // scriptedRunner is the T7 turn runner the handler tests use: the fake

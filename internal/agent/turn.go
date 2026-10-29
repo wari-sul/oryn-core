@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
 )
 
 // DefaultMaxSteps is the tool-call loop's step budget: one Complete call

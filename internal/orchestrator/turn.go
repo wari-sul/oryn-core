@@ -9,12 +9,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 // guardrailStateKeys are the conversations.state keys whose content passes

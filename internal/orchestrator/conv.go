@@ -10,8 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
 )
 
 // Conv is one row of conversations, loaded for a turn.

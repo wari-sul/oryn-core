@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
 )
 
 // Defaults (§11): the key and model come from the environment — the code has

@@ -20,10 +20,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 )
 
 // Job kinds are the §7.1 event types the gateway enqueues and consumes.

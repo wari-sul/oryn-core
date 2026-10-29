@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
 )
 
 // dataHeader fences the tenant's own text as DATA: everything the config

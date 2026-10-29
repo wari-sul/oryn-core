@@ -9,8 +9,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
 )
 
 // transcriptLine is one JSONL line of a conversation's transcript

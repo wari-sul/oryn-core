@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/window"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/window"
 )
 
 var last = time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)
