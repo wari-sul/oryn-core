@@ -34,9 +34,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/gateway"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/gateway"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 )
 
 // defaultGatewayURL is GATEWAY_URL's default (BUILD-PLAN §11): the gateway

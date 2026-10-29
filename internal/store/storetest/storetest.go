@@ -24,7 +24,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 )
 
 // DefaultURL mirrors .env.example; the Makefile applies the same fallback.

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
 )
 
 // The two golden configs mirror the seed's two tenants (§8 T7's golden test:

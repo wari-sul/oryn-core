@@ -38,7 +38,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 )
 
 // Movement kinds for manual adjustments (CONCEPT §4.2) — stored as

@@ -13,11 +13,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 // LockRetryDelay is the snooze a turn takes when the conversation's advisory

@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
 )
 
 var (

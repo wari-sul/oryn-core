@@ -108,7 +108,7 @@ provider: fake
 ## Repo layout
 
 ```
-orhis-agent-v2-backend/
+orphis-agent-v2-backend/
 ├─ cmd/
 │  ├─ gateway/main.go        # HTTP webhook in + outbound sender
 │  ├─ core/main.go           # workers + agent runtime + orchestrator + console HTTP

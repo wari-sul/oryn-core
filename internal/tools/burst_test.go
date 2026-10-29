@@ -13,8 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 // TestBurstExactlyTwenty is CP2 (§9): seed stock 20 for one variant, fire 100

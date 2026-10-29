@@ -18,12 +18,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	o "github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
+	"github.com/wari-sul/orphis-agent-v2-backend/fixtures"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	o "github.com/wari-sul/orphis-agent-v2-backend/internal/orchestrator"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
 )
 
 var (

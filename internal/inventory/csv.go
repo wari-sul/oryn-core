@@ -19,8 +19,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/db"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 )
 
 // Row actions recorded in csv_import_rows.

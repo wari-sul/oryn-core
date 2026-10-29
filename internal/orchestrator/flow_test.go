@@ -15,12 +15,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	fake "github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/fake"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	o "github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	fake "github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers/fake"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	o "github.com/wari-sul/orphis-agent-v2-backend/internal/orchestrator"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 // Flow A/B end-to-end (T9, BUILD-PLAN §8): the seeded Flash Sale Panjabi and

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
 )
 
 // repoRoot is the module root: fixture paths resolve from this file's own

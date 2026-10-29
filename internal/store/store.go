@@ -13,7 +13,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver for Migrate
 	"github.com/pressly/goose/v3"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/migrations"
+	"github.com/wari-sul/orphis-agent-v2-backend/migrations"
 )
 
 // AppRole is the NOLOGIN, NOBYPASSRLS role all app queries run as (migration 0001).

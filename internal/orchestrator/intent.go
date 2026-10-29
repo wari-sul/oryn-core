@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
 )
 
 // Customer-intent classification and turn-outcome → §7.3 event resolution

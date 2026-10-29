@@ -42,8 +42,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/console"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/console"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 )
 
 // demoLines are the four customer messages of the scripted Flow A walk (the

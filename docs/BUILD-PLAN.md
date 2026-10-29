@@ -55,7 +55,7 @@ All commands run from repo root, `make test` green:
 ## 5. Repo layout (create exactly this)
 
 ```
-orhis-agent-v2-backend/     # repo root (= working directory)
+orphis-agent-v2-backend/     # repo root (= working directory)
 ├─ cmd/
 │  ├─ gateway/main.go        # HTTP webhook in + outbound sender
 │  ├─ core/main.go           # workers + agent runtime + orchestrator + console HTTP (T15–T18)
@@ -194,7 +194,7 @@ Transitions are **explicit code** (table-driven), triggered by (a) tool results,
 |---|---|
 
 **T1 · Repo scaffold, CI, compose** — [S]
-Deliverable: layout §5, **on top of the existing git repo — already initialized with remote `origin` (`wari-sul/orhis-agent-v2-backend`) and commit `97f69e4`; do NOT re-init.** Keep existing `AGENTS.md`, `CLAUDE.md`, `docs/`, `.gitignore`, `README.md`; `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §5 (layout) + `AGENTS.md`, with `migrate`/`simulate`/`burst`/`smoke-live` as stubs (each prints "not implemented — lands in T<n>" and **exits 1**; a stub must never look like success); `.env.example`; extend README with run instructions.
+Deliverable: layout §5, **on top of the existing git repo — already initialized with remote `origin` (`wari-sul/orphis-agent-v2-backend`) and commit `97f69e4`; do NOT re-init.** Keep existing `AGENTS.md`, `CLAUDE.md`, `docs/`, `.gitignore`, `README.md`; `docker-compose.yml` (postgres:16, redis:7); Makefile — full command surface from §5 (layout) + `AGENTS.md`, with `migrate`/`simulate`/`burst`/`smoke-live` as stubs (each prints "not implemented — lands in T<n>" and **exits 1**; a stub must never look like success); `.env.example`; extend README with run instructions.
 Acceptance: `make up` works from a clean clone; `make test` passes (may be trivial); CI workflow runs `make test` on push.
 
 **T2 · Schema + RLS + sqlc** — [M]

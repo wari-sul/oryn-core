@@ -11,9 +11,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
+	"github.com/wari-sul/orphis-agent-v2-backend/fixtures"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
 )
 
 var internalTenant = uuid.MustParse("a0000000-0000-4000-8000-000000000001")

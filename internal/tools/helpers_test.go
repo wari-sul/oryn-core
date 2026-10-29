@@ -16,10 +16,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/fixtures"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/fixtures"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 // The fixture ids the tools tests ride on (fixtures/catalog_seed.json): tenant

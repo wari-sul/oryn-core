@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/gateway"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/gateway"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 )
 
 func main() {

@@ -22,17 +22,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/deepseek"
-	fake "github.com/wari-sul/orhis-agent-v2-backend/internal/agent/providers/fake"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/console"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/events"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/orchestrator"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers/deepseek"
+	fake "github.com/wari-sul/orphis-agent-v2-backend/internal/agent/providers/fake"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/console"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/orchestrator"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
 )
 
 func main() {

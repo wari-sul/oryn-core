@@ -4,7 +4,7 @@
 
 ## What this repo is
 
-**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 shipped (all 14 cards T1–T9, T14–T18 merged; test inbox + admin console live)**; next is Sprint 2 (T10 → T20 → T23 → T19B → T22 → T24 → T11 → T12 → T13; T21 and T19A merged; BUILD-PLAN §8b v1.8). Live progress is the GitHub project “Orphis v2 · Sprint 1” and the Sprint 1 (closed) / Sprint 2 milestones. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orhis-agent-v2-backend` (private; remote `origin`).
+**Orphis** — a multi-tenant AI sales & support agent platform for social-commerce merchants (Bangladesh pilot; Facebook Messenger first). Status: **Sprint 1 shipped (all 14 cards T1–T9, T14–T18 merged; test inbox + admin console live)**; next is Sprint 2 (T10 → T20 → T23 → T19B → T22 → T24 → T11 → T12 → T13; T21 and T19A merged; BUILD-PLAN §8b v1.8). Live progress is the GitHub project “Orphis v2 · Sprint 1” and the Sprint 1 (closed) / Sprint 2 milestones. The spec set in `docs/` is complete and audited. Repo: `wari-sul/orphis-agent-v2-backend` (private; remote `origin`).
 
 > **Predecessors (obsolete — do not use):** `wari-sul/orphis-ai-agent`, `wari-sul/orphis-web`, and `wari-sul/orphis-integration-engine` (planning/scaffold only, Sep 2026) are abandoned, unfinished earlier attempts. This project is a **fresh build** — never extend, import, or copy from the predecessor repos. Reference them only if the human explicitly asks for a historical comparison.
 

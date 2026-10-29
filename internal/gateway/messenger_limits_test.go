@@ -13,9 +13,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/gateway"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/obs"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/gateway"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
 )
 
 type evSpec struct{ page, sender, mid, text string }

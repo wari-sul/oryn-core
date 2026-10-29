@@ -12,9 +12,9 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/gateway"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/queue"
-	"github.com/wari-sul/orhis-agent-v2-backend/internal/store/storetest"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/gateway"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
 )
 
 func TestParseWebhookOverFixtures(t *testing.T) {
