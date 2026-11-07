@@ -420,3 +420,36 @@ Append-only; earlier findings are not reworded. Resolves the T19 prerequisite in
 - **Consequence:** the P0-2 safeguards — pending-news re-engagement, checkout expectation-setting, SMS fallback (`CONCEPT.md` §4.8) — apply to Messenger from the first real deployment, not only to Instagram/WhatsApp. A merchant who confirms the next morning is usually outside the window.
 - **Resolution:** `CONCEPT.md` v0.8 §12 corrected; `BUILD-PLAN.md` T19 card updated. No frozen interface touched.
 - **Not independently confirmed (re-verify at T19 start):** the retirement of the `POST_PURCHASE_UPDATE` / `ACCOUNT_UPDATE` / `CONFIRMED_EVENT_UPDATE` tags (reported effective 2026-04-27), and the details of the `UTILITY` template path, one-time notification and marketing opt-in.
+
+---
+
+## 16. Addendum — architecture and plan review (Nov 2026)
+
+Append-only; earlier findings are not reworded. A read-only review of the shipped code (`main` at `5d92ff7`) against CONCEPT v0.10 and BUILD-PLAN v1.8, run as two independent passes (a code-vs-spec trace and a strategy review), with every finding below re-checked by hand. It drives BUILD-PLAN v1.9.
+
+**Verdict:** the infrastructure holds — the Postgres jobs queue (claim via SKIP LOCKED, enqueue in the business transaction), the gateway/core split, the RLS model with SECURITY DEFINER functions as the only cross-tenant path, the state machine owning commerce state, `order_commit` kept away from the model, per-conversation config pinning. Nothing structural changes. The risk is in the conversation path, core concurrency and pilot operations.
+
+### 16.1 Findings
+
+| Id | Sev | Finding (evidence) | Disposition |
+|---|---|---|---|
+| F1 | P1 | The agent sees only the batch-closing message, no history: `internal/orchestrator/turn.go:92` passes one `RoleUser` message although `agent.Runner.Run` accepts a history. Fragmented customer messages (normal on Messenger) lose context. | T25 (5) |
+| F2 | P1 | Intent is classified on the batch-closing message only (`flow.go:102`); earlier batch members are rolled back with the snooze and run later, possibly after a commit and in a new conversation. Same as issue #66. | T25 (1)(2) |
+| F3 | P1 | An affirm at `checkout_collect` commits whenever `commitReady` holds (`flow.go:119`, `flow.go:561`), whatever question it answered. `commitReady` checks only that quote, contact and one price snapshot exist. Same as issue #67. | T25 (3) |
+| F4 | P2 | No NFC normalisation before tokenising (`intent.go` `tokenize`); canonically equivalent Bangla misses keywords. Fails safe today. Issue #65. | T25 (4) |
+| F5 | P1 | Core runs one `message.in` consumer with `BatchSize` 1 (`cmd/core/main.go:166`, `internal/queue/queue.go:137`); every conversation waits behind each provider call, which also runs inside the outcome transaction holding a pooled connection and the conversation row lock. Incompatible with T11's 300 concurrent customers. | T26 |
+| F6 | P2 | Guardrail digit containment joins all digit runs of a source (`internal/agent/guardrail.go:61`), so a claim can match across two numbers. Issue #42. | already in T20 |
+| F7 | P2 | A provider error after its one retry fails the job; it is retried to `MaxAttempts` and dead-lettered with no reply to the customer. | T26 (3) |
+| F8 | P1 (pilot) | Nobody is told when a conversation is escalated or an order awaits payment verification; the staff inbox is v1.5. | T27 (1) |
+| F9 | P2 (pilot) | Four Prometheus metrics exist (`internal/obs/metrics.go`), none for queue depth/age, dead letters, provider errors/latency, tokens, guardrail trips or window-blocked sends. | T27 (2) |
+| F10 | P1 (pilot) | No backup or restore drill exists (CONCEPT §10 plan only); BUILD-PLAN §6's open item (the app pool can `RESET ROLE`) is still open. | T27 (3)(4) |
+| F11 | P3 | A claimed job holds a ~7 min run lease from start (`queue.go:531`), so a crashed worker's job waits that long to be reclaimed. Issue #9. | T26 (4) if needed, else stays #9 |
+| F12 | P3 | Conversation lock key is the 32-bit `hashtext(conversation_id)` (`conv.go:244`); collisions cause spurious snoozes at scale, never incorrect results. | follow-up issue |
+| F13 | P3 | `order_commit` enqueues `order.followup` jobs nothing consumes (`internal/tools/order.go:254`). | already in T10 |
+
+### 16.2 Plan
+
+- **Sequence (v1.9):** T10 → T25 → T20 → T26 → T11 → T12 → T23 → T19 phase B → T22 → T13 → T27. T11/T12 move ahead of new features so they serve as the end-to-end regression and load harness for the cards after them. T19 phase B stays late: it is calendar-bound on the Meta app, which should be started now.
+- **T24 deferred:** a member-discount and profile design without one merchant's input is premature; T20's `phone_e164` keeps the join key it needs.
+- **Before pilot, not carded yet:** model-proposed intent for non-commit intents (the model emits a structured intent proposal; code validates it against the current state and the machine applies or refuses), keeping commit keyword- and machine-only so an error costs a lost sale, never a wrong order. Decide after T11 shows where the keyword lists fail.
+- **Process notes (no rule change in this addendum):** design/docs PRs and simulator fixtures could run as lanes parallel to the single code writer, since neither touches the §10 full-review set; task cards could carry guarantees and acceptance only, with mechanism in package `doc.go` files. Both are for the human to decide.
