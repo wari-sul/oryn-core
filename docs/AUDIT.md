@@ -444,7 +444,7 @@ Append-only; earlier findings are not reworded. A read-only review of the shippe
 | F9 | P2 (pilot) | Four Prometheus metrics exist (`internal/obs/metrics.go`), none for queue depth/age, dead letters, provider errors/latency, tokens, guardrail trips or window-blocked sends. | T27 (2) |
 | F10 | P1 (pilot) | No backup or restore drill exists (CONCEPT §10 plan only); BUILD-PLAN §6's open item (the app pool can `RESET ROLE`) is still open. | T27 (3)(4) |
 | F11 | P3 | A claimed job holds a ~7 min run lease from start (`queue.go:531`), so a crashed worker's job waits that long to be reclaimed. Issue #9. | T26 (4) if needed, else stays #9 |
-| F12 | P3 | Conversation lock key is the 32-bit `hashtext(conversation_id)` (`conv.go:244`); collisions cause spurious snoozes at scale, never incorrect results. | follow-up issue |
+| F12 | P3 | Conversation lock key is the 32-bit `hashtext(conversation_id)` (`conv.go:244`); collisions cause spurious snoozes at scale, never incorrect results. | follow-up #70 |
 | F13 | P3 | `order_commit` enqueues `order.followup` jobs nothing consumes (`internal/tools/order.go:254`). | already in T10 |
 
 ### 16.2 Plan
@@ -452,4 +452,5 @@ Append-only; earlier findings are not reworded. A read-only review of the shippe
 - **Sequence (v1.9):** T10 → T25 → T20 → T26 → T11 → T12 → T23 → T19 phase B → T22 → T13 → T27. T11/T12 move ahead of new features so they serve as the end-to-end regression and load harness for the cards after them. T19 phase B stays late: it is calendar-bound on the Meta app, which should be started now.
 - **T24 deferred:** a member-discount and profile design without one merchant's input is premature; T20's `phone_e164` keeps the join key it needs.
 - **Before pilot, not carded yet:** model-proposed intent for non-commit intents (the model emits a structured intent proposal; code validates it against the current state and the machine applies or refuses), keeping commit keyword- and machine-only so an error costs a lost sale, never a wrong order. Decide after T11 shows where the keyword lists fail.
+- **Issue #64 stays backlog** (variant-match specificity, SKU substring match, Bangla digits in attrs): each case fails safe to an LLM turn; its digit item reuses T20's normaliser once that lands.
 - **Process notes (no rule change in this addendum):** design/docs PRs and simulator fixtures could run as lanes parallel to the single code writer, since neither touches the §10 full-review set; task cards could carry guarantees and acceptance only, with mechanism in package `doc.go` files. Both are for the human to decide.
