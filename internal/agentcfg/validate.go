@@ -29,11 +29,11 @@ func (es ValidationErrors) Error() string {
 
 // Enums and caps are the §7.4 contract; each rule names its field.
 var (
-	toneEnum    = map[string]bool{"friendly": true, "formal": true, "playful": true}
-	emojiEnum   = map[string]bool{"none": true, "light": true, "rich": true}
-	languageEnum = map[string]bool{"auto": true, "bn": true, "banglish": true, "en": true}
-	methodEnum  = map[string]bool{"cod": true, "bkash": true, "nagad": true, "bank": true}
-	prepayEnum  = map[string]bool{"none": true, "delivery_charge": true, "full": true}
+	toneEnum          = map[string]bool{"friendly": true, "formal": true, "playful": true}
+	emojiEnum         = map[string]bool{"none": true, "light": true, "rich": true}
+	languageEnum      = map[string]bool{"auto": true, "bn": true, "banglish": true, "en": true}
+	methodEnum        = map[string]bool{"cod": true, "bkash": true, "nagad": true, "bank": true}
+	prepayEnum        = map[string]bool{"none": true, "delivery_charge": true, "full": true}
 	unknownAnswerEnum = map[string]bool{"say_not_listed": true, "escalate": true}
 
 	// required_fields ⊆ contactFields, and §7.4 mandates phone + address —

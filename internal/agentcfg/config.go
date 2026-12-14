@@ -27,12 +27,12 @@ type Config struct {
 }
 
 type Agent struct {
-	Name          string `json:"name"`           // display persona name; ≤ 64 chars
-	Disclosure    string `json:"disclosure"`     // required — never a deceptive persona (CONCEPT §12); ≤ 512 chars
-	Tone          string `json:"tone"`           // "friendly" | "formal" | "playful"
-	Emoji         string `json:"emoji"`          // "none" | "light" | "rich"
-	Language      string `json:"language"`       // "auto" | "bn" | "banglish" | "en"
-	Greeting      string `json:"greeting"`       // ≤ 512 chars
+	Name          string `json:"name"`            // display persona name; ≤ 64 chars
+	Disclosure    string `json:"disclosure"`      // required — never a deceptive persona (CONCEPT §12); ≤ 512 chars
+	Tone          string `json:"tone"`            // "friendly" | "formal" | "playful"
+	Emoji         string `json:"emoji"`           // "none" | "light" | "rich"
+	Language      string `json:"language"`        // "auto" | "bn" | "banglish" | "en"
+	Greeting      string `json:"greeting"`        // ≤ 512 chars
 	MaxReplyChars int    `json:"max_reply_chars"` // 100–2000; default 600
 }
 

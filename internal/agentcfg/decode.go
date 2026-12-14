@@ -12,7 +12,7 @@ import (
 // Paths ending in [] are arrays of objects; their elements carry the same key
 // rule. Scalar arrays (required_fields, keywords, banned_topics) need no entry.
 var objectFields = map[string]map[string]bool{
-	"": {"schema": true, "agent": true, "business": true, "commerce": true, "knowledge": true, "handover": true, "guardrails": true},
+	"":                           {"schema": true, "agent": true, "business": true, "commerce": true, "knowledge": true, "handover": true, "guardrails": true},
 	"agent":                      {"name": true, "disclosure": true, "tone": true, "emoji": true, "language": true, "greeting": true, "max_reply_chars": true},
 	"business":                   {"store_name": true, "about": true, "hours": true, "service_area": true, "delivery_time": true},
 	"commerce":                   {"payment_methods": true, "delivery_charge": true, "max_qty_per_order": true, "required_fields": true},
