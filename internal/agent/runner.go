@@ -20,9 +20,9 @@ import (
 // concurrent, so a Runner must carry no per-turn state.
 type Runner struct {
 	Provider providers.Provider
-// Tools are the tool definitions offered to the provider. T8 registers
-// the real tools (tools.VisibleTools) — order_commit is NEVER offered to
-// the model (§7.2 A3-6).
+	// Tools are the tool definitions offered to the provider. T8 registers
+	// the real tools (tools.VisibleTools) — order_commit is NEVER offered to
+	// the model (§7.2 A3-6).
 	Tools []providers.ToolDef
 	// MaxSteps caps the loop (0 → DefaultMaxSteps).
 	MaxSteps int

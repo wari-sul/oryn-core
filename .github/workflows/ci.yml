@@ -6,10 +6,52 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
+  REDIS_URL: redis://localhost:6379
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go mod tidy drift
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -38,18 +80,211 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - run: make test
+      - name: go test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        run: |
+          packages="$(./scripts/ci-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }})"
+          if [ -z "$packages" ]; then
+            echo "no test packages in this shard"
+            exit 0
+          fi
+          echo "packages: $packages"
+          read -r -a pkg_list <<< "$packages"
+          go test -count=1 -shuffle=on -covermode=atomic \
+            -coverprofile="coverage-shard-${{ matrix.shard }}.out" \
+            -timeout 15m "${pkg_list[@]}"
+          go tool cover -func="coverage-shard-${{ matrix.shard }}.out" | tail -1
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: coverage-shard-${{ matrix.shard }}.out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:16
         env:
-          DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
-          REDIS_URL: redis://localhost:6379
-      - run: make demo-check
+          POSTGRES_USER: orphis
+          POSTGRES_PASSWORD: orphis
+          POSTGRES_DB: orphis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orphis -d orphis"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: go test -race (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        run: |
+          packages="$(./scripts/ci-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }})"
+          if [ -z "$packages" ]; then
+            echo "no test packages in this shard"
+            exit 0
+          fi
+          echo "packages: $packages"
+          read -r -a pkg_list <<< "$packages"
+          go test -race -count=1 -shuffle=on -timeout 20m "${pkg_list[@]}"
+
+  demo-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
         env:
-          DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
-          REDIS_URL: redis://localhost:6379
-        # demo-check (CP3 gate): starts the real gateway + core as
-        # subprocesses on fixed ports (18081/18082/18090) with the scripted
-        # fake provider — no network, no extra services beyond the
-        # postgres:16 + redis:7 already above. Runtime ~1 min warm.
+          POSTGRES_USER: orphis
+          POSTGRES_PASSWORD: orphis
+          POSTGRES_DB: orphis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orphis -d orphis"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: CP3 demo-check (scripted end-to-end)
+        # Starts the real gateway + core as subprocesses on fixed ports
+        # (18081/18082/18090) with the scripted fake provider — no network.
+        run: make demo-check
+
+  ack-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: orphis
+          POSTGRES_PASSWORD: orphis
+          POSTGRES_DB: orphis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orphis -d orphis"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: CP1 ack smoke (300 req/s signed webhooks)
+        env:
+          HMAC_MOCK_SECRET: dev-ci-mock-secret
+          GATEWAY_PORT: "18081"
+          GATEWAY_URL: http://127.0.0.1:18081
+          MOCK_SINK_PATH: artifacts/ci-mock-sink.jsonl
+        run: |
+          mkdir -p artifacts
+          go run ./cmd/core migrate
+          go run ./cmd/sim seed
+          go build -o artifacts/ci-gateway ./cmd/gateway
+          artifacts/ci-gateway > artifacts/ci-gateway.log 2>&1 &
+          gw=$!
+          trap 'kill "$gw" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS "$GATEWAY_URL/healthz" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS "$GATEWAY_URL/healthz" >/dev/null
+          make ack-smoke
+      - name: Upload CP1 report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cp1-ack
+          path: |
+            artifacts/cp1_ack.json
+            artifacts/ci-gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  burst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: orphis
+          POSTGRES_PASSWORD: orphis
+          POSTGRES_DB: orphis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orphis -d orphis"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: CP2 burst (exactly 20 of 100 commits)
+        run: make burst
+
+  sqlc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
       - name: sqlc drift check
         # porcelain also catches new (untracked) generated files; git diff does not
         run: make sqlc && git status --porcelain && test -z "$(git status --porcelain)"
