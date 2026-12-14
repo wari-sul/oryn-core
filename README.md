@@ -1,5 +1,7 @@
 # Orphis
 
+> **Rebrand in progress:** Orphis is becoming **ORYN**, and the repository has been renamed to **`oryn-core`** (from `orphis-agent-v2-backend`; old URLs redirect). The full rebrand of the code, console, documentation and module path is planned for later — until then, `Orphis` / `orphis` names remain in the codebase and configuration.
+
 Multi-tenant AI sales & support agent platform for social-commerce merchants — Bangladesh pilot, Facebook Messenger first.
 
 **What Orphis is:** the merchant's catalog, stock and per-tenant agent configuration (persona, language, payment and delivery rules) live in Postgres; customers message on a chat channel; a gateway signs and enqueues every message; the core (agent runtime + orchestrator + tools) answers from tool results — prices, stock and orders come from the database, never from the model — and commits COD orders through an exactly-once stock transaction. The master spec is [`docs/CONCEPT.md`](docs/CONCEPT.md) (it wins on conflicts); the work plan is [`docs/BUILD-PLAN.md`](docs/BUILD-PLAN.md).
