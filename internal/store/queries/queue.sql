@@ -60,8 +60,10 @@ UPDATE jobs SET status = 'queued', attempts = attempts - 1, run_at = clock_times
     locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
 WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id) AND claim_token = sqlc.arg(claim_token) AND status = 'running';
 
+-- CompleteJob clears the lock fields like FailJob/ReleaseJobs: a done row is
+-- not held by anyone, so "currently held" queries mean what they say (0007).
 -- name: CompleteJob :execrows
-UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL, claim_token = NULL
+UPDATE jobs SET status = 'done', locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
 WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running';
 
 -- FailJob requeues with backoff, or dead-letters once attempts reach max_attempts.
