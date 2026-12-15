@@ -94,20 +94,26 @@ func TestOrderCommitFlow(t *testing.T) {
 		if qty != 18 {
 			t.Errorf("stock after commit = %d, want 18", qty)
 		}
-		var refID uuid.UUID
+		var (
+			refID uuid.UUID
+			delta int
+		)
 		if err := pgx.BeginFunc(e.ctx, e.pool, func(tx pgx.Tx) error {
 			if err := store.WithTenant(e.ctx, tx, tenantA); err != nil {
 				return err
 			}
 			return tx.QueryRow(e.ctx, `
-				SELECT ref_id FROM stock_movements
+				SELECT ref_id, delta FROM stock_movements
 				WHERE tenant_id = $1 AND variant_id = $2 AND reason = 'sell'`,
-				tenantA, varMM).Scan(&refID)
+				tenantA, varMM).Scan(&refID, &delta)
 		}); err != nil {
 			t.Fatalf("movement: %v", err)
 		}
 		if refID != uuid.MustParse(o1.OrderID) {
 			t.Errorf("movement ref_id %s, want the order id", refID)
+		}
+		if delta != -2 {
+			t.Errorf("movement delta = %d, want -2 (a sale takes stock out)", delta)
 		}
 		totalsRaw := sqlJSON(t, e, tenantA, `SELECT totals::text FROM orders WHERE tenant_id = $1 AND id = $2`, tenantA, mustID(t, o1.OrderID))
 		var totals map[string]any
@@ -308,6 +314,37 @@ func TestOrderCommitConfigBounds(t *testing.T) {
 	})
 }
 
+// TestOrderCommitRejectsBadRequest: a request naming another conversation, or
+// missing a field an order cannot ship without, is refused by name and leaves
+// nothing written.
+func TestOrderCommitRejectsBadRequest(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		convID, _ := seedConversation(t, e, tenantA, chanA, "br", pinState(snapshotJSON("1850.00", "1290.00")))
+		otherConv, _ := seedConversation(t, e, tenantA, chanA, "br-other", pinState(snapshotJSON("1850.00", "1290.00")))
+		good := orderArgs(convID, varMM, 1)
+
+		for _, tc := range []struct{ name, args, want string }{
+			{"another conversation", orderArgs(otherConv, varMM, 1), "does not match the turn's conversation"},
+			{"empty phone", strings.Replace(good, "01712345678", "", 1), "contact.phone is required"},
+			{"empty address", strings.Replace(good, "Dhanmondi, Dhaka", "", 1), "contact.address is required"},
+			{"zero qty", orderArgs(convID, varMM, 0), "qty must be at least 1"},
+			{"negative qty", orderArgs(convID, varMM, -1), "qty must be at least 1"},
+		} {
+			if _, err := run(t, e, tenantA, convID, tools.ToolOrderCommit, tc.args, true); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
+			}
+		}
+
+		if n := scalar[int64](t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1`, tenantA); n != 0 {
+			t.Errorf("orders = %d, want 0", n)
+		}
+		if qty := scalar[int](t, e, tenantA,
+			`SELECT qty FROM stock_levels WHERE tenant_id = $1 AND variant_id = $2`, tenantA, varMM); qty != 20 {
+			t.Errorf("stock = %d, want untouched 20", qty)
+		}
+	})
+}
+
 // TestCheckoutCollectValidation (acceptance 5): each problem is NAMED, and a
 // failed collect CLEARS a stored quote (a stale total may never survive as a
 // guardrail source). Config: code-enforced §7.4 — phone, qty cap, method list,
@@ -350,6 +387,23 @@ func TestCheckoutCollectValidation(t *testing.T) {
 		}
 		if state := convState(t, e, tenantA, convID); stateHas(state, "quote") {
 			t.Fatalf("a failed collect left a stale quote: %v", state)
+		}
+
+		// §7.2's phone rule at its edges: 01[3-9] + 8 digits, nothing else.
+		for phone, want := range map[string]bool{
+			"01312345678": true, "01412345678": true, "01512345678": true, "01612345678": true,
+			"01712345678": true, "01812345678": true, "01912345678": true,
+			"01012345678": false, "01112345678": false, "01212345678": false, // no such operator
+			"0171234567": false, "017123456789": false, // one digit short, one over
+			"02712345678": false, "x01712345678": false, "01712345678x": false, "0171234567a": false,
+		} {
+			envp, err := collect(`{"name":"K","phone":"` + phone + `","address":"x","qty":1,"payment_method":"cod"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if envp.OK != want || (!want && !containsAny(envp.Errors, "phone must be a Bangladeshi mobile number")) {
+				t.Errorf("phone %s: ok = %v (errors %v), want %v", phone, envp.OK, envp.Errors, want)
+			}
 		}
 
 		// Qty over the config cap (5).

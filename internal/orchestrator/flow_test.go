@@ -525,6 +525,61 @@ func TestSoldOutWaitlistFlow(t *testing.T) {
 	})
 }
 
+// TestSoldOutAtConfirm: the last piece sells to someone else between the quote
+// and the customer's "confirm". The customer is told, nothing is ordered and
+// the conversation stays at checkout, so a later confirm works once stock is
+// back.
+func TestSoldOutAtConfirm(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		psid := "psid-late-" + uuid.NewString()
+		fh := newFlowHarness(t, e, tenantA, chanA, psid)
+		flowAPurchaseOn(fh, "cod")
+		setStock := func(qty int) {
+			execTenant(t, e, tenantA,
+				`UPDATE stock_levels SET qty = $3 WHERE tenant_id = $1 AND variant_id = $2::uuid`,
+				tenantA, variantBlueM, qty)
+		}
+
+		setStock(0)
+		fh.send("confirm koren")
+		fh.drain()
+		convID, state, _ := convByPsid(t, e, tenantA, chanA, psid)
+		if state != o.StateCheckoutCollect {
+			t.Fatalf("after the sold-out confirm = %s, want still checkout_collect", state)
+		}
+		reply, before, after, provider, _ := latestTurn(t, e, tenantA, convID)
+		if provider != "orchestrator" || before != string(o.StateCheckoutCollect) || after != before {
+			t.Errorf("sold-out turn = (%s, %s→%s), want orchestrator staying at checkout_collect", provider, before, after)
+		}
+		if !strings.Contains(reply, "sesh hoye geche") {
+			t.Errorf("reply = %q, want the sold-out message", reply)
+		}
+		if n := countRows(t, e, tenantA,
+			`SELECT count(*) FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'out' AND text LIKE $3`, convID, "%sesh hoye geche%"); n != 1 {
+			t.Errorf("sold-out message sent %d times, want 1", n)
+		}
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1`); n != 0 {
+			t.Errorf("orders = %d, want 0", n)
+		}
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM stock_movements WHERE tenant_id = $1 AND reason = 'sell'`); n != 0 {
+			t.Errorf("sell movements = %d, want 0", n)
+		}
+
+		setStock(1)
+		fh.send("confirm koren")
+		fh.drain()
+		if _, state, _ := convByPsid(t, e, tenantA, chanA, psid); state != o.StateConfirmed {
+			t.Fatalf("confirm after the restock = %s, want confirmed", state)
+		}
+		if n := countRows(t, e, tenantA, `SELECT count(*) FROM orders WHERE tenant_id = $1`); n != 1 {
+			t.Errorf("orders after the restock = %d, want 1", n)
+		}
+		if got := stockOf(t, e, tenantA, variantBlueM); got != 0 {
+			t.Errorf("stock after the restock sale = %d, want 0", got)
+		}
+	})
+}
+
 // TestInjectedFailureBeforeCommitIsExactlyOnce (acceptance): a failure
 // injected before the outcome commit leaves no transition, turn row, outbound
 // message or message.out job — and the retried turn completes with exactly
@@ -685,6 +740,65 @@ func TestHandoverQuietWindowRule(t *testing.T) {
 		send("ki khawy?", fake.Step{Reply: "Assalamu Alaikum!"})
 		if n := countConversations(t, e, tenantA, chanA, psid); n != 2 {
 			t.Errorf("conversations past the quiet window = %d, want 2 (a fresh Flow B one)", n)
+		}
+	})
+}
+
+// TestEscalateToolHandsOver: the model calls the escalate tool (no keyword in
+// the message). The real machine applier moves the conversation once, keeps
+// its state, and the quiet window holds for the next message. A second call in
+// the same turn finds it already escalated: still ok, no second move.
+func TestEscalateToolHandsOver(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		psid := "psid-esc-" + uuid.NewString()
+		fh := newFlowHarness(t, e, tenantA, chanA, psid)
+		flowAPurchaseOn(fh, "cod")
+		convID, _, versionBefore := convByPsid(t, e, tenantA, chanA, psid)
+
+		escalate := fake.Step{Tool: "escalate", Args: map[string]any{"reason": "complaint", "summary": "torn panjabi"}}
+		start := time.Now().Truncate(time.Second)
+		fh.send("ager panjabi ta chera chilo", escalate, escalate, fake.Step{Reply: "Amader team apnar sathe kotha bolbe."})
+		fh.drain()
+
+		_, state, version := convByPsid(t, e, tenantA, chanA, psid)
+		if state != o.StateEscalated || version != versionBefore+1 {
+			t.Fatalf("after escalate = (%s, version %d), want (escalated, %d)", state, version, versionBefore+1)
+		}
+		reply, before, after, provider, _ := latestTurn(t, e, tenantA, convID)
+		if provider == "orchestrator" || before != string(o.StateCheckoutCollect) || after != string(o.StateEscalated) {
+			t.Errorf("escalate turn = (%s, %s→%s), want the model's checkout_collect→escalated", provider, before, after)
+		}
+		if reply != "Amader team apnar sathe kotha bolbe." {
+			t.Errorf("reply = %q, want the model's own", reply)
+		}
+		if n := countRows(t, e, tenantA, `
+			SELECT count(*) FROM agent_turns, jsonb_path_query(tool_calls, '$[*]') c
+			WHERE tenant_id = $1 AND c->>'name' = 'escalate' AND c->>'result' = '{"ok":true}'`); n != 2 {
+			t.Errorf("escalate calls answered ok = %d, want both", n)
+		}
+		_, blob := stateOf(t, e, tenantA, convID)
+		var st struct {
+			EscalatedAt time.Time      `json:"escalated_at"`
+			Quote       map[string]any `json:"quote"`
+		}
+		if err := json.Unmarshal([]byte(blob), &st); err != nil {
+			t.Fatalf("state: %v", err)
+		}
+		if st.EscalatedAt.Before(start) || st.EscalatedAt.After(time.Now()) {
+			t.Errorf("escalated_at = %s, want the time of this turn", st.EscalatedAt)
+		}
+		if st.Quote == nil {
+			t.Error("escalating dropped the quote: the person taking over needs it")
+		}
+
+		turns := countTurnRows(t, e, tenantA, convID)
+		fh.send("hello?")
+		fh.drain()
+		if n := countTurnRows(t, e, tenantA, convID); n != turns {
+			t.Errorf("turns inside the quiet window = %d, want %d (the agent stays quiet)", n, turns)
+		}
+		if n := countConversations(t, e, tenantA, chanA, psid); n != 1 {
+			t.Errorf("conversations = %d, want 1 (the message joins the escalated one)", n)
 		}
 	})
 }
