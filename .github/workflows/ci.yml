@@ -1,4 +1,4 @@
-name: ci
+name: "Orphis CI (lint, test shards, race shards, CP1/CP2/CP3 checkpoints, sqlc drift)"
 
 # push runs on main only; branches get CI through their pull request, so a
 # same-repo PR branch is not tested twice per commit.
@@ -21,6 +21,7 @@ env:
 
 jobs:
   lint:
+    name: "lint: gofmt, go mod tidy drift, go vet, go build"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -46,6 +47,7 @@ jobs:
         run: go build ./...
 
   test:
+    name: "tests: sharded go test with coverage"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -103,6 +105,7 @@ jobs:
           retention-days: 7
 
   race:
+    name: "race: sharded go test -race"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -149,6 +152,7 @@ jobs:
           go test -race -count=1 -shuffle=on -timeout 20m "${pkg_list[@]}"
 
   demo-check:
+    name: "CP3 demo-check: scripted end-to-end walk-through"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -185,6 +189,7 @@ jobs:
         run: make demo-check
 
   ack-smoke:
+    name: "CP1 ack-smoke: 300 req/s signed webhooks"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -257,6 +262,7 @@ jobs:
           retention-days: 7
 
   burst:
+    name: "CP2 burst: stock race (exactly 20 of 100 commits)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -291,6 +297,7 @@ jobs:
         run: make burst
 
   sqlc:
+    name: "sqlc drift: generated code up to date"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
