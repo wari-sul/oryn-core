@@ -230,6 +230,20 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 		{"punctuation-only SKU alone does not match", "--- kinbo", dashSKUList, "", false},
 		// An attr match contained in a named SKU's tokens drops.
 		{"attr subset of named SKU drops", "PJB-BLU-M kinbo", subsetOfSKUList, "v-m", true},
+		// Issue #82 item 1: a separately typed attr token beside (or
+		// before) the named SKU lies outside every SKU span, so the
+		// incidental attr variant survives and it stays ambiguous; the
+		// named SKU repeated has every occurrence inside a span.
+		{"separately typed attr beside named SKU stays ambiguous", "PJB-BLU-M ar M duitai ache?", subsetOfSKUList, "", false},
+		{"separately typed attr before named SKU stays ambiguous", "M ar PJB-BLU-M duitai ache?", subsetOfSKUList, "", false},
+		{"named SKU repeated still subsumes incidental attr", "PJB-BLU-M ar PJB-BLU-M", subsetOfSKUList, "v-m", true},
+		// Issue #82 item 2: attr-under-attr uses the same consumed
+		// check as SKU-under-attrs, so a separately typed subset attr
+		// match survives a superset attr match. Bag-of-words counts
+		// cannot attribute spare instances, so even a repeated
+		// subsuming mention stays ambiguous (fail-safe boundary).
+		{"separately typed attrs beside subsuming attrs stay ambiguous", "white XL ar off-white XL duitai ache?", offWhiteList, "", false},
+		{"subsuming attrs named twice stay ambiguous (bag-of-words)", "off-white XL ar off-white XL", offWhiteList, "", false},
 		// Bangla digits normalise to ASCII on either side.
 		{"bangla digits in message", "৪২ লাল", digitList, "v42", true},
 		{"bangla digits in attrs", "42 লাল", digitAttrList, "v42", true},
