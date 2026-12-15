@@ -19,13 +19,16 @@ env:
   DATABASE_URL: postgres://orphis:orphis@localhost:5432/orphis?sslmode=disable
   REDIS_URL: redis://localhost:6379
 
+# Repeated blocks are YAML anchors: defined at first use (&name), reused below (*name).
 jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - &checkout
+        uses: actions/checkout@v5
+      - &setup-go
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -37,22 +40,23 @@ jobs:
             exit 1
           fi
       - name: go mod tidy drift
-        run: |
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
+        run: go mod tidy -diff
       - name: go vet
         run: go vet ./...
       - name: go build
         run: go build ./...
+      - name: actionlint (workflow files)
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
+  # One pass gives both: -race needs covermode=atomic, which coverage uses anyway.
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    services:
+    services: &services
       postgres:
         image: postgres:16
         env:
@@ -76,11 +80,9 @@ jobs:
           --health-timeout 3s
           --health-retries 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - name: go test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+      - *checkout
+      - *setup-go
+      - name: go test -race -cover (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         run: |
           packages="$(./scripts/ci-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }})"
           if [ -z "$packages" ]; then
@@ -89,10 +91,12 @@ jobs:
           fi
           echo "packages: $packages"
           read -r -a pkg_list <<< "$packages"
-          go test -count=1 -shuffle=on -covermode=atomic \
+          go test -race -count=1 -shuffle=on -covermode=atomic \
             -coverprofile="coverage-shard-${{ matrix.shard }}.out" \
-            -timeout 15m "${pkg_list[@]}"
-          go tool cover -func="coverage-shard-${{ matrix.shard }}.out" | tail -1
+            -timeout 20m "${pkg_list[@]}"
+          total="$(go tool cover -func="coverage-shard-${{ matrix.shard }}.out" | tail -1)"
+          echo "$total"
+          echo "shard ${{ matrix.shard }}: \`$total\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v7
@@ -102,83 +106,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  race:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: orphis
-          POSTGRES_PASSWORD: orphis
-          POSTGRES_DB: orphis
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U orphis -d orphis"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - name: go test -race (shard ${{ matrix.shard }}/${{ strategy.job-total }})
-        run: |
-          packages="$(./scripts/ci-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }})"
-          if [ -z "$packages" ]; then
-            echo "no test packages in this shard"
-            exit 0
-          fi
-          echo "packages: $packages"
-          read -r -a pkg_list <<< "$packages"
-          go test -race -count=1 -shuffle=on -timeout 20m "${pkg_list[@]}"
-
   demo-check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: orphis
-          POSTGRES_PASSWORD: orphis
-          POSTGRES_DB: orphis
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U orphis -d orphis"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
+    services: *services
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
+      - *checkout
+      - *setup-go
       - name: CP3 demo-check (scripted end-to-end)
         # Starts the real gateway + core as subprocesses on fixed ports
         # (18081/18082/18090) with the scripted fake provider — no network.
@@ -187,34 +121,10 @@ jobs:
   ack-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: orphis
-          POSTGRES_PASSWORD: orphis
-          POSTGRES_DB: orphis
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U orphis -d orphis"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
+    services: *services
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
+      - *checkout
+      - *setup-go
       - name: CP1 ack smoke (300 req/s signed webhooks)
         env:
           HMAC_MOCK_SECRET: dev-ci-mock-secret
@@ -259,34 +169,10 @@ jobs:
   burst:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: orphis
-          POSTGRES_PASSWORD: orphis
-          POSTGRES_DB: orphis
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U orphis -d orphis"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
+    services: *services
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
+      - *checkout
+      - *setup-go
       - name: CP2 burst (exactly 20 of 100 commits)
         run: make burst
 
@@ -294,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
       - name: sqlc drift check
         # porcelain also catches new (untracked) generated files; git diff does not
         run: make sqlc && git status --porcelain && test -z "$(git status --porcelain)"
