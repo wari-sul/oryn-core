@@ -91,6 +91,7 @@ type jobRow struct {
 	status   string
 	attempts int32
 	lockedBy *string
+	lockedAt *time.Time
 }
 
 // ownerJob reads a job as the owner (scoped, so it works under forced RLS too).
@@ -98,8 +99,8 @@ func ownerJob(t *testing.T, e env, tenant uuid.UUID, id int64) jobRow {
 	t.Helper()
 	var r jobRow
 	err := ownerScoped(e, tenant, func(tx pgx.Tx) error {
-		return tx.QueryRow(e.ctx, `SELECT status, attempts, locked_by FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
-			Scan(&r.status, &r.attempts, &r.lockedBy)
+		return tx.QueryRow(e.ctx, `SELECT status, attempts, locked_by, locked_at FROM jobs WHERE tenant_id = $1 AND id = $2`, tenant, id).
+			Scan(&r.status, &r.attempts, &r.lockedBy, &r.lockedAt)
 	})
 	if err != nil {
 		t.Fatalf("job %d: %v", id, err)
@@ -293,8 +294,23 @@ func TestCrashedConsumerIsRetried(t *testing.T) {
 			t.Fatalf("after lease expiry: claimed %d, err=%v; want 1", n, err)
 		}
 		r := ownerJob(t, e, tenantA, id)
-		if calls.Load() != 1 || r.status != "done" || r.attempts != 2 || r.lockedBy == nil || *r.lockedBy != "survivor" {
-			t.Fatalf("calls=%d job=%+v, want 1 call, done, 2 attempts, locked_by survivor", calls.Load(), r)
+		if calls.Load() != 1 || r.status != "done" || r.attempts != 2 || r.lockedBy != nil || r.lockedAt != nil {
+			t.Fatalf("calls=%d job=%+v, want 1 call, done, 2 attempts, lock fields cleared", calls.Load(), r)
+		}
+	})
+}
+
+// Issue #6 (2): completion clears locked_by/locked_at like failure and
+// release do, so a done row is never reported as currently held.
+func TestCompletedJobClearsLockFields(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		id, _ := enqueue(t, e, tenantA, "work", "", time.Time{})
+		c := consumer(t, e, queue.Config{Worker: "w"})
+		if n, err := c.RunOnce(e.ctx, "work", func(context.Context, pgx.Tx, queue.Job) error { return nil }); err != nil || n != 1 {
+			t.Fatalf("claimed %d (err=%v), want 1", n, err)
+		}
+		if r := ownerJob(t, e, tenantA, id); r.status != "done" || r.lockedBy != nil || r.lockedAt != nil {
+			t.Fatalf("completed job: %+v, want done with locked_by/locked_at cleared", r)
 		}
 	})
 }
@@ -521,6 +537,42 @@ func TestClaimOrdersAcrossBranches(t *testing.T) {
 		var later int64
 		if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM orphis_claim_jobs('work', 'w2', 10, '1 minute')`).Scan(&later); err != nil || later != 0 {
 			t.Fatalf("second claim got %d jobs (err=%v), want 0", later, err)
+		}
+	})
+}
+
+// Issue #6 (1): a claim locks only the rows it claims. A 1-job claim picks
+// the earlier-run_at queued job over the expired one; it must not also lock
+// the expired job (0003 locked n rows per branch and used n), or a concurrent
+// consumer skips both locked rows and gets a spurious empty claim.
+func TestClaimDoesNotLockUnusedBranchRows(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		expiredID, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-30*time.Minute))
+		if _, err := e.pool.Exec(e.ctx, `SELECT orphis_claim_jobs('work', 'crashed', 1, '1 millisecond')`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond) // the crashed claim's lease lapses
+		queuedID, _ := enqueue(t, e, tenantA, "work", "", time.Now().Add(-time.Hour))
+
+		// Consumer A claims inside a transaction it keeps open, holding its locks.
+		tx, err := e.pool.Begin(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(e.ctx)
+		var aGot int64
+		if err := tx.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'a', 1, '1 hour')`).Scan(&aGot); err != nil || aGot != queuedID {
+			t.Fatalf("consumer A's claim: id=%d err=%v, want the queued job %d", aGot, err, queuedID)
+		}
+		// Consumer B, on another connection: the queued job is locked by A, but
+		// A's 1-job claim never locked the expired job, so B claims it at once
+		// instead of an empty claim.
+		var bGot int64
+		if err := e.pool.QueryRow(e.ctx, `SELECT job_id FROM orphis_claim_jobs('work', 'b', 1, '1 hour')`).Scan(&bGot); err != nil {
+			t.Fatalf("consumer B's claim: %v (spurious empty claim while job %d sat due and unlocked by A)", err, expiredID)
+		}
+		if bGot != expiredID {
+			t.Fatalf("consumer B claimed job %d, want the expired job %d", bGot, expiredID)
 		}
 	})
 }

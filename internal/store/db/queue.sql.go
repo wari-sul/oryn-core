@@ -13,7 +13,7 @@ import (
 )
 
 const completeJob = `-- name: CompleteJob :execrows
-UPDATE jobs SET status = 'done', locked_at = now(), lease_until = NULL, claim_token = NULL
+UPDATE jobs SET status = 'done', locked_by = NULL, locked_at = NULL, lease_until = NULL, claim_token = NULL
 WHERE tenant_id = $1 AND id = $2 AND claim_token = $3 AND status = 'running'
 `
 
@@ -23,6 +23,8 @@ type CompleteJobParams struct {
 	ClaimToken uuid.NullUUID
 }
 
+// CompleteJob clears the lock fields like FailJob/ReleaseJobs: a done row is
+// not held by anyone, so "currently held" queries mean what they say (0007).
 func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error) {
 	result, err := q.db.Exec(ctx, completeJob, arg.TenantID, arg.ID, arg.ClaimToken)
 	if err != nil {

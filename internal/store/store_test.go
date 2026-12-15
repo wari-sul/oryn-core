@@ -1043,6 +1043,71 @@ func TestMigration0003Down(t *testing.T) {
 	})
 }
 
+// 0007 clears locked_by/locked_at on already-done rows (CompleteJob clears
+// them from now on) and its down/up round-trips the claim function.
+func TestMigration0007ClearsDoneLocks(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			ctx := context.Background()
+			d := storetest.NewDBAt(t, o, 6)
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+			var doneID, runningID int64
+			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenantA.String()); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'Dhaka Threads')`, tenantA); err != nil {
+					return err
+				}
+				if err := tx.QueryRow(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts)
+					VALUES ($1, 'work', 'done', 'old-worker', now() - interval '10 minutes', 1) RETURNING id`, tenantA).Scan(&doneID); err != nil {
+					return err
+				}
+				return tx.QueryRow(ctx, `INSERT INTO jobs (tenant_id, kind, status, locked_by, locked_at, attempts, lease_until)
+					VALUES ($1, 'work', 'running', 'busy-worker', now() - interval '1 minute', 1, now() + interval '1 hour') RETURNING id`, tenantA).Scan(&runningID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("0007 over a done job: %v", err)
+			}
+			locks := func(id int64) (by *string, at *time.Time) {
+				t.Helper()
+				err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenantA.String()); err != nil {
+						return err
+					}
+					return tx.QueryRow(ctx, `SELECT locked_by, locked_at FROM jobs WHERE tenant_id = $1 AND id = $2`, tenantA, id).Scan(&by, &at)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return by, at
+			}
+			if by, at := locks(doneID); by != nil || at != nil {
+				t.Fatalf("done job after 0007: locked_by=%v locked_at=%v, want both cleared", by, at)
+			}
+			if by, _ := locks(runningID); by == nil || *by != "busy-worker" {
+				t.Fatalf("running job after 0007: locked_by=%v, want untouched", by)
+			}
+			if err := storetest.MigrateTo(ctx, d.OwnerURL, 6); err != nil {
+				t.Fatalf("down to 6: %v", err)
+			}
+			var fn int
+			if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname = 'orphis_claim_jobs'`).Scan(&fn); err != nil || fn != 1 {
+				t.Fatalf("after down: claim function count %d, err %v, want 1 (0003's restored)", fn, err)
+			}
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("up again: %v", err)
+			}
+		})
+	}
+}
+
 func TestMigrateToIsANoOpAtTheCurrentVersion(t *testing.T) {
 	d := storetest.NewDBAt(t, storetest.SuperuserOwner, 0) // empty: MigrateTo(0) on a fresh database
 	if err := storetest.MigrateTo(context.Background(), d.OwnerURL, 0); err != nil {
