@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -23,6 +24,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "ack-smoke" {
 		if err := ackSmoke(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "sim ack-smoke:", err)
+			var ie *interruptedError
+			if errors.As(err, &ie) {
+				os.Exit(interruptedExitCode(ie.signal)) // 130/143, not 1
+			}
 			os.Exit(1)
 		}
 		return

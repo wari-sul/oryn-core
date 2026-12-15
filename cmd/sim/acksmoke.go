@@ -48,6 +48,7 @@ type ackSmokeReport struct {
 	ServerP99Inf bool           `json:"server_p99_beyond_buckets,omitempty"`
 	GateMs       float64        `json:"gate_ms"`
 	Pass         bool           `json:"pass"`
+	Interrupted  bool           `json:"interrupted,omitempty"` // the run was cut short by a signal; figures cover sent requests only
 	JobsRemoved  int64          `json:"jobs_removed"`
 	CleanupError string         `json:"cleanup_error,omitempty"`
 	Note         string         `json:"note"`
@@ -60,7 +61,21 @@ const smokeNote = "run with no core consuming message.in: jobs it handles during
 // response does not slow the sender), then measures ACK p99 from the gateway's
 // own histogram — the delta between a scrape before and after, so earlier
 // traffic does not count — and removes the message.in jobs it created.
+//
+// SIGINT/SIGTERM cancels ctx: in-flight requests and both scrapes are bound to
+// it, every phase (sending, the final wait, the closing scrape) checks it, an
+// interrupted run writes a partial report (Pass=false, Interrupted=true,
+// figures over the requests actually sent) and returns *interruptedError so
+// main can exit 130/143 instead of 1.
 func ackSmoke(args []string) error {
+	ctx, signalOf, stop := signalContext()
+	defer stop()
+	return runAckSmoke(ctx, signalOf, args)
+}
+
+// runAckSmoke is ackSmoke over an explicit signal context: signalOf reports
+// the signal that cancelled ctx (nil if ctx ended any other way).
+func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) error {
 	fs := flag.NewFlagSet("ack-smoke", flag.ContinueOnError)
 	url := fs.String("url", envOr("GATEWAY_URL", "http://localhost:"+envOr("GATEWAY_PORT", "8081")), "gateway base URL")
 	rate := fs.Int("rate", 300, "requests per second")
@@ -83,26 +98,84 @@ func ackSmoke(args []string) error {
 		return errors.New("HMAC_MOCK_SECRET is not set")
 	}
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 1024}}
-	before, err := scrapeHistogram(client, *url+"/metrics", ackHistogram)
-	if err != nil {
-		return fmt.Errorf("scrape before: %w", err)
-	}
-
 	run := "cp1-" + uuid.NewString()[:8]
+	lat := make([]time.Duration, n)
+	codes := make([]int, n)
+	starts := make([]time.Time, n) // when each request actually started
+	sent := 0                      // requests launched so far (the loop goroutine owns this)
 	// From the first send on, the run's jobs are removed whatever happens next —
 	// an error, or SIGINT/SIGTERM, which stops sending and returns through here.
 	cleaned := false
 	defer func() {
-		if !cleaned {
+		if !cleaned && sent > 0 {
 			removed, err := removeSmokeJobs(*account, run)
 			fmt.Fprintf(os.Stderr, "ack-smoke: removed %d smoke jobs (err: %v)\n", removed, err)
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	lat := make([]time.Duration, n)
-	codes := make([]int, n)
-	starts := make([]time.Time, n) // when each request actually started
+	var before histogram
+	// buildReport builds a report over the first sent requests; after, when
+	// given, also yields the server-side delta. It returns that delta's count
+	// and the achieved rate for the gate.
+	buildReport := func(sent int, after *histogram) (ackSmokeReport, float64, float64) {
+		rep := ackSmokeReport{
+			Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: sent, Statuses: map[string]int{},
+			Note: smokeNote, GateMs: ms(*gate),
+		}
+		// The offered load, from when requests actually started (not when they
+		// were scheduled): sent starts span sent-1 intervals.
+		achieved := 0.0 // no measurable window: the rate is unproven, so the gate fails
+		if sent >= 2 {
+			window := slices.MaxFunc(starts[:sent], time.Time.Compare).Sub(slices.MinFunc(starts[:sent], time.Time.Compare)).Seconds()
+			rep.SendSeconds = window
+			if window > 0 {
+				achieved = float64(sent-1) / window
+			}
+		}
+		rep.AchievedRate = achieved
+		rep.ClientP50Ms = ms(percentile(lat[:sent], 0.50))
+		rep.ClientP99Ms = ms(percentile(lat[:sent], 0.99))
+		for _, c := range codes[:sent] {
+			rep.Statuses[strconv.Itoa(c)]++
+		}
+		deltaCount := 0.0
+		if after != nil {
+			delta := after.minus(before)
+			deltaCount = delta.count
+			rep.ServerCount = delta.count
+			rep.ServerP99Ms, rep.ServerP99Inf = serverP99(delta)
+		}
+		return rep, deltaCount, achieved
+	}
+	// writePartial leaves the partial report of an interrupted run and returns
+	// the *interruptedError for it. Callers must have waited for in-flight
+	// requests, so lat/codes/starts[:sent] are settled. Cleanup runs on a
+	// background context inside removeSmokeJobs: the signal context is
+	// already cancelled and must not take the cleanup down with it.
+	writePartial := func(after *histogram) error {
+		ie := &interruptedError{signal: signalOf()}
+		rep, _, _ := buildReport(sent, after)
+		rep.Interrupted = true // Pass stays false: an interrupted run proves nothing
+		if sent > 0 && !cleaned {
+			cleaned = true
+			var err error
+			rep.JobsRemoved, err = removeSmokeJobs(*account, run)
+			if err != nil {
+				rep.CleanupError = err.Error()
+			}
+		}
+		if err := writeAckSmokeReport(*out, rep); err != nil {
+			return fmt.Errorf("%w: write partial report: %v", ie, err)
+		}
+		return ie
+	}
+	wasInterrupted := func(err error) bool { return ctx.Err() != nil || errors.Is(err, context.Canceled) }
+	before, err := scrapeHistogram(ctx, client, *url+"/metrics", ackHistogram)
+	if err != nil {
+		if wasInterrupted(err) {
+			return writePartial(nil)
+		}
+		return fmt.Errorf("scrape before: %w", err)
+	}
 	var wg sync.WaitGroup
 	tick := time.NewTicker(time.Second / time.Duration(*rate))
 	for i := range n {
@@ -111,14 +184,18 @@ func ackSmoke(args []string) error {
 		case <-ctx.Done():
 			tick.Stop()
 			wg.Wait()
-			return errors.New("interrupted")
+			return writePartial(nil)
 		}
 		wg.Go(func() {
 			body, _ := json.Marshal(gateway.MockWebhook{
 				AccountID: *account, SenderID: fmt.Sprintf("%s-c%d", run, i%300),
 				MessageID: fmt.Sprintf("%s-%d", run, i), Text: "smoke",
 			})
-			req, _ := http.NewRequest(http.MethodPost, *url+"/webhooks/mock", bytes.NewReader(body))
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, *url+"/webhooks/mock", bytes.NewReader(body))
+			if err != nil {
+				codes[i] = -1
+				return
+			}
 			req.Header.Set(gateway.SignatureHeader, gateway.Sign([]byte(secret), body))
 			t0 := time.Now()
 			starts[i] = t0
@@ -132,59 +209,127 @@ func ackSmoke(args []string) error {
 			resp.Body.Close()
 			codes[i] = resp.StatusCode
 		})
+		sent++
 	}
 	tick.Stop()
 	wg.Wait()
+	if ctx.Err() != nil { // interrupted during the final wait
+		return writePartial(nil)
+	}
 
-	after, err := scrapeHistogram(client, *url+"/metrics", ackHistogram)
+	after, err := scrapeHistogram(ctx, client, *url+"/metrics", ackHistogram)
 	if err != nil {
+		if wasInterrupted(err) {
+			return writePartial(nil)
+		}
 		return fmt.Errorf("scrape after: %w", err)
 	}
-	delta := after.minus(before)
-	// The offered load, from when requests actually started (not when they were
-	// scheduled): n starts span n-1 intervals.
-	first, last := slices.MinFunc(starts, time.Time.Compare), slices.MaxFunc(starts, time.Time.Compare)
-	window := last.Sub(first).Seconds()
-	achieved := 0.0 // no measurable window: the rate is unproven, so the gate fails
-	if window > 0 {
-		achieved = float64(n-1) / window
+	if ctx.Err() != nil { // interrupted while the closing scrape was in flight
+		return writePartial(&after)
 	}
-	rep := ackSmokeReport{
-		Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: n, Statuses: map[string]int{},
-		SendSeconds: window, AchievedRate: achieved, Note: smokeNote,
-		ClientP50Ms: ms(percentile(lat, 0.50)), ClientP99Ms: ms(percentile(lat, 0.99)),
-		ServerCount: delta.count, GateMs: ms(*gate),
-	}
-	for _, c := range codes {
-		rep.Statuses[strconv.Itoa(c)]++
-	}
-	rep.ServerP99Ms, rep.ServerP99Inf = serverP99(delta)
+	rep, deltaCount, achieved := buildReport(n, &after)
 	// Gate (§3.3 "< 500 ms"): the server histogram only bounds p99 by its bucket's
 	// inclusive upper edge, so that edge must be within the gate, and the exact
 	// client-side p99 (which includes the network) must be below it. The load
 	// must also really have been offered.
-	rep.Pass = rep.Statuses["200"] == n && delta.count >= float64(n) &&
+	rep.Pass = rep.Statuses["200"] == n && deltaCount >= float64(n) &&
 		!rep.ServerP99Inf && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
 	cleaned = true
 	rep.JobsRemoved, err = removeSmokeJobs(*account, run)
 	if err != nil {
 		rep.CleanupError = err.Error()
 	}
+	if err := writeAckSmokeReport(*out, rep); err != nil {
+		return err
+	}
+	if !rep.Pass {
+		return fmt.Errorf("CP1 gate not met (see %s)", *out)
+	}
+	return nil
+}
 
-	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+// errInterrupted marks a run cut short by SIGINT/SIGTERM.
+var errInterrupted = errors.New("interrupted")
+
+// interruptedError carries the signal that interrupted a run, so main can
+// exit 130 (SIGINT) or 143 (SIGTERM) — 128 + the signal number — instead of 1.
+type interruptedError struct{ signal os.Signal }
+
+func (e *interruptedError) Error() string {
+	switch e.signal {
+	case os.Interrupt:
+		return "interrupted by SIGINT"
+	case syscall.SIGTERM:
+		return "interrupted by SIGTERM"
+	case nil:
+		return errInterrupted.Error()
+	default:
+		return fmt.Sprintf("interrupted by %s", e.signal)
+	}
+}
+
+func (e *interruptedError) Is(target error) bool { return target == errInterrupted }
+
+// interruptedExitCode is the shell exit code for a run interrupted by sig.
+func interruptedExitCode(sig os.Signal) int {
+	switch sig {
+	case os.Interrupt:
+		return 130
+	case syscall.SIGTERM:
+		return 143
+	}
+	return 1
+}
+
+// signalContext returns a context cancelled by the first SIGINT/SIGTERM, a
+// report of that signal, and the stop func releasing both. After the first
+// signal the default disposition is restored, so a second one still stops
+// the process at once (e.g. during cleanup).
+func signalContext() (context.Context, func() os.Signal, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var sig os.Signal
+	go func() {
+		select {
+		case s := <-sigCh:
+			mu.Lock()
+			sig = s
+			mu.Unlock()
+			signal.Stop(sigCh)
+			cancel()
+		case <-done:
+		}
+	}()
+	signalOf := func() os.Signal {
+		mu.Lock()
+		defer mu.Unlock()
+		return sig
+	}
+	stop := func() {
+		signal.Stop(sigCh)
+		close(done)
+		cancel()
+	}
+	return ctx, signalOf, stop
+}
+
+// writeAckSmokeReport encodes rep to path (creating its directory) and echoes
+// it, as every completed or partial report is.
+func writeAckSmokeReport(path string, rep ackSmokeReport) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode report: %w", err)
 	}
-	if err := os.WriteFile(*out, append(b, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("%s\n", b)
-	if !rep.Pass {
-		return fmt.Errorf("CP1 gate not met (see %s)", *out)
-	}
 	return nil
 }
 
@@ -262,9 +407,14 @@ func (h histogram) quantile(q float64) float64 {
 	return math.Inf(1)
 }
 
-// scrapeHistogram reads one histogram from a Prometheus text endpoint.
-func scrapeHistogram(c *http.Client, url, name string) (histogram, error) {
-	resp, err := c.Get(url)
+// scrapeHistogram reads one histogram from a Prometheus text endpoint. The
+// request carries ctx, so an interrupt during a scrape ends it promptly.
+func scrapeHistogram(ctx context.Context, c *http.Client, url, name string) (histogram, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return histogram{}, err
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		return histogram{}, err
 	}

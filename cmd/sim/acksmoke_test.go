@@ -1,8 +1,18 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -90,5 +100,286 @@ func TestAckSmokeRejectsRequestCountOutOfRange(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "2 to 1,000,000 requests") {
 			t.Fatalf("%v: err = %v, want the request-count refusal", args, err)
 		}
+	}
+}
+
+func TestInterruptedExitCode(t *testing.T) {
+	for sig, want := range map[os.Signal]int{os.Interrupt: 130, syscall.SIGTERM: 143, nil: 1} {
+		if got := interruptedExitCode(sig); got != want {
+			t.Errorf("interruptedExitCode(%v) = %d, want %d", sig, got, want)
+		}
+	}
+	err := &interruptedError{signal: syscall.SIGTERM}
+	if !errors.Is(err, errInterrupted) {
+		t.Error("interruptedError does not match errInterrupted")
+	}
+	var ie *interruptedError
+	if !errors.As(err, &ie) || ie.signal != syscall.SIGTERM {
+		t.Errorf("errors.As = %v (%v), want the SIGTERM interruptedError", ie, err)
+	}
+	if got := (&interruptedError{}).Error(); got != "interrupted" {
+		t.Errorf("signal-less Error() = %q, want %q", got, "interrupted")
+	}
+	for sig, want := range map[os.Signal]string{os.Interrupt: "interrupted by SIGINT", syscall.SIGTERM: "interrupted by SIGTERM"} {
+		if got := (&interruptedError{signal: sig}).Error(); got != want {
+			t.Errorf("Error() for %v = %q, want %q", sig, got, want)
+		}
+	}
+}
+
+// metricsText renders the scrape template with every count the same.
+func metricsText(count int64) string {
+	s := strconv.FormatInt(count, 10)
+	return fill(scrape, s, s, s, s, s)
+}
+
+// blockUntilReleased blocks until the client goes away or the test releases
+// it. The release matters: httptest.Server.Close waits for outstanding
+// handlers, and a cancelled client does not always end the server-side
+// request context promptly.
+func blockUntilReleased(r *http.Request, release <-chan struct{}) {
+	select {
+	case <-r.Context().Done():
+	case <-release:
+	}
+}
+
+func startSmoke(ctx context.Context, sig os.Signal, args ...string) chan error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runAckSmoke(ctx, func() os.Signal { return sig }, args)
+	}()
+	return errCh
+}
+
+func awaitSmoke(t *testing.T, errCh chan error) error {
+	t.Helper()
+	select {
+	case err := <-errCh:
+		return err
+	case <-time.After(5 * time.Second): // well under the 10s client timeout: a ctx-unbound request would still be hanging here
+		t.Fatal("ack-smoke did not return after cancellation")
+		return nil
+	}
+}
+
+func waitEntered(t *testing.T, entered <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func readSmokeReport(t *testing.T, path string) ackSmokeReport {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("partial report: %v", err)
+	}
+	var rep ackSmokeReport
+	if err := json.Unmarshal(b, &rep); err != nil {
+		t.Fatalf("partial report decodes: %v", err)
+	}
+	return rep
+}
+
+func statusTotal(rep ackSmokeReport) int {
+	n := 0
+	for _, c := range rep.Statuses {
+		n += c
+	}
+	return n
+}
+
+func assertInterrupted(t *testing.T, err error, sig os.Signal) {
+	t.Helper()
+	if !errors.Is(err, errInterrupted) {
+		t.Fatalf("err = %v, want an interrupted run", err)
+	}
+	var ie *interruptedError
+	if !errors.As(err, &ie) || ie.signal != sig {
+		t.Fatalf("err = %v, want interruptedError for %v", err, sig)
+	}
+	if got, want := interruptedExitCode(ie.signal), interruptedExitCode(sig); got != want {
+		t.Fatalf("exit code = %d, want %d", got, want)
+	}
+}
+
+// An interrupt while still sending: in-flight requests are bound to the
+// signal context, so they end at once instead of running to the client
+// timeout, and what was sent is left as a partial report.
+func TestAckSmokeInterruptDuringSendingWritesPartialReport(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	t.Setenv("DATABASE_URL", "")
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			w.Write([]byte(metricsText(0)))
+			return
+		}
+		entered <- struct{}{}
+		blockUntilReleased(r, release) // ends only when the client goes away
+	}))
+	defer srv.Close()
+	defer close(release) // runs before srv.Close (registered later): handlers unblock
+	out := filepath.Join(t.TempDir(), "cp1.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := startSmoke(ctx, syscall.SIGTERM,
+		"-url", srv.URL, "-rate", "10", "-duration", "1s", "-out", out)
+	waitEntered(t, entered, "first webhook")
+	cancel()
+	assertInterrupted(t, awaitSmoke(t, errCh), syscall.SIGTERM)
+	rep := readSmokeReport(t, out)
+	if !rep.Interrupted || rep.Pass {
+		t.Errorf("report = %+v, want Interrupted and not Pass", rep)
+	}
+	if rep.Sent < 1 || rep.Sent >= 10 {
+		t.Errorf("Sent = %d, want in [1,10)", rep.Sent)
+	}
+	if got := statusTotal(rep); got != rep.Sent {
+		t.Errorf("statuses total %d != Sent %d", got, rep.Sent)
+	}
+}
+
+// An interrupt after the last launch, while waiting for in-flight requests:
+// the wait is over context-bound requests, so it ends and reports partial.
+func TestAckSmokeInterruptDuringFinalWaitWritesPartialReport(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	t.Setenv("DATABASE_URL", "")
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			w.Write([]byte(metricsText(0)))
+			return
+		}
+		entered <- struct{}{}
+		blockUntilReleased(r, release)
+	}))
+	defer srv.Close()
+	defer close(release)
+	out := filepath.Join(t.TempDir(), "cp1.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := startSmoke(ctx, os.Interrupt,
+		"-url", srv.URL, "-rate", "200", "-duration", "10ms", "-out", out) // n=2
+	waitEntered(t, entered, "first webhook")
+	waitEntered(t, entered, "second webhook")
+	time.Sleep(50 * time.Millisecond) // both launched; the run is in its final wait
+	cancel()
+	assertInterrupted(t, awaitSmoke(t, errCh), os.Interrupt)
+	rep := readSmokeReport(t, out)
+	if !rep.Interrupted || rep.Pass || rep.Sent != 2 {
+		t.Errorf("report = %+v, want Interrupted, not Pass, Sent=2", rep)
+	}
+	if got := statusTotal(rep); got != 2 {
+		t.Errorf("statuses total %d, want 2", got)
+	}
+}
+
+// An interrupt during the closing scrape: the scrape is context-bound and
+// the run still leaves a partial report over the completed sends.
+func TestAckSmokeInterruptDuringFinalScrapeWritesPartialReport(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	t.Setenv("DATABASE_URL", "")
+	var scrapes atomic.Int64
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			if scrapes.Add(1) == 1 {
+				w.Write([]byte(metricsText(0)))
+				return
+			}
+			entered <- struct{}{}
+			blockUntilReleased(r, release)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer close(release)
+	out := filepath.Join(t.TempDir(), "cp1.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := startSmoke(ctx, syscall.SIGTERM,
+		"-url", srv.URL, "-rate", "100", "-duration", "20ms", "-out", out) // n=2
+	waitEntered(t, entered, "closing scrape")
+	cancel()
+	assertInterrupted(t, awaitSmoke(t, errCh), syscall.SIGTERM)
+	rep := readSmokeReport(t, out)
+	if !rep.Interrupted || rep.Pass || rep.Sent != 2 || rep.Statuses["200"] != 2 {
+		t.Errorf("report = %+v, want Interrupted, not Pass, Sent=2 all 200", rep)
+	}
+}
+
+// An interrupt during the opening scrape: nothing was sent, and the partial
+// report says so (Sent=0) instead of there being no report at all.
+func TestAckSmokeInterruptDuringFirstScrapeWritesPartialReport(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	t.Setenv("DATABASE_URL", "")
+	var webhooks atomic.Int64
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			entered <- struct{}{}
+			blockUntilReleased(r, release)
+			return
+		}
+		webhooks.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer close(release)
+	out := filepath.Join(t.TempDir(), "cp1.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := startSmoke(ctx, os.Interrupt,
+		"-url", srv.URL, "-rate", "100", "-duration", "20ms", "-out", out)
+	waitEntered(t, entered, "opening scrape")
+	cancel()
+	assertInterrupted(t, awaitSmoke(t, errCh), os.Interrupt)
+	rep := readSmokeReport(t, out)
+	if !rep.Interrupted || rep.Pass || rep.Sent != 0 || statusTotal(rep) != 0 {
+		t.Errorf("report = %+v, want Interrupted, not Pass, Sent=0", rep)
+	}
+	if webhooks.Load() != 0 {
+		t.Errorf("webhooks received = %d, want 0", webhooks.Load())
+	}
+}
+
+// The uninterrupted path still gates: a fast counting server passes.
+func TestAckSmokePassesAgainstCountingServer(t *testing.T) {
+	t.Setenv("HMAC_MOCK_SECRET", "x")
+	t.Setenv("DATABASE_URL", "")
+	var webhooks atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			w.Write([]byte(metricsText(webhooks.Load())))
+			return
+		}
+		webhooks.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "cp1.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := runAckSmoke(ctx, func() os.Signal { return nil },
+		[]string{"-url", srv.URL, "-rate", "100", "-duration", "1s", "-out", out}) // n=100
+	if err != nil {
+		t.Fatalf("runAckSmoke: %v", err)
+	}
+	rep := readSmokeReport(t, out)
+	if !rep.Pass || rep.Interrupted {
+		t.Errorf("report = %+v, want Pass and not Interrupted", rep)
+	}
+	if rep.Sent != 100 || rep.Statuses["200"] != 100 || rep.ServerCount < 100 {
+		t.Errorf("report = %+v, want Sent=100 all 200, ServerCount>=100", rep)
 	}
 }
