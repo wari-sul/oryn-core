@@ -168,6 +168,10 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 		{ID: "v-ab", SKU: "A-B"},
 		{ID: "v-bc", SKU: "B-C"},
 	}
+	oneDigitSKUList := catalogVariants{
+		{ID: "v-1", SKU: "1"},
+		{ID: "v-xl1", SKU: "XL-1"},
+	}
 	cases := []struct {
 		name string
 		text string
@@ -194,6 +198,12 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 		// A short SKU that is a token run inside a longer named SKU loses
 		// to the longer (more specific) SKU.
 		{"long SKU wins over contained short SKU", "PJB-BLU-M kinbo", shortLongSKUList, "v-pjb", true},
+		// Every occurrence must be contained: a separately typed short
+		// SKU beside the long one (either order) stays ambiguous.
+		{"short SKU named before long SKU stays ambiguous", "BLU-M ar PJB-BLU-M duitai ache?", shortLongSKUList, "", false},
+		{"short SKU named after long SKU stays ambiguous", "PJB-BLU-M ar BLU-M duitai ache?", shortLongSKUList, "", false},
+		{"long SKU named twice still wins", "PJB-BLU-M ar PJB-BLU-M", shortLongSKUList, "v-pjb", true},
+		{"single-token SKU named after longer SKU stays ambiguous", "XL-1 ar 1 duitai ache?", oneDigitSKUList, "", false},
 		// One variant named by SKU, another by full attrs: neither
 		// subsumes the other, so it stays ambiguous (as on main).
 		{"SKU of one variant vs attrs of another stays ambiguous", "PJB-BLU-M blue L", blueList, "", false},
@@ -202,6 +212,10 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 		// Attrs-named SKU: WHITE-XL's run sits inside the off-white attr
 		// tokens, so off-white subsumes white's SKU + attr evidence.
 		{"attrs-named SKU loses to subsuming attrs", "off-white XL kinbo", collisionList, "v-off", true},
+		// But a separately typed WHITE-XL is not entirely consumed by one
+		// off/white/xl attr match (white and xl instances remain), so
+		// white's SKU evidence survives and it stays ambiguous.
+		{"separately typed SKU survives subsuming attrs", "WHITE-XL ar off-white XL", collisionList, "", false},
 		// Disjoint matches subsume nothing, however long they are.
 		{"disjoint SKUs stay ambiguous", "PJB-BLU-M ar SZ-42 er dam koto?", disjointSKUList, "", false},
 		{"disjoint attrs stay ambiguous", "off-white XL ar blue M duitai ache?", disjointAttrList, "", false},

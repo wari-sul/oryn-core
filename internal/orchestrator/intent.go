@@ -354,15 +354,16 @@ func hasPhrase(list []string, tokens []string) bool {
 // hasRun reports whether run occurs in tokens as consecutive elements. An
 // empty run never matches.
 func hasRun(tokens, run []string) bool {
-	_, ok := findRun(tokens, run)
-	return ok
+	return len(findRuns(tokens, run)) > 0
 }
 
-// findRun returns the start index of the first occurrence of run in tokens
-// as consecutive elements. An empty run never matches.
-func findRun(tokens, run []string) (int, bool) {
+// findRuns returns every start index at which run occurs in tokens as
+// consecutive elements (overlapping occurrences included). An empty run
+// never matches.
+func findRuns(tokens, run []string) []int {
+	var starts []int
 	if len(run) == 0 {
-		return 0, false
+		return starts
 	}
 	for i := 0; i+len(run) <= len(tokens); i++ {
 		j := 0
@@ -370,10 +371,10 @@ func findRun(tokens, run []string) (int, bool) {
 			j++
 		}
 		if j == len(run) {
-			return i, true
+			starts = append(starts, i)
 		}
 	}
-	return 0, false
+	return starts
 }
 
 // inflectionSuffixes are the English and Banglish/Bangla endings a handover
@@ -477,15 +478,15 @@ func normalizeTokens(tokens []string) []string {
 }
 
 // matchCandidate is one variant the message matched, with the evidence
-// that matched: a SKU token run (its span is
-// [skuStart, skuStart+len(skuTokens))) and/or a full attr match. A variant
-// matching both ways is still one candidate. skuTokens/attrNeed are nil
-// when that evidence is absent. attrNeed is distinct-token by the
-// attrTokens contract, and lengths below rely on that.
+// that matched: a SKU token run (every occurrence span
+// [s, s+len(skuTokens)) for s in skuStarts) and/or a full attr match. A
+// variant matching both ways is still one candidate. skuTokens/attrNeed
+// are nil when that evidence is absent. attrNeed is distinct-token by
+// the attrTokens contract, and lengths below rely on that.
 type matchCandidate struct {
 	id        string
 	skuTokens []string
-	skuStart  int
+	skuStarts []int
 	skuSet    map[string]bool
 	attrNeed  []string
 }
@@ -495,8 +496,8 @@ type matchCandidate struct {
 // does not already say more specifically. Containment is strict (equal
 // evidence never subsumes) and is span containment for SKU-vs-SKU, token
 // set containment across evidence kinds.
-func candidateSubsumedBy(a, b matchCandidate) bool {
-	if a.skuTokens != nil && !skuSubsumedBy(a, b) {
+func candidateSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
+	if a.skuTokens != nil && !skuSubsumedBy(a, b, counts) {
 		return false
 	}
 	if a.attrNeed != nil && !attrSubsumedBy(a, b) {
@@ -506,18 +507,52 @@ func candidateSubsumedBy(a, b matchCandidate) bool {
 }
 
 // skuSubsumedBy reports whether a's SKU match is strictly contained in
-// b: its span inside b's SKU span, or its token set a strict subset of
-// b's attr tokens (the attrs-named-SKU case: SKU "WHITE-XL" inside the
-// tokens of an off-white attr match).
-func skuSubsumedBy(a, b matchCandidate) bool {
-	if b.skuTokens != nil && len(a.skuTokens) < len(b.skuTokens) &&
-		a.skuStart >= b.skuStart && a.skuStart+len(a.skuTokens) <= b.skuStart+len(b.skuTokens) {
-		return true
+// b: every occurrence span inside some occurrence span of b's SKU, or
+// its token set a strict subset of b's attr tokens with the SKU entirely
+// consumed by one match of b's attrs (the attrs-named-SKU case: SKU
+// "WHITE-XL" inside "off-white XL" — but not in "WHITE-XL ar off-white
+// XL", where WHITE-XL was typed separately and remains after one
+// off/white/xl match consumes its three tokens).
+func skuSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
+	if b.skuTokens != nil && len(a.skuTokens) < len(b.skuTokens) {
+		contained := true
+		for _, sa := range a.skuStarts {
+			inside := false
+			for _, sb := range b.skuStarts {
+				if sa >= sb && sa+len(a.skuTokens) <= sb+len(b.skuTokens) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				contained = false
+				break
+			}
+		}
+		if contained {
+			return true
+		}
 	}
-	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.skuTokens) && len(a.skuSet) < len(b.attrNeed) {
+	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.skuTokens) && len(a.skuSet) < len(b.attrNeed) &&
+		skuEntirelyConsumed(a, counts) {
 		return true
 	}
 	return false
+}
+
+// skuEntirelyConsumed reports whether one match of the other candidate's
+// attrs (one instance of each attr token; the caller has established
+// a's SKU token set is a subset of those tokens) leaves fewer instances
+// of some SKU token than a single SKU occurrence needs — i.e. every SKU
+// occurrence is entirely consumed by that one attr match. Counts are
+// the message token frequencies.
+func skuEntirelyConsumed(a matchCandidate, counts map[string]int) bool {
+	for t, freq := range tokenCountsOf(a.skuTokens) {
+		if counts[t]-1 >= freq {
+			return false
+		}
+	}
+	return true
 }
 
 // attrSubsumedBy reports whether a's attr match is strictly contained
@@ -541,13 +576,23 @@ func tokenSetOf(tokens []string) map[string]bool {
 	return set
 }
 
+func tokenCountsOf(tokens []string) map[string]int {
+	counts := make(map[string]int, len(tokens))
+	for _, t := range tokens {
+		counts[t]++
+	}
+	return counts
+}
+
 // matchVariant applies the T9 variant-answer heuristic to the message.
 // Tokens are digit-normalised first (Bangla digits → ASCII on the message,
 // SKU and attrs alike). Evidence per variant:
 //
 //   - SKU: the SKU's tokens occur in the message as a run of consecutive
 //     whole tokens (never a raw substring, so "SB-1" cannot match inside
-//     "SB-12" or "XPJB-BLU-M"); the first occurrence's span is recorded.
+//     "SB-12" or "XPJB-BLU-M"); every occurrence's span is recorded, so
+//     a separately typed short SKU beside the long one ("BLU-M ar
+//     PJB-BLU-M") is not hidden behind its contained first occurrence.
 //   - Attrs: EVERY distinct attr-value token is present (e.g. "blue m").
 //     Matching is never partial — a partial pick would narrow the price
 //     snapshot to a guessed variant.
@@ -557,9 +602,13 @@ func tokenSetOf(tokens []string) map[string]bool {
 // another candidate's evidence (see candidateSubsumedBy): "off-white xl"
 // drops white {white,xl} (attr and any SKU evidence) in favour of
 // off-white {off,white,xl}, and a contained "BLU-M" span drops in favour
-// of "PJB-BLU-M". Disjoint or merely overlapping matches — two SKUs, two
-// disjoint attr sets, or one variant's SKU against another's attrs —
-// subsume nothing and stay ambiguous. Exactly one maximal candidate →
+// of "PJB-BLU-M" — but only when every "BLU-M" occurrence is contained,
+// and a SKU under another's attrs drops only when one attr match
+// consumes every instance of its tokens (a separately typed "WHITE-XL
+// ar off-white XL" survives). Disjoint or merely overlapping matches —
+// two SKUs, two disjoint attr sets, or one variant's SKU against
+// another's attrs — subsume nothing and stay ambiguous. Exactly one
+// maximal candidate →
 // variant_selected (its id is returned for the price-snapshot
 // narrowing); zero or several → no event, the agent's reply asks which
 // one.
@@ -572,13 +621,14 @@ func matchVariant(text string, list catalogVariants) (matched string, ok bool) {
 		return "", false
 	}
 	tokens := normalizeTokens(tokenize(strings.ToLower(text)))
+	counts := tokenCountsOf(tokens)
 
 	var candidates []matchCandidate
 	for _, v := range list {
 		c := matchCandidate{id: v.ID}
 		if skuTokens := normalizeTokens(tokenize(strings.ToLower(v.SKU))); len(skuTokens) > 0 {
-			if start, hit := findRun(tokens, skuTokens); hit {
-				c.skuTokens, c.skuStart, c.skuSet = skuTokens, start, tokenSetOf(skuTokens)
+			if starts := findRuns(tokens, skuTokens); len(starts) > 0 {
+				c.skuTokens, c.skuStarts, c.skuSet = skuTokens, starts, tokenSetOf(skuTokens)
 			}
 		}
 		if need := v.attrTokens(); len(need) > 0 && everyTokenIn(tokens, need) {
@@ -593,7 +643,7 @@ func matchVariant(text string, list catalogVariants) (matched string, ok bool) {
 	for i, a := range candidates {
 		subsumed := false
 		for j, b := range candidates {
-			if i != j && candidateSubsumedBy(a, b) {
+			if i != j && candidateSubsumedBy(a, b, counts) {
 				subsumed = true
 				break
 			}
