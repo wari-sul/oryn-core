@@ -1,4 +1,4 @@
-name: ci
+name: "ORYN CI"
 
 # push runs on main only; branches get CI through their pull request, so a
 # same-repo PR branch is not tested twice per commit.
@@ -21,6 +21,7 @@ env:
 
 jobs:
   lint:
+    name: "Lint & build"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -46,6 +47,7 @@ jobs:
         run: go build ./...
 
   test:
+    name: "Tests (sharded)"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -103,6 +105,7 @@ jobs:
           retention-days: 7
 
   race:
+    name: "Race tests"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -149,6 +152,7 @@ jobs:
           go test -race -count=1 -shuffle=on -timeout 20m "${pkg_list[@]}"
 
   demo-check:
+    name: "Demo check (CP3)"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -185,6 +189,7 @@ jobs:
         run: make demo-check
 
   ack-smoke:
+    name: "Ack smoke (CP1)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -257,6 +262,7 @@ jobs:
           retention-days: 7
 
   burst:
+    name: "Burst (CP2)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -291,6 +297,7 @@ jobs:
         run: make burst
 
   sqlc:
+    name: "sqlc drift"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
