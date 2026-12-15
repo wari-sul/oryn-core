@@ -1588,3 +1588,166 @@ func TestMigration0005ConvertsPrev1Config(t *testing.T) {
 		})
 	}
 }
+
+// 0008 (T10): the partial txn-id unique index plus the order.followup
+// cleanup. Up over queued/done/running followup rows deletes every one of
+// them (other kinds stay), duplicate non-NULL txn ids in one tenant are
+// refused while another tenant's same id and NULL ids pass; down drops
+// only the index and up re-creates it.
+func TestMigration0008PaymentVerification(t *testing.T) {
+	for _, o := range storetest.Owners() {
+		t.Run(string(o), func(t *testing.T) {
+			ctx := context.Background()
+			d := storetest.NewDBAt(t, o, 7)
+			conn, err := pgx.Connect(ctx, d.OwnerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(ctx)
+
+			scoped := func(tenant uuid.UUID, fn func(pgx.Tx) error) error {
+				return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant.String()); err != nil {
+						return err
+					}
+					return fn(tx)
+				})
+			}
+			countScoped := func(tenant uuid.UUID, query string, args ...any) int {
+				t.Helper()
+				var n int
+				err := scoped(tenant, func(tx pgx.Tx) error {
+					return tx.QueryRow(ctx, query, args...).Scan(&n)
+				})
+				if err != nil {
+					t.Fatalf("scoped count: %v", err)
+				}
+				return n
+			}
+
+			// Minimal tenant chains (tenant, channel account, customer,
+			// conversation, order) for A and B.
+			orderOf := map[uuid.UUID]uuid.UUID{}
+			for _, s := range []struct{ tenant, channel uuid.UUID }{{tenantA, chanA}, {tenantB, chanB}} {
+				err := scoped(s.tenant, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, $2)`, s.tenant, "t-"+s.tenant.String()[:1]); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `INSERT INTO channel_accounts (id, tenant_id, channel, external_id, secret_ref)
+						VALUES ($1, $2, 'mock', $3, 'env:HMAC_MOCK_SECRET')`, s.channel, s.tenant, "page-"+s.tenant.String()[:1]); err != nil {
+						return err
+					}
+					var cust, conv, order uuid.UUID
+					if err := tx.QueryRow(ctx, `INSERT INTO customers (tenant_id, channel_account_id, external_id)
+						VALUES ($1, $2, 'psid-x') RETURNING id`, s.tenant, s.channel).Scan(&cust); err != nil {
+						return err
+					}
+					if err := tx.QueryRow(ctx, `INSERT INTO conversations (tenant_id, customer_id)
+						VALUES ($1, $2) RETURNING id`, s.tenant, cust).Scan(&conv); err != nil {
+						return err
+					}
+					err := tx.QueryRow(ctx, `INSERT INTO orders (tenant_id, order_no, customer_id, conversation_id,
+						fulfillment_state, payment_state, payment_method, phone, idempotency_key)
+						VALUES ($1, 'ORD-T10', $2, $3, 'processing', 'awaiting_verification', 'bkash', '01712345678', 'idem-t10')
+						RETURNING id`, s.tenant, cust, conv).Scan(&order)
+					orderOf[s.tenant] = order
+					return err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Followup rows in every status, both tenants, plus one keeper.
+			for _, j := range []struct {
+				tenant uuid.UUID
+				kind   string
+				status string
+			}{
+				{tenantA, "order.followup", "queued"},
+				{tenantA, "order.followup", "done"},
+				{tenantB, "order.followup", "running"},
+				{tenantA, "message.in", "queued"},
+			} {
+				err := scoped(j.tenant, func(tx pgx.Tx) error {
+					// A running row must carry a lease (the 0002 CHECK).
+					_, err := tx.Exec(ctx, `INSERT INTO jobs (tenant_id, kind, status, lease_until)
+						VALUES ($1, $2, $3, CASE WHEN $3 = 'running' THEN now() + interval '1 hour' END)`, j.tenant, j.kind, j.status)
+					return err
+				})
+				if err != nil {
+					t.Fatalf("insert %s job: %v", j.kind, err)
+				}
+			}
+
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("0008 up: %v", err)
+			}
+			for _, tenant := range []uuid.UUID{tenantA, tenantB} {
+				if n := countScoped(tenant, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'order.followup'`, tenant); n != 0 {
+					t.Errorf("order.followup rows for tenant %s after 0008 = %d, want 0 (deleted)", tenant, n)
+				}
+			}
+			if n := countScoped(tenantA, `SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'message.in'`, tenantA); n != 1 {
+				t.Errorf("message.in jobs after 0008 = %d, want 1 (cleanup deletes only followups)", n)
+			}
+
+			insertVer := func(tenant, order uuid.UUID, txn any) error {
+				return scoped(tenant, func(tx pgx.Tx) error {
+					_, err := tx.Exec(ctx, `INSERT INTO payment_verifications (tenant_id, order_id, txn_id, amount)
+						VALUES ($1, $2, $3, 100)`, tenant, order, txn)
+					return err
+				})
+			}
+			if err := insertVer(tenantA, orderOf[tenantA], "TXN-DUP"); err != nil {
+				t.Fatalf("first TXN-DUP: %v", err)
+			}
+			if err := insertVer(tenantA, orderOf[tenantA], "TXN-DUP"); pgCode(err) != "23505" {
+				t.Errorf("duplicate txn in one tenant: err=%v, want unique_violation 23505", err)
+			}
+			if err := insertVer(tenantB, orderOf[tenantB], "TXN-DUP"); err != nil {
+				t.Errorf("same txn in another tenant: %v, want accepted", err)
+			}
+			for range 2 {
+				if err := insertVer(tenantA, orderOf[tenantA], nil); err != nil {
+					t.Errorf("NULL txn: %v, want accepted (partial index)", err)
+				}
+			}
+
+			indexExists := func() bool {
+				var n int
+				if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE indexname = 'payment_verifications_tenant_txn_uidx'`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n == 1
+			}
+			if !indexExists() {
+				t.Fatal("txn unique index missing after 0008 up")
+			}
+			if err := storetest.MigrateTo(ctx, d.OwnerURL, 7); err != nil {
+				t.Fatalf("down to 7: %v", err)
+			}
+			if indexExists() {
+				t.Error("txn unique index still present after 0008 down")
+			}
+			if err := insertVer(tenantA, orderOf[tenantA], "TXN-DUP"); err != nil {
+				t.Errorf("duplicate txn after down: %v, want accepted (index dropped)", err)
+			}
+			// Clear duplicates so the index can be re-created, then prove
+			// the round-trip.
+			if err := scoped(tenantA, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `DELETE FROM payment_verifications WHERE tenant_id = $1 AND txn_id = 'TXN-DUP' AND ctid NOT IN (
+					SELECT min(ctid) FROM payment_verifications WHERE tenant_id = $1 AND txn_id = 'TXN-DUP')`, tenantA)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Migrate(ctx, d.OwnerURL); err != nil {
+				t.Fatalf("up again: %v", err)
+			}
+			if !indexExists() {
+				t.Error("txn unique index missing after re-up")
+			}
+		})
+	}
+}

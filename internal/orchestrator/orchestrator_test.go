@@ -188,6 +188,7 @@ func table(t *testing.T) []row {
 		{o.StateOrderCommitted, o.EventPaymentRouteNone, o.StateConfirmed},
 		{o.StateOrderCommitted, o.EventPaymentRoutePrepay, o.StateAwaitingVerification},
 		{o.StateAwaitingVerification, o.EventPaymentConfirmed, o.StateConfirmed},
+		{o.StateAwaitingVerification, o.EventPaymentRejected, o.StateClosedTimeout}, // T10
 		// Sold-out branch: sold_out → waitlist_offer → closed_soldout.
 		{o.StateSoldOut, o.EventWaitlistJoined, o.StateWaitlistOffer},
 		{o.StateWaitlistOffer, o.EventTimeout, o.StateClosedSoldout},
@@ -213,6 +214,7 @@ func TestStateMachineCoverage(t *testing.T) {
 		o.EventGreeted, o.EventProductFound, o.EventVariantSelected, o.EventInStock,
 		o.EventOutOfStock, o.EventCheckoutCollected, o.EventOrderCommitted,
 		o.EventPaymentRouteNone, o.EventPaymentRoutePrepay, o.EventPaymentConfirmed,
+		o.EventPaymentRejected, // T10
 		o.EventEscalate, o.EventTimeout, o.EventWaitlistJoined,
 	}
 	want := map[o.State]map[o.Event]o.State{}

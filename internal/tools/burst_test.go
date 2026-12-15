@@ -22,7 +22,7 @@ import (
 // own transaction), and prove the §8.2 CONCEPT invariant: exactly 20 win (FCFS,
 // first commit wins), 80 get the TYPED sold-out (no hard errors), the final
 // stock is 0, exactly 20 orders, exactly 20 'sell' movements, and each
-// committed transaction carries its follow-up job.
+// committed transaction carries no order.followup job (T10).
 func TestBurstExactlyTwenty(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		// 100 conversations (one per customer) — one bulk tx.
@@ -132,10 +132,10 @@ func TestBurstExactlyTwenty(t *testing.T) {
 			t.Fatalf("outcomes: %d ok / %d sold-out, want exactly 20 / 80", ok, soldOut)
 		}
 
-		// Every successful commit carries a follow-up job
-		// (dedupe "order:<conversation_id>:followup"); commits did not add one.
-		if n := scalar[int64](t, e, tenantA, `SELECT count(*) FROM jobs WHERE kind = 'order.followup'`); n != 20 {
-			t.Errorf("order.followup jobs = %d, want 20", n)
+		// No commit carries an order.followup job (T10 removed the
+		// producer — nothing ever consumed it).
+		if n := scalar[int64](t, e, tenantA, `SELECT count(*) FROM jobs WHERE kind = 'order.followup'`); n != 0 {
+			t.Errorf("order.followup jobs = %d, want 0", n)
 		}
 
 		// Final stock: exactly 0, and the ledger agrees (20 'sell' movements).

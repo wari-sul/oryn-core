@@ -123,12 +123,16 @@ type toolCallDebug struct {
 }
 
 // orderDebug is the conversation's latest order, if one exists.
+// PendingVerificationID (T10) names the order's open payment verification:
+// the debug pane's confirm/reject buttons ride it, empty when none pends.
 type orderDebug struct {
-	OrderNo          string
-	FulfillmentState string
-	PaymentState     string
-	PaymentMethod    string
-	Totals           string
+	ID                    string
+	OrderNo               string
+	FulfillmentState      string
+	PaymentState          string
+	PaymentMethod         string
+	Totals                string
+	PendingVerificationID string
 }
 
 // probeTenant loads the path tenant's name under WithTenant (or the query
@@ -508,7 +512,7 @@ func (s *Server) serveDebug(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	data := map[string]any{"Turns": turns}
+	data := map[string]any{"Turns": turns, "TenantID": tenant.String(), "ConvID": conv.String()}
 	if order != nil {
 		data["Order"] = order
 	}
@@ -607,19 +611,27 @@ func (s *Server) loadOrder(ctx context.Context, tenant, conv uuid.UUID) (*orderD
 			return err
 		}
 		var (
+			id             uuid.UUID
 			no, fs, ps, pm string
 			totals         []byte
+			pendingVer     *uuid.UUID
 		)
 		err := tx.QueryRow(ctx, `
-			SELECT order_no, fulfillment_state, payment_state, payment_method, totals
-			FROM orders
-			WHERE tenant_id = $1 AND conversation_id = $2
-			ORDER BY created_at DESC LIMIT 1`, tenant, conv).
-			Scan(&no, &fs, &ps, &pm, &totals)
+			SELECT o.id, o.order_no, o.fulfillment_state, o.payment_state, o.payment_method, o.totals,
+			       (SELECT pv.id FROM payment_verifications pv
+			         WHERE pv.tenant_id = o.tenant_id AND pv.order_id = o.id AND pv.status = 'pending'
+			         ORDER BY pv.created_at DESC, pv.id DESC LIMIT 1)
+			FROM orders o
+			WHERE o.tenant_id = $1 AND o.conversation_id = $2
+			ORDER BY o.created_at DESC LIMIT 1`, tenant, conv).
+			Scan(&id, &no, &fs, &ps, &pm, &totals, &pendingVer)
 		if err != nil {
 			return err
 		}
-		o = &orderDebug{OrderNo: no, FulfillmentState: fs, PaymentState: ps, PaymentMethod: pm, Totals: string(totals)}
+		o = &orderDebug{ID: id.String(), OrderNo: no, FulfillmentState: fs, PaymentState: ps, PaymentMethod: pm, Totals: string(totals)}
+		if pendingVer != nil {
+			o.PendingVerificationID = pendingVer.String()
+		}
 		return nil
 	})
 	if err == pgx.ErrNoRows {

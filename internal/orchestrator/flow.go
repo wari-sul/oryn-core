@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/agent"
@@ -16,6 +18,7 @@ import (
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
 
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
@@ -84,6 +87,15 @@ func (h *Handler) flowTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg 
 	if err := persistInbound(ctx, tx, ev, msg, conv.ID); err != nil {
 		return OutcomeError, err
 	}
+
+	// Pending news (§4.8, T10): armed good news delivers on this inbound —
+	// the message that reopened the window — inside this turn's
+	// transaction, before the turn's own reply. Rolled back with a failed
+	// turn, so the retry delivers.
+	if err := h.deliverPendingNews(ctx, tx, ev.TenantID, conv.CustomerID, ev.ChannelAccountID, conv.ID, msg.ConversationRef, now); err != nil {
+		return OutcomeError, err
+	}
+
 	inMessageIDs, err := db.New(tx).ListUnansweredInbound(ctx, db.ListUnansweredInboundParams{
 		TenantID:        ev.TenantID,
 		ConversationID:  conv.ID,
@@ -101,10 +113,28 @@ func (h *Handler) flowTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg 
 	cursor := conv.StateName
 	intent := Classify(msg.Text)
 
+	// The open verification, when awaiting one (T10): the customer's next
+	// message while awaiting_verification carries the transaction id the
+	// stub records against it. Loaded before the branch order so the case
+	// below stays one line; a missing row (pre-T10 conversation) falls
+	// through to the LLM turn exactly as before.
+	var pendingVer *db.GetPendingVerificationForConversationRow
+	if cursor == StateAwaitingVerification {
+		if ver, err := db.New(tx).GetPendingVerificationForConversation(ctx, db.GetPendingVerificationForConversationParams{
+			TenantID: ev.TenantID, ConversationID: uuid.NullUUID{UUID: conv.ID, Valid: true},
+		}); err == nil {
+			pendingVer = &ver
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return OutcomeError, fmt.Errorf("orchestrator: load pending verification: %w", err)
+		}
+	}
+
 	// Branch order matters: handover outranks everything (§7.4 — a person
 	// takes over), the sold-out branch outranks status/affirm (a moment-to-
 	// moment state, waitlist first), status outranks affirm (a checkout
-	// question is not a confirmation), and affirm commits last.
+	// question is not a confirmation), and affirm commits last. The txn
+	// branch sits with status: while awaiting verification the customer's
+	// words are the transaction id, not a new intent to classify.
 	switch {
 	case !TerminalStates()[cursor] && HandoverKeyword(msg.Text, cfg.Handover.Keywords):
 		return h.handoverTurn(ctx, tx, ev, msg, conv, cfg, version, pinned, cursor, state, inMessageIDs, now)
@@ -116,6 +146,8 @@ func (h *Handler) flowTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg 
 		return h.waitlistTurn(ctx, tx, ev, msg, conv, cfg, version, pinned, cursor, state, inMessageIDs, now, EventTimeout)
 	case intent.Status:
 		return h.statusTurn(ctx, tx, ev, msg, conv, cfg, version, pinned, cursor, state, inMessageIDs, now)
+	case pendingVer != nil:
+		return h.txnTurn(ctx, tx, ev, msg, conv, cfg, version, pinned, cursor, state, inMessageIDs, now, pendingVer)
 	case cursor == StateCheckoutCollect && intent.Affirm && commitReady(state):
 		return h.commitOrderTurn(ctx, tx, ev, msg, conv, cfg, version, pinned, cursor, state, inMessageIDs, now)
 	}
@@ -257,6 +289,83 @@ func (h *Handler) statusTurn(ctx context.Context, tx pgx.Tx, ev events.Event, ms
 	return OutcomeTurned, nil
 }
 
+// txnTurn records the transaction id while awaiting_verification (T10
+// stub): the customer's whole trimmed message IS the txn id (the sprint
+// takes the customer's word for it — screenshot/hash checks are v1 per
+// CONCEPT §4.5). Deterministic, no transition: the first id recorded
+// stands; a resend of the same id is acknowledged, a different one is
+// refused (the recorded id never changes under staff review). An id
+// another tenant-scoped verification already carries is rejected by the
+// partial unique index (0008) — the customer is told, the verification
+// stays without an id.
+func (h *Handler) txnTurn(ctx context.Context, tx pgx.Tx, ev events.Event, msg events.MessageIn, conv Conv,
+	cfg agentcfg.Config, version int, pinned bool, cursor State, state map[string]any, inMessageIDs []uuid.UUID, now time.Time,
+	ver *db.GetPendingVerificationForConversationRow) (string, error) {
+
+	txn := strings.TrimSpace(msg.Text)
+	var reply string
+	switch {
+	case ver.TxnID.Valid && ver.TxnID.String == txn:
+		reply = "Transaction ID " + txn + " already recorded — payment verification cholche, staff confirm korlei janabo."
+	case ver.TxnID.Valid:
+		reply = "Amra ager transaction ID tai rekhechhi — ekta verification e ekta ID e neya hoy."
+	case txn == "":
+		reply = "Payment er transaction ID ta pathan, staff verify korbe."
+	default:
+		// The update rides a savepoint: a duplicate txn id (23505 from
+		// the 0008 partial unique index) aborts the statement's
+		// subtransaction only — the turn continues and answers with the
+		// duplicate reply instead of dying with the whole transaction.
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: record txn id savepoint: %w", err)
+		}
+		n, uerr := db.New(sp).SetVerificationTxn(ctx, db.SetVerificationTxnParams{
+			TenantID: ev.TenantID, ID: ver.ID,
+			TxnID: pgtype.Text{String: txn, Valid: true},
+		})
+		if uerr != nil {
+			_ = sp.Rollback(ctx)
+			if pgCodeIs(uerr, "23505") {
+				// unique_violation (0008): this txn id already belongs
+				// to another verification in the tenant — rejected.
+				reply = "Ei transaction ID ta agei bebohar hoyeche — onno ID pathan ba staff er sathe kotha bolun."
+			} else {
+				return OutcomeError, fmt.Errorf("orchestrator: record txn id: %w", uerr)
+			}
+		} else {
+			if err := sp.Commit(ctx); err != nil {
+				return OutcomeError, fmt.Errorf("orchestrator: record txn id commit: %w", err)
+			}
+			if n != 1 {
+				reply = "Transaction ID ta record kora jayni — abar pathan."
+			} else {
+				reply = "Transaction ID record hoyeche — payment verification e ache, staff confirm korlei janabo."
+			}
+		}
+	}
+
+	blob, err := prepareState(state, version, pinned, ev.ReceivedAt)
+	if err != nil {
+		return OutcomeError, err
+	}
+	final, err := h.applyMachine(ctx, tx, ev, conv, blob, cursor, nil, now)
+	if err != nil {
+		return OutcomeError, err
+	}
+	if err := h.finishTurn(ctx, tx, ev, msg, conv, version, inMessageIDs, string(cursor), string(final),
+		reply, deterministicResult(msg, reply, nil, 0)); err != nil {
+		return OutcomeError, err
+	}
+	return OutcomeTurned, nil
+}
+
+// pgCodeIs reports whether err is a Postgres error with exactly this SQLSTATE.
+func pgCodeIs(err error, code string) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == code
+}
+
 // commitOrderTurn is Flow A's affirm: the quote, the contact and exactly one
 // price-snapshot variant are in conversations.state from the tools, the
 // customer affirms, and the code commits — including the §7.4 payment_route
@@ -271,8 +380,9 @@ func (h *Handler) commitOrderTurn(ctx context.Context, tx pgx.Tx, ev events.Even
 	}
 	var (
 		quote struct {
-			Qty                 int    `json:"qty"`
-			PaymentInstructions string `json:"payment_instructions"`
+			Qty                 int     `json:"qty"`
+			PrepayAmount        float64 `json:"prepay_amount"`
+			PaymentInstructions string  `json:"payment_instructions"`
 		}
 		contact struct {
 			Name    string `json:"name"`
@@ -340,6 +450,7 @@ func (h *Handler) commitOrderTurn(ctx context.Context, tx pgx.Tx, ev events.Even
 	}
 
 	var env struct {
+		OrderID          string `json:"order_id"`
 		OrderNo          string `json:"order_no"`
 		FulfillmentState string `json:"fulfillment_state"`
 		Receipt          struct {
@@ -368,6 +479,34 @@ func (h *Handler) commitOrderTurn(ctx context.Context, tx pgx.Tx, ev events.Even
 			PaymentState:   "awaiting_verification",
 		}); err != nil {
 			return OutcomeError, fmt.Errorf("orchestrator: update order payment state: %w", err)
+		}
+		// T10: the verification opens against the committed order (A3-1
+		// Option A) in this same outcome transaction, with its expiry job
+		// riding along — plain-COD orders get neither and never expire.
+		// A rolled-back outcome rolls both back; the retry replays
+		// order_commit to the same order and opens them once. The amount
+		// is the quote's prepay amount (full total or the delivery
+		// charge, per the method's rule); the txn id arrives later.
+		orderID, err := uuid.Parse(env.OrderID)
+		if err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: order_commit envelope order_id %q unreadable: %w", env.OrderID, err)
+		}
+		verID := uuid.New()
+		if _, err := db.New(tx).InsertPaymentVerification(ctx, db.InsertPaymentVerificationParams{
+			ID: verID, TenantID: ev.TenantID, OrderID: orderID,
+			TxnID: pgtype.Text{}, Amount: numForAmount(quote.PrepayAmount), ProofRef: pgtype.Text{},
+		}); err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: open payment verification: %w", err)
+		}
+		state["payment_verification_id"] = verID.String()
+		expPayload, _ := json.Marshal(map[string]any{
+			"verification_id": verID.String(), "order_id": orderID.String(),
+		})
+		if _, inserted, err := queue.Enqueue(ctx, tx, ev.TenantID, KindPaymentExpire, expPayload,
+			"payment-expire:"+verID.String(), now.Add(h.paymentTTL())); err != nil {
+			return OutcomeError, fmt.Errorf("orchestrator: enqueue verification expiry: %w", err)
+		} else if !inserted {
+			return OutcomeError, fmt.Errorf("orchestrator: verification expiry for %s already enqueued", verID)
 		}
 	}
 	route := Event(EventPaymentRouteNone)
@@ -423,7 +562,7 @@ func (h *Handler) finishTurn(ctx context.Context, tx pgx.Tx, ev events.Event, ms
 	if err != nil {
 		return err
 	}
-	if _, err := persistOutbound(ctx, tx, ev, msg, conv.ID, reply, h.Debouncer.Clock.Now()); err != nil {
+	if _, err := h.persistOutbound(ctx, tx, ev, msg, conv.ID, reply, h.Debouncer.Clock.Now()); err != nil {
 		return err
 	}
 	h.writeTranscript(ev, conv.ID, turnID, stateBefore, stateAfter, msg.Text, reply, result.ToolCalls)

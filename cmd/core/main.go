@@ -99,6 +99,22 @@ func run(log *slog.Logger) error {
 	handler.Pool = pool
 	handler.TranscriptDir = envOr("TRANSCRIPT_DIR", "artifacts/transcripts")
 
+	// Payment verification (T10): the TTL after which an
+	// awaiting_verification order expires (PAYMENT_TTL_MINUTES, default
+	// the sprint 30) and the messaging window a reply must fall inside
+	// (MESSAGE_WINDOW_HOURS, default Messenger's 24). Misconfiguration
+	// fails at startup, like the provider selection below.
+	paymentTTL, err := envScaledInt("PAYMENT_TTL_MINUTES", 30, time.Minute)
+	if err != nil {
+		return err
+	}
+	handler.PaymentTTL = paymentTTL
+	windowHours, err := envScaledInt("MESSAGE_WINDOW_HOURS", 24, time.Hour)
+	if err != nil {
+		return err
+	}
+	handler.Window = windowHours
+
 	// The agent runtime (T7): provider selection at startup — an explicit
 	// LLM_PROVIDER always wins; empty means deepseek when DEEPSEEK_API_KEY is
 	// set, else the fake provider. A misconfiguration fails here, not on the
@@ -160,11 +176,25 @@ func run(log *slog.Logger) error {
 		})
 	}
 
-	consumed := make(chan error, 1)
-	go func() {
-		log.Info("core: consuming", "kind", events.TypeMessageIn, "debounce_window_ms", debounceWindow, "redis", redisURL)
-		consumed <- consumer.Consume(ctx, events.TypeMessageIn, handler.HandleMessageIn)
-	}()
+	// Three consumers share one queue.Consumer: message.in turns,
+	// staff.action payment decisions (T10 — the simulator/console emit
+	// them) and payment.expire verification timeouts (T10).
+	consumed := make(chan error, 3)
+	consume := func(kind string, h queue.Handler) {
+		go func() {
+			log.Info("core: consuming", "kind", kind)
+			consumed <- consumer.Consume(ctx, kind, h)
+		}()
+	}
+	log.Info("core: consuming message.in", "debounce_window_ms", debounceWindow, "redis", redisURL)
+	consume(events.TypeMessageIn, handler.HandleMessageIn)
+	consume(events.TypeStaffAction, handler.HandleStaffAction)
+	consume(orchestrator.KindPaymentExpire, handler.HandlePaymentExpire)
+	drainConsumers := func() {
+		for range 3 {
+			<-consumed
+		}
+	}
 	served := make(chan error, len(servers))
 	for _, s := range servers {
 		server := s
@@ -186,7 +216,7 @@ func run(log *slog.Logger) error {
 	select {
 	case err := <-served:
 		stop()
-		<-consumed
+		drainConsumers()
 		waitHandlers()
 		return err
 	case <-ctx.Done():
@@ -200,7 +230,7 @@ func run(log *slog.Logger) error {
 			srvErr = err
 		}
 	}
-	<-consumed
+	drainConsumers()
 	waitHandlers()
 	return srvErr
 }
@@ -228,6 +258,22 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envScaledInt reads a positive integer count from the env and scales it
+// by unit (PAYMENT_TTL_MINUTES in minutes, MESSAGE_WINDOW_HOURS in
+// hours): empty takes def (already in unit), anything else must be a
+// positive integer.
+func envScaledInt(key string, def int, unit time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return time.Duration(def) * unit, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, v)
+	}
+	return time.Duration(n) * unit, nil
 }
 
 // startConsole validates the console's env (§11) and wires its handler:
