@@ -75,7 +75,7 @@ provider: fake
 | `make simulate` | 300-customer flash-sale simulation → `artifacts/report.json` (lands in T11, Sprint 2). |
 | `make smoke-live` | Optional real-model smoke, needs `DEEPSEEK_API_KEY` (lands in T13, Sprint 2). |
 
-`make test` must stay green before any commit. CI runs in parallel against ephemeral postgres:16 + redis:7 services: lint (`gofmt`, `go mod tidy` drift, `go vet`, `go build`), OS-balanced test shards (`go test -shuffle=on` with coverage), race-detector shards (`go test -race`), the checkpoint gates (`make demo-check` CP3, `make ack-smoke` CP1, `make burst` CP2), and the `make sqlc` drift check.
+`make test` must stay green before any commit. CI runs three parallel jobs, with Postgres and Redis from the same `docker-compose.yml` (`make up`): static checks (`gofmt`, `go mod tidy` drift, `go vet`, `go build`, `make sqlc` drift), the full Go test suite (`-race -shuffle=on`, with coverage), and the release gates (`make ack-smoke` CP1, `make burst` CP2, `make demo-check` CP3).
 
 ## Environment
 
