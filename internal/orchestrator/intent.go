@@ -496,11 +496,11 @@ type matchCandidate struct {
 // does not already say more specifically. Containment is strict (equal
 // evidence never subsumes) and is span containment for SKU-vs-SKU, token
 // set containment across evidence kinds.
-func candidateSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
+func candidateSubsumedBy(a, b matchCandidate, counts map[string]int, tokens []string) bool {
 	if a.skuTokens != nil && !skuSubsumedBy(a, b, counts) {
 		return false
 	}
-	if a.attrNeed != nil && !attrSubsumedBy(a, b) {
+	if a.attrNeed != nil && !attrSubsumedBy(a, b, tokens, counts) {
 		return false
 	}
 	return true
@@ -543,11 +543,21 @@ func skuSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
 // skuEntirelyConsumed reports whether one match of the other candidate's
 // attrs (one instance of each attr token; the caller has established
 // a's SKU token set is a subset of those tokens) leaves fewer instances
-// of some SKU token than a single SKU occurrence needs — i.e. every SKU
-// occurrence is entirely consumed by that one attr match. Counts are
-// the message token frequencies.
+// of every SKU token than a single SKU occurrence needs — i.e. every
+// SKU token lacks a spare instance beyond that one attr match, so
+// every SKU occurrence is entirely consumed by that one attr match.
 func skuEntirelyConsumed(a matchCandidate, counts map[string]int) bool {
-	for t, freq := range tokenCountsOf(a.skuTokens) {
+	return tokensEntirelyConsumed(a.skuTokens, counts)
+}
+
+// tokensEntirelyConsumed reports whether one match consuming one
+// instance of each token of a superset evidence (the caller has
+// established need's token set is a subset of those tokens) leaves
+// fewer instances of every token in need than one occurrence of need
+// needs — i.e. every token in need lacks a spare instance beyond that
+// one match. Counts are the message token frequencies.
+func tokensEntirelyConsumed(need []string, counts map[string]int) bool {
+	for t, freq := range tokenCountsOf(need) {
 		if counts[t]-1 >= freq {
 			return false
 		}
@@ -556,16 +566,50 @@ func skuEntirelyConsumed(a matchCandidate, counts map[string]int) bool {
 }
 
 // attrSubsumedBy reports whether a's attr match is strictly contained
-// in b: a strict subset of b's attr tokens, or of b's named-SKU tokens
-// (an incidental {size:"M"} inside "PJB-BLU-M").
-func attrSubsumedBy(a, b matchCandidate) bool {
-	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.attrNeed) && len(a.attrNeed) < len(b.attrNeed) {
+// in b: a strict subset of b's attr tokens only when one match of b's
+// attrs consumes every instance of a's attr tokens (a separately
+// typed "white XL ar off-white XL" survives, mirroring
+// skuEntirelyConsumed for a SKU under attrs — attr evidence is
+// bag-of-words, so counts cannot attribute spare instances to a
+// separate mention and any spare instance of any of a's tokens, even
+// from a repeated subsuming mention, stays ambiguous), or a strict
+// subset of b's named-SKU tokens only when every occurrence of each
+// of a's attr tokens lies inside some occurrence span of b's SKU (an
+// incidental {size:"M"} inside "PJB-BLU-M"; a separately typed "M"
+// beside it survives).
+func attrSubsumedBy(a, b matchCandidate, tokens []string, counts map[string]int) bool {
+	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.attrNeed) && len(a.attrNeed) < len(b.attrNeed) &&
+		tokensEntirelyConsumed(a.attrNeed, counts) {
 		return true
 	}
-	if b.skuTokens != nil && everyTokenIn(b.skuTokens, a.attrNeed) && len(a.attrNeed) < len(b.skuSet) {
+	if b.skuTokens != nil && everyTokenIn(b.skuTokens, a.attrNeed) && len(a.attrNeed) < len(b.skuSet) &&
+		everyOccurrenceInsideSKU(a.attrNeed, b, tokens) {
 		return true
 	}
 	return false
+}
+
+// everyOccurrenceInsideSKU reports whether every occurrence in tokens
+// of each need token lies inside some occurrence span of b's SKU.
+func everyOccurrenceInsideSKU(need []string, b matchCandidate, tokens []string) bool {
+	for _, t := range need {
+		for i, tok := range tokens {
+			if tok != t {
+				continue
+			}
+			inside := false
+			for _, s := range b.skuStarts {
+				if i >= s && i < s+len(b.skuTokens) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func tokenSetOf(tokens []string) map[string]bool {
@@ -605,7 +649,15 @@ func tokenCountsOf(tokens []string) map[string]int {
 // of "PJB-BLU-M" — but only when every "BLU-M" occurrence is contained,
 // and a SKU under another's attrs drops only when one attr match
 // consumes every instance of its tokens (a separately typed "WHITE-XL
-// ar off-white XL" survives). Disjoint or merely overlapping matches —
+// ar off-white XL" survives); likewise an attr match under another's
+// attrs drops only when one superset attr match consumes every
+// instance of its tokens ("white XL ar off-white XL" survives — attr
+// evidence is bag-of-words, so a repeated subsuming mention also
+// survives), and an attr match under another's SKU drops only when
+// every occurrence of its tokens lies inside that SKU's spans (a
+// separately typed "M" beside "PJB-BLU-M" survives, while
+// "PJB-BLU-M ar PJB-BLU-M" still drops the incidental {size:"M"}).
+// Disjoint or merely overlapping matches —
 // two SKUs, two disjoint attr sets, or one variant's SKU against
 // another's attrs — subsume nothing and stay ambiguous. Exactly one
 // maximal candidate →
@@ -643,7 +695,7 @@ func matchVariant(text string, list catalogVariants) (matched string, ok bool) {
 	for i, a := range candidates {
 		subsumed := false
 		for j, b := range candidates {
-			if i != j && candidateSubsumedBy(a, b, counts) {
+			if i != j && candidateSubsumedBy(a, b, counts, tokens) {
 				subsumed = true
 				break
 			}
