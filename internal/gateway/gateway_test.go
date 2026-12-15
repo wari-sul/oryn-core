@@ -367,8 +367,11 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 	e := newEnv(t, storetest.Owners()[0])
 	enqueueOut(t, e, tenantA, chanA, 6)
 	enqueueOut(t, e, tenantB, chanB, 2) // queued behind all of A's
+	// One budget, shared by the limiter call below and every check: changing
+	// the rate changes the expectations too, not just the limiter.
+	const perSecond = 3
 	sink := &syncBuffer{}
-	out := gateway.NewOutbound(sink, gateway.NewRateLimiter(3, gateway.RealClock), gateway.RealClock)
+	out := gateway.NewOutbound(sink, gateway.NewRateLimiter(perSecond, gateway.RealClock), gateway.RealClock)
 	c, err := queue.NewConsumer(e.pool, queue.Config{Worker: "gw-test", Poll: 20 * time.Millisecond, Logger: quiet})
 	if err != nil {
 		t.Fatal(err)
@@ -377,15 +380,30 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() { c.Consume(ctx, gateway.KindMessageOut, out.Handle); close(done) }()
+	// Delivery is at-least-once: a job sent again on retry yields a second
+	// sink record with the same dedupe key. Count distinct messages,
+	// keeping the first record seen for each key.
+	dedupe := func(recs []gateway.SinkRecord) []gateway.SinkRecord {
+		seen := make(map[string]struct{}, len(recs))
+		uniq := make([]gateway.SinkRecord, 0, len(recs))
+		for _, r := range recs {
+			if _, ok := seen[r.DedupeKey]; ok {
+				continue
+			}
+			seen[r.DedupeKey] = struct{}{}
+			uniq = append(uniq, r)
+		}
+		return uniq
+	}
 	deadline := time.Now().Add(15 * time.Second)
-	for len(sink.records(t)) < 8 && time.Now().Before(deadline) {
+	for len(dedupe(sink.records(t))) < 8 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	cancel()
 	<-done
-	recs := sink.records(t)
+	recs := dedupe(sink.records(t))
 	if len(recs) != 8 {
-		t.Fatalf("sent %d, want 8", len(recs))
+		t.Fatalf("sent %d distinct messages, want 8", len(recs))
 	}
 	byAccount := map[uuid.UUID][]time.Time{}
 	for _, r := range recs {
@@ -398,17 +416,29 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 	if len(a) != 6 {
 		t.Fatalf("account A sent %d, want 6", len(a))
 	}
-	for i := 3; i < len(a); i++ {
-		if d := a[i].Sub(a[i-3]); d < time.Second {
-			t.Errorf("account A sends %d and %d are %s apart: over 3/s", i-3, i, d)
+	// SentAt is the limiter's grant time (ReserveAt), not a second clock
+	// read after the grant, so spacing compares the very times the window
+	// arithmetic used — no tolerance needed. Sort first, so the check does
+	// not depend on sink write order matching grant order.
+	slices.SortFunc(a, time.Time.Compare)
+	for i := perSecond; i < len(a); i++ {
+		if d := a[i].Sub(a[i-perSecond]); d < time.Second {
+			t.Errorf("account A sends %d and %d are %s apart: over %d/s", i-perSecond, i, d, perSecond)
 		}
+	}
+	// Loose upper bound, so over-throttling is caught too: 6 sends at
+	// perSecond/s span about a second (two windows), so under 3s leaves
+	// headroom for a loaded runner's poll and snooze delays.
+	if span := a[len(a)-1].Sub(a[0]); span >= 3*time.Second {
+		t.Errorf("account A took %s from first to last send: over-throttled", span)
 	}
 	// Account B has its own budget and is not held up behind A's throttled
 	// backlog: both B sends go out before A's last (a shared budget, or a
-	// consumer blocked on A, would put them after), and more than 3 sends land
-	// in one second — impossible under one shared 3/s budget. (Counting sends in
-	// a window does not depend on how fast the machine is, unlike a bound on the
-	// total span, which flaked on a loaded CI runner.)
+	// consumer blocked on A, would put them after), and more than perSecond
+	// sends land in one second — impossible under one shared perSecond/s
+	// budget. (Counting sends in a window does not depend on how fast the
+	// machine is, unlike a tight bound on the total span, which flaked on a
+	// loaded CI runner; the loose bound above is the span check that remains.)
 	for _, b := range byAccount[chanB] {
 		if !b.Before(a[len(a)-1]) {
 			t.Errorf("account B sent at %s, after A's last send %s: held up behind A", b, a[len(a)-1])
@@ -419,16 +449,16 @@ func TestOutboundSendsThrottledPerAccount(t *testing.T) {
 		all = append(all, r.SentAt)
 	}
 	slices.SortFunc(all, time.Time.Compare)
-	most := 0
-	for i := range all {
-		n := 0
-		for j := i; j < len(all) && all[j].Sub(all[i]) < time.Second; j++ {
-			n++
+	// More than perSecond sends within one second, across the two accounts.
+	moreThanBudget := false
+	for i := 0; i+perSecond < len(all); i++ {
+		if all[i+perSecond].Sub(all[i]) < time.Second {
+			moreThanBudget = true
+			break
 		}
-		most = max(most, n)
 	}
-	if most <= 3 {
-		t.Errorf("at most %d sends in any one second across two accounts at 3/s each: accounts share a budget", most)
+	if !moreThanBudget {
+		t.Errorf("no %d sends within one second across two accounts at %d/s each: accounts share a budget", perSecond+1, perSecond)
 	}
 }
 
