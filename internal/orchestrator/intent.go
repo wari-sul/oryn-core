@@ -430,7 +430,7 @@ type catalogVariants []catalogVariantRef
 
 // attrTokens flattens one variant's attrs JSON values ({"color":"blue",
 // "size":"M"} → ["blue", "m"]) into distinct lowercase tokens, with Bangla
-// digits normalised to ASCII (see normalizeBanglaDigits).
+// digits normalised to ASCII (see agent.NormalizeBanglaDigits).
 func (v catalogVariantRef) attrTokens() []string {
 	var m map[string]any
 	if err := json.Unmarshal(v.Attrs, &m); err != nil {
@@ -444,7 +444,7 @@ func (v catalogVariantRef) attrTokens() []string {
 			continue
 		}
 		for _, tok := range tokenize(strings.ToLower(s)) {
-			tok = normalizeBanglaDigits(tok)
+			tok = agent.NormalizeBanglaDigits(tok)
 			if !seen[tok] {
 				seen[tok] = true
 				out = append(out, tok)
@@ -454,25 +454,11 @@ func (v catalogVariantRef) attrTokens() []string {
 	return out
 }
 
-// normalizeBanglaDigits maps Bengali digits ০-৯ (U+09E6–U+09EF) to ASCII
-// 0-9, leaving every other rune unchanged ("৪২" → "42"), so a size typed
-// in Bangla digits matches the same size stored in ASCII — and reverse.
-// Local to variant matching: T20's guardrail/phone normalisation should
-// subsume this copy when it lands, not duplicate it.
-func normalizeBanglaDigits(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= '\u09e6' && r <= '\u09ef' {
-			return '0' + (r - '\u09e6')
-		}
-		return r
-	}, s)
-}
-
-// normalizeTokens applies normalizeBanglaDigits to every token.
+// normalizeTokens applies agent.NormalizeBanglaDigits to every token.
 func normalizeTokens(tokens []string) []string {
 	out := make([]string, len(tokens))
 	for i, t := range tokens {
-		out[i] = normalizeBanglaDigits(t)
+		out[i] = agent.NormalizeBanglaDigits(t)
 	}
 	return out
 }

@@ -37,16 +37,71 @@ func TestGuardrailBlocksFabricatedPrice(t *testing.T) {
 	}
 }
 
-// TestGuardrailNestedDigits: a claim must be backed as digits, and a nested
-// digit run must not accidentally whitewash an unbacked claim.
-func TestGuardrailNestedDigits(t *testing.T) {
-	// "৳1,500" vs sources whose digit runs (joined) contain 1500.
-	if _, trip := CheckGuardrail("Only ৳1,500!", []string{"order 0985, price 1,500"}); trip {
-		t.Fatal("digits-backed claim was rejected")
+// TestGuardrailClaims: every spelling of a claim is checked, and only a whole
+// number of equal value in a source backs it (#42, T20 acceptance).
+func TestGuardrailClaims(t *testing.T) {
+	sources := []string{
+		`{"price_snapshot":{"a0000000-0000-4000-8000-000000000e01":{"price":1850.5,"sale_price":1290}}}`,
+		`{"attrs":{"size":"৪২"},"sizes":[38,40],"qty_available":20,"list_price":"1,50,000.00"}`,
+		"qty 1 for 29 taka",
+		SourceFee(60),
 	}
-	// "৳2,500" vs the same sources: "2500" is not a substring — reject.
-	if _, trip := CheckGuardrail("Total ৳2,500", []string{"order 0985, price 1,500"}); !trip {
-		t.Fatal("an unbacked claim passed (digits must match)")
+	for _, tc := range []struct {
+		reply string
+		trips bool
+	}{
+		// fabricated, in every spelling
+		{"৳9999", true},
+		{"9999৳", true},
+		{"9999tk", true},
+		{"9999 Tk", true},
+		{"tk9999", true},
+		{"Tk. 9999", true},
+		{"BDT: 9999", true},
+		{"9999 takar moto", true},
+		{"dam 9999", true},
+		{"দাম ৯৯৯৯", true},
+		{"৯,৯৯৯ টাকা", true},
+		{"টাকা ৯৯৯৯", true},
+		{"স্টক ৫", true},
+		{"৫ পিস", true},
+		{"stock: 5", true},
+		{"Price: **9999**", true},
+		{"**9999** taka", true},
+		// digits that are there, but not as that number
+		{"129 taka", true},           // across "1" and "29" (#42)
+		{"price 29060", true},        // across two numbers
+		{"price 90", true},           // inside 1290
+		{"price 4000", true},         // inside the UUID
+		{"price 3840", true},         // across a JSON array
+		{"৳1290.50", true},           // another amount
+		{"৳1850", true},              // 1850.5 rounded down
+		{"size 42 price 9999", true}, // the backed 42 must not hide 9999
+		{"৳1,290, ekhon 9999 taka", true},
+		// backed
+		{"৳1,290", false},
+		{"1290৳", false},
+		{"1290.00 taka", false},
+		{"দাম ১,২৯০ টাকা", false},
+		{"৳1850.50", false},
+		{"tk 1,50,000", false},
+		{"delivery ৳60, stock 20 pcs.", false},
+		{"size 42 price 1290", false},
+		{"price 38, price 40", false},
+		{"size 7 ৳1290", false}, // the ৳ belongs to 1290
+		// not a money/stock claim
+		{"Road 3, House 12, 01712345678", false},
+		{"apnar order 9999", false},
+		{"blue M is in stock. 3 colours ache", false},
+	} {
+		fixed, tripped := CheckGuardrail(tc.reply, sources)
+		want := tc.reply
+		if tc.trips {
+			want = GuardrailFallbackText
+		}
+		if tripped != tc.trips || fixed != want {
+			t.Errorf("%q: tripped = %v, reply %q; want %v", tc.reply, tripped, fixed, tc.trips)
+		}
 	}
 }
 
