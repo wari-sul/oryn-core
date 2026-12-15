@@ -67,11 +67,11 @@ func TestHistogramDeltaQuantile(t *testing.T) {
 
 func TestServerP99BeyondBuckets(t *testing.T) {
 	before := histo(t, "0", "0", "0", "0")
-	if ms, beyond := serverP99(histo(t, "90", "95", "98", "100").minus(before)); !beyond || ms != beyondBucketsP99Ms {
-		t.Fatalf("p99 in the overflow bucket = (%v, %v), want (%v, true)", ms, beyond, beyondBucketsP99Ms)
+	if ms := serverP99(histo(t, "90", "95", "98", "100").minus(before)); ms != beyondBucketsP99Ms {
+		t.Fatalf("p99 in the overflow bucket = %v, want the %v sentinel", ms, beyondBucketsP99Ms)
 	}
-	if ms, beyond := serverP99(histo(t, "99", "100", "100", "100").minus(before)); beyond || ms != 5 {
-		t.Fatalf("p99 = (%v, %v), want (5, false)", ms, beyond)
+	if ms := serverP99(histo(t, "99", "100", "100", "100").minus(before)); ms != 5 {
+		t.Fatalf("p99 = %v, want 5 (the 0.005s bucket bound, in ms)", ms)
 	}
 }
 
@@ -95,7 +95,6 @@ func TestCP1Gate(t *testing.T) {
 		{"server p99 at the gate edge", func(r *ackSmokeReport) { r.ServerP99Ms = 500 }, 100, true, ""},
 		{"achieved exactly 95%", func(r *ackSmokeReport) {}, 95, true, ""},
 		{"beyond the buckets", func(r *ackSmokeReport) {
-			r.ServerP99Inf = true
 			r.ServerP99Ms = beyondBucketsP99Ms
 		}, 100, false, "beyond buckets must fail despite the sentinel passing <="},
 		{"a request did not answer 200", func(r *ackSmokeReport) { r.Statuses["200"] = 99 }, 100, false, "statuses"},
@@ -190,6 +189,7 @@ func TestAckSmokeExitCode(t *testing.T) {
 func TestSignalContext(t *testing.T) {
 	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
 		ctx, signalOf, stop := signalContext()
+		t.Cleanup(stop) // even if a Fatalf fires below, sigCh must not stay registered
 		if err := syscall.Kill(syscall.Getpid(), sig.(syscall.Signal)); err != nil {
 			t.Fatalf("kill %v: %v", sig, err)
 		}
@@ -202,6 +202,7 @@ func TestSignalContext(t *testing.T) {
 			t.Errorf("signalOf() = %v, want %v", got, sig)
 		}
 		stop()
+		stop() // idempotent: the t.Cleanup above calls it a third time
 	}
 }
 

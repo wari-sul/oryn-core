@@ -45,7 +45,6 @@ type ackSmokeReport struct {
 	ClientP99Ms  float64        `json:"client_p99_ms"`
 	ServerCount  float64        `json:"server_count"`
 	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99; beyondBucketsP99Ms = beyond the largest bucket
-	ServerP99Inf bool           `json:"server_p99_beyond_buckets,omitempty"`
 	GateMs       float64        `json:"gate_ms"`
 	Pass         bool           `json:"pass"`
 	Interrupted  bool           `json:"interrupted,omitempty"` // the run was cut short by a signal; figures cover sent requests only
@@ -55,7 +54,8 @@ type ackSmokeReport struct {
 }
 
 // beyondBucketsP99Ms is ServerP99Ms when p99 lies beyond the largest bucket
-// (JSON has no +Inf) — the one sentinel, paired with ServerP99Inf.
+// (JSON has no +Inf) — the one sentinel. Negative, so cp1Pass's
+// 0 <= ServerP99Ms check rejects it (a <= gate check alone would pass -1).
 const beyondBucketsP99Ms = -1
 
 // smokeNote is printed with every report: the cleanup removes job rows only.
@@ -144,7 +144,7 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 		if after != nil {
 			delta := after.minus(before)
 			rep.ServerCount = delta.count
-			rep.ServerP99Ms, rep.ServerP99Inf = serverP99(delta)
+			rep.ServerP99Ms = serverP99(delta)
 		}
 		return rep, achieved
 	}
@@ -305,9 +305,10 @@ func interruptedExitCode(sig os.Signal) int {
 }
 
 // signalContext returns a context cancelled by the first SIGINT/SIGTERM, a
-// report of that signal, and the stop func releasing both. After the first
-// signal the default disposition is restored, so a second one still stops
-// the process at once (e.g. during cleanup).
+// report of that signal, and the stop func releasing both (idempotent: safe
+// to call via defer and t.Cleanup alike). After the first signal the default
+// disposition is restored, so a second one still stops the process at once
+// (e.g. during cleanup).
 func signalContext() (context.Context, func() os.Signal, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sigCh := make(chan os.Signal, 1)
@@ -331,10 +332,13 @@ func signalContext() (context.Context, func() os.Signal, func()) {
 		defer mu.Unlock()
 		return sig
 	}
+	var stopOnce sync.Once
 	stop := func() {
-		signal.Stop(sigCh)
-		close(done)
-		cancel()
+		stopOnce.Do(func() {
+			signal.Stop(sigCh)
+			close(done)
+			cancel()
+		})
 	}
 	return ctx, signalOf, stop
 }
@@ -390,24 +394,24 @@ func removeSmokeJobs(account, run string) (int64, error) {
 
 // cp1Pass is the CP1 gate (§3.3 "< 500 ms"): every sent request answered 200,
 // the server histogram counted each one, its p99 bucket's inclusive upper
-// edge is within the gate and not beyond the buckets (ServerP99Inf — the
-// beyond-buckets sentinel alone would pass the <= check), the exact
-// client-side p99 (which includes the network) is below the gate, and the
-// load was really offered (achieved >= 95% of rate).
+// edge is within the gate and not beyond the buckets (ServerP99Ms >= 0 — the
+// negative beyond-buckets sentinel would otherwise pass the <= check), the
+// exact client-side p99 (which includes the network) is below the gate, and
+// the load was really offered (achieved >= 95% of rate).
 func cp1Pass(rep ackSmokeReport, sent int, achieved float64, rate int) bool {
 	return rep.Statuses["200"] == sent && rep.ServerCount >= float64(sent) &&
-		!rep.ServerP99Inf && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(rate)
+		rep.ServerP99Ms >= 0 && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(rate)
 }
 
-// serverP99 is the p99 bucket bound in ms, or (beyondBucketsP99Ms, true) when
-// p99 lies beyond the largest bucket: JSON has no +Inf, and a run that misses
+// serverP99 is the p99 bucket bound in ms, or beyondBucketsP99Ms when p99
+// lies beyond the largest bucket: JSON has no +Inf, and a run that misses
 // the gate must still leave its report.
-func serverP99(h histogram) (ms float64, beyond bool) {
+func serverP99(h histogram) float64 {
 	q := h.quantile(0.99)
 	if math.IsInf(q, 1) {
-		return beyondBucketsP99Ms, true
+		return beyondBucketsP99Ms
 	}
-	return q * 1000, false
+	return q * 1000
 }
 
 // histogram is a scraped cumulative Prometheus histogram.
