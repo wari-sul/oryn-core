@@ -985,7 +985,7 @@ func TestHandlerSnoozesOnLockAndWindow(t *testing.T) {
 		}
 		t.Cleanup(func() { hold.Rollback(context.Background()) })
 		var granted bool
-		if err := hold.QueryRow(e.ctx, `SELECT pg_try_advisory_xact_lock(hashtext($1::text))`, convID1.String()).Scan(&granted); err != nil {
+		if err := hold.QueryRow(e.ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))`, convID1.String()).Scan(&granted); err != nil {
 			t.Fatal(err)
 		}
 		if !granted {
