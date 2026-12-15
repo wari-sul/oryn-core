@@ -44,7 +44,7 @@ type ackSmokeReport struct {
 	ClientP50Ms  float64        `json:"client_p50_ms"`
 	ClientP99Ms  float64        `json:"client_p99_ms"`
 	ServerCount  float64        `json:"server_count"`
-	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99; -1 = beyond the largest bucket
+	ServerP99Ms  float64        `json:"server_p99_ms_upper_bound"` // upper bound (le, inclusive) of the bucket holding p99; beyondBucketsP99Ms = beyond the largest bucket
 	ServerP99Inf bool           `json:"server_p99_beyond_buckets,omitempty"`
 	GateMs       float64        `json:"gate_ms"`
 	Pass         bool           `json:"pass"`
@@ -53,6 +53,10 @@ type ackSmokeReport struct {
 	CleanupError string         `json:"cleanup_error,omitempty"`
 	Note         string         `json:"note"`
 }
+
+// beyondBucketsP99Ms is ServerP99Ms when p99 lies beyond the largest bucket
+// (JSON has no +Inf) — the one sentinel, paired with ServerP99Inf.
+const beyondBucketsP99Ms = -1
 
 // smokeNote is printed with every report: the cleanup removes job rows only.
 const smokeNote = "run with no core consuming message.in: jobs it handles during the run have effects this cleanup does not undo"
@@ -114,9 +118,9 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 	}()
 	var before histogram
 	// buildReport builds a report over the first sent requests; after, when
-	// given, also yields the server-side delta. It returns that delta's count
-	// and the achieved rate for the gate.
-	buildReport := func(sent int, after *histogram) (ackSmokeReport, float64, float64) {
+	// given, also yields the server-side delta. It returns the achieved rate
+	// for the gate (cp1Pass reads the rest off the report).
+	buildReport := func(sent int, after *histogram) (ackSmokeReport, float64) {
 		rep := ackSmokeReport{
 			Run: run, URL: *url, Rate: *rate, Duration: dur.String(), Sent: sent, Statuses: map[string]int{},
 			Note: smokeNote, GateMs: ms(*gate),
@@ -137,14 +141,12 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 		for _, c := range codes[:sent] {
 			rep.Statuses[strconv.Itoa(c)]++
 		}
-		deltaCount := 0.0
 		if after != nil {
 			delta := after.minus(before)
-			deltaCount = delta.count
 			rep.ServerCount = delta.count
 			rep.ServerP99Ms, rep.ServerP99Inf = serverP99(delta)
 		}
-		return rep, deltaCount, achieved
+		return rep, achieved
 	}
 	// writePartial leaves the partial report of an interrupted run and returns
 	// the *interruptedError for it. Callers must have waited for in-flight
@@ -153,7 +155,7 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 	// already cancelled and must not take the cleanup down with it.
 	writePartial := func(after *histogram) error {
 		ie := &interruptedError{signal: signalOf()}
-		rep, _, _ := buildReport(sent, after)
+		rep, _ := buildReport(sent, after)
 		rep.Interrupted = true // Pass stays false: an interrupted run proves nothing
 		if sent > 0 && !cleaned {
 			cleaned = true
@@ -168,10 +170,12 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 		}
 		return ie
 	}
-	wasInterrupted := func(err error) bool { return ctx.Err() != nil || errors.Is(err, context.Canceled) }
+	// An interrupted scrape is recognised by ctx.Err() alone: the signal
+	// context is the only context these requests carry (client timeouts do
+	// not cancel it), so a cancelled ctx means the signal, not the scrape.
 	before, err := scrapeHistogram(ctx, client, *url+"/metrics", ackHistogram)
 	if err != nil {
-		if wasInterrupted(err) {
+		if ctx.Err() != nil {
 			return writePartial(nil)
 		}
 		return fmt.Errorf("scrape before: %w", err)
@@ -179,9 +183,22 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 	var wg sync.WaitGroup
 	tick := time.NewTicker(time.Second / time.Duration(*rate))
 	for i := range n {
+		// Never launch on a cancelled context: select alone chooses
+		// randomly when tick.C and ctx.Done() are both ready, which would
+		// send one dead request past the interrupt.
+		if ctx.Err() != nil {
+			tick.Stop()
+			wg.Wait()
+			return writePartial(nil)
+		}
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
+			tick.Stop()
+			wg.Wait()
+			return writePartial(nil)
+		}
+		if ctx.Err() != nil { // the signal landed with the tick
 			tick.Stop()
 			wg.Wait()
 			return writePartial(nil)
@@ -191,14 +208,15 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 				AccountID: *account, SenderID: fmt.Sprintf("%s-c%d", run, i%300),
 				MessageID: fmt.Sprintf("%s-%d", run, i), Text: "smoke",
 			})
+			t0 := time.Now()
+			starts[i] = t0 // before any early return, so starts never holds a zero time
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, *url+"/webhooks/mock", bytes.NewReader(body))
 			if err != nil {
 				codes[i] = -1
+				lat[i] = time.Since(t0)
 				return
 			}
 			req.Header.Set(gateway.SignatureHeader, gateway.Sign([]byte(secret), body))
-			t0 := time.Now()
-			starts[i] = t0
 			resp, err := client.Do(req)
 			lat[i] = time.Since(t0)
 			if err != nil {
@@ -219,7 +237,7 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 
 	after, err := scrapeHistogram(ctx, client, *url+"/metrics", ackHistogram)
 	if err != nil {
-		if wasInterrupted(err) {
+		if ctx.Err() != nil {
 			return writePartial(nil)
 		}
 		return fmt.Errorf("scrape after: %w", err)
@@ -227,13 +245,8 @@ func runAckSmoke(ctx context.Context, signalOf func() os.Signal, args []string) 
 	if ctx.Err() != nil { // interrupted while the closing scrape was in flight
 		return writePartial(&after)
 	}
-	rep, deltaCount, achieved := buildReport(n, &after)
-	// Gate (§3.3 "< 500 ms"): the server histogram only bounds p99 by its bucket's
-	// inclusive upper edge, so that edge must be within the gate, and the exact
-	// client-side p99 (which includes the network) must be below it. The load
-	// must also really have been offered.
-	rep.Pass = rep.Statuses["200"] == n && deltaCount >= float64(n) &&
-		!rep.ServerP99Inf && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(*rate)
+	rep, achieved := buildReport(n, &after)
+	rep.Pass = cp1Pass(rep, n, achieved, *rate)
 	cleaned = true
 	rep.JobsRemoved, err = removeSmokeJobs(*account, run)
 	if err != nil {
@@ -269,6 +282,16 @@ func (e *interruptedError) Error() string {
 }
 
 func (e *interruptedError) Is(target error) bool { return target == errInterrupted }
+
+// ackSmokeExitCode is the process exit code for an ackSmoke error: 130/143
+// when the run was interrupted by that signal, 1 otherwise.
+func ackSmokeExitCode(err error) int {
+	var ie *interruptedError
+	if errors.As(err, &ie) {
+		return interruptedExitCode(ie.signal)
+	}
+	return 1
+}
 
 // interruptedExitCode is the shell exit code for a run interrupted by sig.
 func interruptedExitCode(sig os.Signal) int {
@@ -365,13 +388,24 @@ func removeSmokeJobs(account, run string) (int64, error) {
 	return n, err
 }
 
-// serverP99 is the p99 bucket bound in ms, or (-1, true) when p99 lies beyond
-// the largest bucket: JSON has no +Inf, and a run that misses the gate must
-// still leave its report.
+// cp1Pass is the CP1 gate (§3.3 "< 500 ms"): every sent request answered 200,
+// the server histogram counted each one, its p99 bucket's inclusive upper
+// edge is within the gate and not beyond the buckets (ServerP99Inf — the
+// beyond-buckets sentinel alone would pass the <= check), the exact
+// client-side p99 (which includes the network) is below the gate, and the
+// load was really offered (achieved >= 95% of rate).
+func cp1Pass(rep ackSmokeReport, sent int, achieved float64, rate int) bool {
+	return rep.Statuses["200"] == sent && rep.ServerCount >= float64(sent) &&
+		!rep.ServerP99Inf && rep.ServerP99Ms <= rep.GateMs && rep.ClientP99Ms < rep.GateMs && achieved >= 0.95*float64(rate)
+}
+
+// serverP99 is the p99 bucket bound in ms, or (beyondBucketsP99Ms, true) when
+// p99 lies beyond the largest bucket: JSON has no +Inf, and a run that misses
+// the gate must still leave its report.
 func serverP99(h histogram) (ms float64, beyond bool) {
 	q := h.quantile(0.99)
 	if math.IsInf(q, 1) {
-		return -1, true
+		return beyondBucketsP99Ms, true
 	}
 	return q * 1000, false
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/wari-sul/orphis-agent-v2-backend/fixtures"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/agentcfg"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/events"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/store"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/db"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/store/storetest"
@@ -746,7 +747,7 @@ func TestStateNameIsFrozen(t *testing.T) {
 
 func TestOrderStatesAreChecked(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
-		fulfillment := []string{"processing", "approved", "packaging", "shipped", "delivered", "cancelled", "returned", "failed"}
+		fulfillment := events.FulfillmentStates // the one shared list (internal/events)
 		payment := []string{"awaiting_payment", "awaiting_verification", "payment_confirmed", "cancelled", "returned", "failed"}
 		err := appScoped(t, e, tenantA, func(tx pgx.Tx) error {
 			var cust uuid.UUID

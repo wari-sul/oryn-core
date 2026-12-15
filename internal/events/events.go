@@ -202,12 +202,23 @@ func canonicalUUID(s string) bool {
 	return err == nil && u.String() == s
 }
 
-// fulfillmentStates are orders.fulfillment_state's CHECK values (0001,
-// CONCEPT §4.3): a delivery.update key names one of them, in that spelling.
-var fulfillmentStates = map[string]bool{
-	"processing": true, "approved": true, "packaging": true, "shipped": true,
-	"delivered": true, "cancelled": true, "returned": true, "failed": true,
+// FulfillmentStates are orders.fulfillment_state's CHECK values (0001,
+// CONCEPT §4.3), in DDL order: a delivery.update key names one of them, in
+// that spelling. This is the one list — store tests iterate it against the
+// CHECK itself, so a state added in DDL and here cannot drift apart. Treat
+// as read-only.
+var FulfillmentStates = []string{
+	"processing", "approved", "packaging", "shipped",
+	"delivered", "cancelled", "returned", "failed",
 }
+
+var fulfillmentStates = func() map[string]bool {
+	m := make(map[string]bool, len(FulfillmentStates))
+	for _, s := range FulfillmentStates {
+		m[s] = true
+	}
+	return m
+}()
 
 // validName: a channel name in its one spelling — a lowercase letter, then
 // lowercase letters, digits and '_' ("mock", "messenger", "whatsapp_cloud").

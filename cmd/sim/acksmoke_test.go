@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -66,11 +67,48 @@ func TestHistogramDeltaQuantile(t *testing.T) {
 
 func TestServerP99BeyondBuckets(t *testing.T) {
 	before := histo(t, "0", "0", "0", "0")
-	if ms, beyond := serverP99(histo(t, "90", "95", "98", "100").minus(before)); !beyond || ms != -1 {
-		t.Fatalf("p99 in the overflow bucket = (%v, %v), want (-1, true)", ms, beyond)
+	if ms, beyond := serverP99(histo(t, "90", "95", "98", "100").minus(before)); !beyond || ms != beyondBucketsP99Ms {
+		t.Fatalf("p99 in the overflow bucket = (%v, %v), want (%v, true)", ms, beyond, beyondBucketsP99Ms)
 	}
 	if ms, beyond := serverP99(histo(t, "99", "100", "100", "100").minus(before)); beyond || ms != 5 {
 		t.Fatalf("p99 = (%v, %v), want (5, false)", ms, beyond)
+	}
+}
+
+// The CP1 gate as one predicate: every condition, including the
+// beyond-buckets case where the sentinel alone (-1 <= gate) would pass.
+func TestCP1Gate(t *testing.T) {
+	good := func() ackSmokeReport {
+		return ackSmokeReport{
+			Statuses: map[string]int{"200": 100}, ServerCount: 100,
+			ServerP99Ms: 100, GateMs: 500, ClientP99Ms: 10,
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*ackSmokeReport)
+		achieved float64
+		wantPass bool
+		why      string
+	}{
+		{"everything met", func(r *ackSmokeReport) {}, 100, true, ""},
+		{"server p99 at the gate edge", func(r *ackSmokeReport) { r.ServerP99Ms = 500 }, 100, true, ""},
+		{"achieved exactly 95%", func(r *ackSmokeReport) {}, 95, true, ""},
+		{"beyond the buckets", func(r *ackSmokeReport) {
+			r.ServerP99Inf = true
+			r.ServerP99Ms = beyondBucketsP99Ms
+		}, 100, false, "beyond buckets must fail despite the sentinel passing <="},
+		{"a request did not answer 200", func(r *ackSmokeReport) { r.Statuses["200"] = 99 }, 100, false, "statuses"},
+		{"server counted fewer than sent", func(r *ackSmokeReport) { r.ServerCount = 99 }, 100, false, "server count"},
+		{"server p99 over the gate", func(r *ackSmokeReport) { r.ServerP99Ms = 501 }, 100, false, "server p99"},
+		{"client p99 at the gate", func(r *ackSmokeReport) { r.ClientP99Ms = 500 }, 100, false, "client p99 is strict <"},
+		{"load not really offered", func(r *ackSmokeReport) {}, 94.9, false, "achieved rate"},
+	} {
+		rep := good()
+		tc.mutate(&rep)
+		if got := cp1Pass(rep, 100, tc.achieved, 100); got != tc.wantPass {
+			t.Errorf("%s: cp1Pass = %v, want %v (%s)", tc.name, got, tc.wantPass, tc.why)
+		}
 	}
 }
 
@@ -124,6 +162,46 @@ func TestInterruptedExitCode(t *testing.T) {
 		if got := (&interruptedError{signal: sig}).Error(); got != want {
 			t.Errorf("Error() for %v = %q, want %q", sig, got, want)
 		}
+	}
+}
+
+func TestAckSmokeExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"nil", nil, 1},
+		{"generic", errors.New("boom"), 1},
+		{"wrapped generic", fmt.Errorf("scrape after: %w", errors.New("boom")), 1},
+		{"SIGINT", &interruptedError{signal: os.Interrupt}, 130},
+		{"SIGTERM", &interruptedError{signal: syscall.SIGTERM}, 143},
+		{"wrapped SIGTERM (partial-write failure path)", fmt.Errorf("%w: write partial report: %v", &interruptedError{signal: syscall.SIGTERM}, errors.New("disk")), 143},
+	} {
+		if got := ackSmokeExitCode(tc.err); got != tc.want {
+			t.Errorf("%s: ackSmokeExitCode(%v) = %d, want %d", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// signalContext: a real SIGINT/SIGTERM to this process (delivered to the
+// Notify channel registered by signalContext, so it cannot kill the test)
+// cancels the context and is reported by signalOf.
+func TestSignalContext(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		ctx, signalOf, stop := signalContext()
+		if err := syscall.Kill(syscall.Getpid(), sig.(syscall.Signal)); err != nil {
+			t.Fatalf("kill %v: %v", sig, err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("ctx not cancelled by %v", sig)
+		}
+		if got := signalOf(); got != sig {
+			t.Errorf("signalOf() = %v, want %v", got, sig)
+		}
+		stop()
 	}
 }
 
