@@ -277,7 +277,7 @@ func (q *Queries) ListArmedPendingNews(ctx context.Context, arg ListArmedPending
 }
 
 const listOrderItemsByOrder = `-- name: ListOrderItemsByOrder :many
-SELECT variant_id, qty FROM order_items WHERE tenant_id = $1 AND order_id = $2
+SELECT variant_id, qty FROM order_items WHERE tenant_id = $1 AND order_id = $2 ORDER BY variant_id
 `
 
 type ListOrderItemsByOrderParams struct {
@@ -290,6 +290,9 @@ type ListOrderItemsByOrderRow struct {
 	Qty       int32
 }
 
+// Ordered by variant_id so a multi-item stock release locks stock_levels
+// rows in one deterministic order (deadlock avoidance; single-variant in
+// the sprint, but the release loop must not depend on that).
 func (q *Queries) ListOrderItemsByOrder(ctx context.Context, arg ListOrderItemsByOrderParams) ([]ListOrderItemsByOrderRow, error) {
 	rows, err := q.db.Query(ctx, listOrderItemsByOrder, arg.TenantID, arg.OrderID)
 	if err != nil {

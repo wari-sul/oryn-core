@@ -70,7 +70,16 @@ func (h *Handler) HandleStaffAction(ctx context.Context, tx pgx.Tx, job queue.Jo
 	if sa.Action == events.ActionConfirm {
 		decision = decisionConfirm
 	}
-	return h.applyVerificationDecision(ctx, tx, ev.TenantID, sa.VerificationID, decision, ev.ReceivedAt)
+	// Send-time enforcement uses execution time, never only the tap time:
+	// a confirm tapped inside the window (23h59) but consumed after it
+	// closed (24h01, queue lag/restart) must arm pending_news, not send
+	// past the window. max() keeps future-dated test/simulator events
+	// (received_at ahead of the processing clock) behaving as stamped.
+	at := ev.ReceivedAt
+	if now := h.Debouncer.Clock.Now(); now.After(at) {
+		at = now
+	}
+	return h.applyVerificationDecision(ctx, tx, ev.TenantID, sa.VerificationID, decision, at)
 }
 
 // HandlePaymentExpire processes one payment.expire job: the verification

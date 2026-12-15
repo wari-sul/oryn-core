@@ -54,8 +54,11 @@ UPDATE orders
 SET payment_state = $3, fulfillment_state = $4
 WHERE tenant_id = $1 AND id = $2 AND payment_state = $5;
 
+-- Ordered by variant_id so a multi-item stock release locks stock_levels
+-- rows in one deterministic order (deadlock avoidance; single-variant in
+-- the sprint, but the release loop must not depend on that).
 -- name: ListOrderItemsByOrder :many
-SELECT variant_id, qty FROM order_items WHERE tenant_id = $1 AND order_id = $2;
+SELECT variant_id, qty FROM order_items WHERE tenant_id = $1 AND order_id = $2 ORDER BY variant_id;
 
 -- Stock release on reject/expiry: put the committed qty back (the movement
 -- row beside it keeps the ledger honest — released stock is sellable again,

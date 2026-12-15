@@ -50,16 +50,22 @@ func registerPaymentRoutes(mux *http.ServeMux, s *Server) {
 // pending verification, inside one WithTenant transaction. The §7.1 dedupe
 // key (staff:<verification_id>) makes a second tap a duplicate enqueue,
 // not a second decision: duplicated reports that the first tap's job
-// already stands.
-func (s *Server) emitStaffAction(ctx context.Context, tenant, orderID uuid.UUID, action, staffRef string) (verID uuid.UUID, duplicated bool, err error) {
+// already stands. A non-Nil convID additionally binds the order to its
+// conversation (the page route: {order} must belong to {conv} — a mismatch
+// reads as not-found, never as another conversation's action).
+func (s *Server) emitStaffAction(ctx context.Context, tenant, convID, orderID uuid.UUID, action, staffRef string) (verID uuid.UUID, duplicated bool, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := store.WithTenant(ctx, tx, tenant); err != nil {
 			return err
 		}
-		var paymentState string
-		if err := tx.QueryRow(ctx, `
-			SELECT payment_state FROM orders WHERE tenant_id = $1 AND id = $2`,
-			tenant, orderID).Scan(&paymentState); err != nil {
+		orderQ := `SELECT 1 FROM orders WHERE tenant_id = $1 AND id = $2`
+		orderArgs := []any{tenant, orderID}
+		if convID != uuid.Nil {
+			orderQ += ` AND conversation_id = $3`
+			orderArgs = append(orderArgs, convID)
+		}
+		var one int
+		if err := tx.QueryRow(ctx, orderQ, orderArgs...).Scan(&one); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errOrderNotFound
 			}
@@ -139,7 +145,7 @@ func (s *Server) paymentActionAPI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, `action must be "confirm" or "reject"`, nil)
 		return
 	}
-	verID, duplicated, err := s.emitStaffAction(r.Context(), tenant, orderID, req.Action, createdBy(r))
+	verID, duplicated, err := s.emitStaffAction(r.Context(), tenant, uuid.Nil, orderID, req.Action, createdBy(r))
 	switch {
 	case errors.Is(err, errOrderNotFound):
 		writeErr(w, http.StatusNotFound, "no such order", nil)
@@ -188,7 +194,7 @@ func (s *Server) paymentActionPage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, `action must be "confirm" or "reject"`, nil)
 		return
 	}
-	_, _, err = s.emitStaffAction(r.Context(), tenant, orderID, action, createdBy(r))
+	_, _, err = s.emitStaffAction(r.Context(), tenant, conv, orderID, action, createdBy(r))
 	switch {
 	case errors.Is(err, errOrderNotFound):
 		writeErr(w, http.StatusNotFound, "no such order", nil)

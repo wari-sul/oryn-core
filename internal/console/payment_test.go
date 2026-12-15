@@ -232,6 +232,43 @@ func TestPaymentActionRefusesWithoutSessionOrCSRF(t *testing.T) {
 	})
 }
 
+// TestPaymentActionPageBindsOrderToConv (review round 1): the page route
+// must not act on an order that does not belong to the path conversation —
+// convA paired with orderB (same tenant) is a 404 and enqueues nothing;
+// the correct pairing works.
+func TestPaymentActionPageBindsOrderToConv(t *testing.T) {
+	eachOwnerI(t, func(t *testing.T, e *ienv) {
+		conv1, _, _ := seedPendingOrder(t, e, tenantA, seedChanA, "bind1")
+		conv2, order2, ver2 := seedPendingOrder(t, e, tenantA, seedChanA, "bind2")
+
+		plain := &http.Client{Timeout: 10 * time.Second}
+		cookie := jsonLogin(t, plain, e.base, adminToken)
+		headers := csrfHeaders(e.base)
+		headers["Cookie"] = console.SessionCookie + "=" + cookie
+
+		mismatched := "/t/" + tenantA.String() + "/c/" + conv1.String() + "/orders/" + order2.String() + "/payment-action"
+		status, _, respBody := rawDo(t, plain, "POST", e.base+mismatched,
+			"application/x-www-form-urlencoded", headers, strings.NewReader("action=confirm"))
+		if status != http.StatusNotFound {
+			t.Fatalf("mismatched conv/order: status %d (%s), want 404", status, respBody)
+		}
+		if jobs := staffJobs(t, e, tenantA); len(jobs) != 0 {
+			t.Fatalf("staff.action jobs after mismatched post = %d, want 0", len(jobs))
+		}
+
+		matched := "/t/" + tenantA.String() + "/c/" + conv2.String() + "/orders/" + order2.String() + "/payment-action"
+		status, _, respBody = rawDo(t, plain, "POST", e.base+matched,
+			"application/x-www-form-urlencoded", headers, strings.NewReader("action=confirm"))
+		if status != http.StatusOK {
+			t.Fatalf("matched conv/order: status %d (%s), want 200", status, respBody)
+		}
+		jobs := staffJobs(t, e, tenantA)
+		if len(jobs) != 1 || jobs[0].VerificationID != ver2 || jobs[0].Action != events.ActionConfirm {
+			t.Fatalf("staff.action jobs = %+v, want one confirm for %s", jobs, ver2)
+		}
+	})
+}
+
 // TestPaymentActionRefusals: unknown order 404, cross-tenant order 404,
 // bad action 400, no pending verification 409 — none enqueues a job.
 func TestPaymentActionRefusals(t *testing.T) {

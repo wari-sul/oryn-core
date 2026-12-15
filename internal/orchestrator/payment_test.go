@@ -439,6 +439,84 @@ func TestClosedWindowConfirmArmsPendingNews(t *testing.T) {
 	})
 }
 
+// lastInboundOf reads the conversation's newest inbound arrival (the
+// messaging-window anchor the staff.send checks).
+func lastInboundOf(t *testing.T, e env, tenant, conv uuid.UUID) time.Time {
+	t.Helper()
+	var at time.Time
+	queryTenantRow(t, e, tenant,
+		`SELECT max(created_at) FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'in'`,
+		[]any{tenant, conv}, &at)
+	return at
+}
+
+// TestStaffActionWindowEvaluatedAtExecution (review round 1): the window
+// is judged when core EXECUTES the staff.action job, not when staff
+// tapped. Tapped at 23h59 (in-window) but consumed at 24h01 (queue lag /
+// restart): the confirm must arm pending_news, not send past the window.
+// The in-window control (executed at the tap time) still sends.
+func TestStaffActionWindowEvaluatedAtExecution(t *testing.T) {
+	eachOwner(t, func(t *testing.T, e env) {
+		// purchaseAwaiting runs one bkash purchase to awaiting_verification
+		// on its own harness and returns the pieces the cases need.
+		purchaseAwaiting := func(psid string) (*flowHarness, uuid.UUID, uuid.UUID, string) {
+			fh := newFlowHarness(t, e, tenantA, chanA, psid)
+			flowAPurchaseOn(fh, "bkash")
+			fh.send("confirm koren")
+			fh.drain()
+			convID := convIDsOf(t, e, tenantA, chanA, psid)[0]
+			verID, _, _, _ := verificationOf(t, e, tenantA, convID)
+			_, _, orderNo := orderStatesOf(t, e, tenantA, convID)
+			return fh, convID, verID, orderNo
+		}
+		confirmSent := func(conv uuid.UUID, orderNo string) int {
+			return countRows(t, e, tenantA,
+				`SELECT count(*) FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'out' AND text LIKE $3`,
+				conv, "%Payment confirm%")
+		}
+
+		// Control: tapped 23h59 after the last inbound, executed then
+		// (real clock at drain) — inside the window, so it sends.
+		fh1, conv1, ver1, _ := purchaseAwaiting("psid-lagctl-" + uuid.NewString())
+		last1 := lastInboundOf(t, e, tenantA, conv1)
+		if !enqueueStaff(t, e, tenantA, ver1, events.ActionConfirm, last1.Add(23*time.Hour+59*time.Minute)) {
+			t.Fatal("control confirm enqueue deduplicated away")
+		}
+		drainKind(t, e, fh1.c, fh1.h.HandleStaffAction, events.TypeStaffAction)
+		if n := confirmSent(conv1, ""); n != 1 {
+			t.Fatalf("in-window confirm messages = %d, want 1 (sent)", n)
+		}
+		if n := countRows(t, e, tenantA,
+			`SELECT count(*) FROM pending_news WHERE tenant_id = $1 AND kind = 'payment_confirmed' AND status = 'armed'`); n != 0 {
+			t.Fatalf("armed news after the in-window control = %d, want 0", n)
+		}
+
+		// Queue lag: tapped 23h59, executed 24h01 (fake clock) — closed at
+		// execution, so it arms instead of sending.
+		fh2, conv2, ver2, orderNo2 := purchaseAwaiting("psid-lag-" + uuid.NewString())
+		last2 := lastInboundOf(t, e, tenantA, conv2)
+		if !enqueueStaff(t, e, tenantA, ver2, events.ActionConfirm, last2.Add(23*time.Hour+59*time.Minute)) {
+			t.Fatal("lag confirm enqueue deduplicated away")
+		}
+		clock := newFakeClock()
+		clock.Set(last2.Add(24*time.Hour + time.Minute))
+		fh2.h.Debouncer = o.NewDebouncer(redisFor(t), 10*time.Millisecond, clock)
+		drainKind(t, e, fh2.c, fh2.h.HandleStaffAction, events.TypeStaffAction)
+
+		if ps, _, _ := orderStatesOf(t, e, tenantA, conv2); ps != "payment_confirmed" {
+			t.Fatalf("lagged order = %s, want payment_confirmed (commerce still decides)", ps)
+		}
+		if n := confirmSent(conv2, orderNo2); n != 0 {
+			t.Errorf("lagged confirm messages sent past the window = %d, want 0", n)
+		}
+		if n := countRows(t, e, tenantA,
+			`SELECT count(*) FROM pending_news WHERE tenant_id = $1 AND kind = 'payment_confirmed' AND status = 'armed' AND payload->>'text' LIKE $2`,
+			"%"+orderNo2+"%"); n != 1 {
+			t.Errorf("armed news after lagged execution = %d, want 1", n)
+		}
+	})
+}
+
 // TestClosedWindowTurnReplyArmsPendingNews: a turn reply whose inbound
 // arrived over a window ago is not sent (no row, no job) — it arms
 // pending_news instead; the turn row still records the reply.
