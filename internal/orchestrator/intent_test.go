@@ -92,11 +92,12 @@ func TestMatchVariant(t *testing.T) {
 	}
 }
 
-// TestMatchVariantSpecificitySKUAndDigits pins issue #64: among full attr
-// matches the most specific (most attr tokens) wins; the SKU path matches
-// whole token runs (not a raw substring) with the longest SKU winning; and
-// Bangla digits are normalised to ASCII on both sides. Every case that
-// cannot be decided uniquely must stay ambiguous (no match → LLM turn).
+// TestMatchVariantSpecificitySKUAndDigits pins issue #64: a match is
+// dropped only when another candidate strictly subsumes its evidence
+// (attr token superset, contained SKU span, or cross-evidence subset);
+// the SKU path matches whole token runs (not a raw substring); and Bangla
+// digits are normalised to ASCII on both sides. Every case that cannot
+// be decided uniquely must stay ambiguous (no match → LLM turn).
 func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 	blueList := catalogVariants{
 		{ID: "v-m", SKU: "PJB-BLU-M", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
@@ -128,6 +129,45 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 	digitAttrList := catalogVariants{
 		{ID: "v42", SKU: "SZ-42", Attrs: json.RawMessage(`{"size":"৪২","color":"লাল"}`)},
 	}
+	// Attrs-named SKU: "WHITE-XL" tokenises to the run [white xl], which
+	// occurs inside "off-white XL" — the off-white attr match must still
+	// subsume white's SKU and attr evidence.
+	collisionList := catalogVariants{
+		{ID: "v-white", SKU: "WHITE-XL", Attrs: json.RawMessage(`{"color":"white","size":"XL"}`)},
+		{ID: "v-off", SKU: "OFFWHT-XL", Attrs: json.RawMessage(`{"color":"off-white","size":"XL"}`)},
+	}
+	disjointSKUList := catalogVariants{
+		{ID: "v-pjb", SKU: "PJB-BLU-M"},
+		{ID: "v-sz", SKU: "SZ-42"},
+	}
+	disjointAttrList := catalogVariants{
+		{ID: "v-off", Attrs: json.RawMessage(`{"color":"off-white","size":"XL"}`)},
+		{ID: "v-blu", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+	}
+	// Duplicate attr token across keys counts once: {blue} is a strict
+	// subset of {blue,m} and drops; with {blue,m} both ways it ties.
+	dupSubsetList := catalogVariants{
+		{ID: "v-dup", SKU: "DUP-1", Attrs: json.RawMessage(`{"color":"blue","tag":"blue"}`)},
+		{ID: "v-bm", SKU: "BM-1", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+	}
+	dupTieList := catalogVariants{
+		{ID: "v-dup", SKU: "DUP-1", Attrs: json.RawMessage(`{"color":"blue","tag":"blue","size":"M"}`)},
+		{ID: "v-bm", SKU: "BM-1", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+	}
+	dashSKUList := catalogVariants{
+		{ID: "v-dash", SKU: "---", Attrs: json.RawMessage(`{"color":"blue"}`)},
+		{ID: "v-red", SKU: "RED-1", Attrs: json.RawMessage(`{"color":"red"}`)},
+	}
+	// An incidental {size:"M"} attr match inside a named SKU's tokens
+	// drops in favour of the named variant.
+	subsetOfSKUList := catalogVariants{
+		{ID: "v-m", SKU: "PJB-BLU-M", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+		{ID: "v-size", SKU: "SZ-M", Attrs: json.RawMessage(`{"size":"M"}`)},
+	}
+	overlapSKUList := catalogVariants{
+		{ID: "v-ab", SKU: "A-B"},
+		{ID: "v-bc", SKU: "B-C"},
+	}
 	cases := []struct {
 		name string
 		text string
@@ -154,8 +194,28 @@ func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
 		// A short SKU that is a token run inside a longer named SKU loses
 		// to the longer (more specific) SKU.
 		{"long SKU wins over contained short SKU", "PJB-BLU-M kinbo", shortLongSKUList, "v-pjb", true},
-		// An explicit SKU outranks an attr inference for another variant.
-		{"named SKU outranks other variant attrs", "PJB-BLU-M blue L", blueList, "v-m", true},
+		// One variant named by SKU, another by full attrs: neither
+		// subsumes the other, so it stays ambiguous (as on main).
+		{"SKU of one variant vs attrs of another stays ambiguous", "PJB-BLU-M blue L", blueList, "", false},
+		// The same variant matching by SKU and by attrs is one candidate.
+		{"same variant by SKU and attrs", "blue M PJB-BLU-M", blueList, "v-m", true},
+		// Attrs-named SKU: WHITE-XL's run sits inside the off-white attr
+		// tokens, so off-white subsumes white's SKU + attr evidence.
+		{"attrs-named SKU loses to subsuming attrs", "off-white XL kinbo", collisionList, "v-off", true},
+		// Disjoint matches subsume nothing, however long they are.
+		{"disjoint SKUs stay ambiguous", "PJB-BLU-M ar SZ-42 er dam koto?", disjointSKUList, "", false},
+		{"disjoint attrs stay ambiguous", "off-white XL ar blue M duitai ache?", disjointAttrList, "", false},
+		{"overlapping SKU spans stay ambiguous", "a b c", overlapSKUList, "", false},
+		// Duplicate attr tokens across keys count once (distinct tokens):
+		// {blue} strictly inside {blue,m} drops; {blue,m} vs {blue,m} ties.
+		{"duplicate attr token subset drops", "blue M", dupSubsetList, "v-bm", true},
+		{"duplicate attr token ties fairly", "blue M", dupTieList, "", false},
+		// A punctuation-only SKU has no tokens: it never matches by SKU,
+		// and its attrs still match cleanly.
+		{"punctuation-only SKU falls back to attrs", "blue ---", dashSKUList, "v-dash", true},
+		{"punctuation-only SKU alone does not match", "--- kinbo", dashSKUList, "", false},
+		// An attr match contained in a named SKU's tokens drops.
+		{"attr subset of named SKU drops", "PJB-BLU-M kinbo", subsetOfSKUList, "v-m", true},
 		// Bangla digits normalise to ASCII on either side.
 		{"bangla digits in message", "৪২ লাল", digitList, "v42", true},
 		{"bangla digits in attrs", "42 লাল", digitAttrList, "v42", true},
