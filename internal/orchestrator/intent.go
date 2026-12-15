@@ -354,8 +354,16 @@ func hasPhrase(list []string, tokens []string) bool {
 // hasRun reports whether run occurs in tokens as consecutive elements. An
 // empty run never matches.
 func hasRun(tokens, run []string) bool {
+	return len(findRuns(tokens, run)) > 0
+}
+
+// findRuns returns every start index at which run occurs in tokens as
+// consecutive elements (overlapping occurrences included). An empty run
+// never matches.
+func findRuns(tokens, run []string) []int {
+	var starts []int
 	if len(run) == 0 {
-		return false
+		return starts
 	}
 	for i := 0; i+len(run) <= len(tokens); i++ {
 		j := 0
@@ -363,10 +371,10 @@ func hasRun(tokens, run []string) bool {
 			j++
 		}
 		if j == len(run) {
-			return true
+			starts = append(starts, i)
 		}
 	}
-	return false
+	return starts
 }
 
 // inflectionSuffixes are the English and Banglish/Bangla endings a handover
@@ -421,46 +429,231 @@ type catalogVariantRef struct {
 type catalogVariants []catalogVariantRef
 
 // attrTokens flattens one variant's attrs JSON values ({"color":"blue",
-// "size":"M"} → ["blue", "m"]) into lowercase tokens.
+// "size":"M"} → ["blue", "m"]) into distinct lowercase tokens, with Bangla
+// digits normalised to ASCII (see normalizeBanglaDigits).
 func (v catalogVariantRef) attrTokens() []string {
 	var m map[string]any
 	if err := json.Unmarshal(v.Attrs, &m); err != nil {
 		return nil
 	}
+	seen := map[string]bool{}
 	var out []string
 	for _, val := range m {
 		s, ok := val.(string)
 		if !ok || s == "" {
 			continue
 		}
-		out = append(out, tokenize(strings.ToLower(s))...)
+		for _, tok := range tokenize(strings.ToLower(s)) {
+			tok = normalizeBanglaDigits(tok)
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
 	}
 	return out
 }
 
-// matchVariant applies the T9 variant-answer heuristic to the message: the
-// text names the variant by its SKU (substring, case-insensitive) or by
-// EVERY attr-value token (e.g. "blue m"). Exactly one matching catalog
-// variant → variant_selected (the matched id is returned for the price-
-// snapshot narrowing); zero or several stays ambiguous → no event, the
-// agent's reply asks which one.
+// normalizeBanglaDigits maps Bengali digits ০-৯ (U+09E6–U+09EF) to ASCII
+// 0-9, leaving every other rune unchanged ("৪২" → "42"), so a size typed
+// in Bangla digits matches the same size stored in ASCII — and reverse.
+// Local to variant matching: T20's guardrail/phone normalisation should
+// subsume this copy when it lands, not duplicate it.
+func normalizeBanglaDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '\u09e6' && r <= '\u09ef' {
+			return '0' + (r - '\u09e6')
+		}
+		return r
+	}, s)
+}
+
+// normalizeTokens applies normalizeBanglaDigits to every token.
+func normalizeTokens(tokens []string) []string {
+	out := make([]string, len(tokens))
+	for i, t := range tokens {
+		out[i] = normalizeBanglaDigits(t)
+	}
+	return out
+}
+
+// matchCandidate is one variant the message matched, with the evidence
+// that matched: a SKU token run (every occurrence span
+// [s, s+len(skuTokens)) for s in skuStarts) and/or a full attr match. A
+// variant matching both ways is still one candidate. skuTokens/attrNeed
+// are nil when that evidence is absent. attrNeed is distinct-token by
+// the attrTokens contract, and lengths below rely on that.
+type matchCandidate struct {
+	id        string
+	skuTokens []string
+	skuStarts []int
+	skuSet    map[string]bool
+	attrNeed  []string
+}
+
+// candidateSubsumedBy reports whether every piece of a's evidence is
+// strictly contained in some piece of b's evidence, so a adds nothing b
+// does not already say more specifically. Containment is strict (equal
+// evidence never subsumes) and is span containment for SKU-vs-SKU, token
+// set containment across evidence kinds.
+func candidateSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
+	if a.skuTokens != nil && !skuSubsumedBy(a, b, counts) {
+		return false
+	}
+	if a.attrNeed != nil && !attrSubsumedBy(a, b) {
+		return false
+	}
+	return true
+}
+
+// skuSubsumedBy reports whether a's SKU match is strictly contained in
+// b: every occurrence span inside some occurrence span of b's SKU, or
+// its token set a strict subset of b's attr tokens with the SKU entirely
+// consumed by one match of b's attrs (the attrs-named-SKU case: SKU
+// "WHITE-XL" inside "off-white XL" — but not in "WHITE-XL ar off-white
+// XL", where WHITE-XL was typed separately and remains after one
+// off/white/xl match consumes its three tokens).
+func skuSubsumedBy(a, b matchCandidate, counts map[string]int) bool {
+	if b.skuTokens != nil && len(a.skuTokens) < len(b.skuTokens) {
+		contained := true
+		for _, sa := range a.skuStarts {
+			inside := false
+			for _, sb := range b.skuStarts {
+				if sa >= sb && sa+len(a.skuTokens) <= sb+len(b.skuTokens) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				contained = false
+				break
+			}
+		}
+		if contained {
+			return true
+		}
+	}
+	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.skuTokens) && len(a.skuSet) < len(b.attrNeed) &&
+		skuEntirelyConsumed(a, counts) {
+		return true
+	}
+	return false
+}
+
+// skuEntirelyConsumed reports whether one match of the other candidate's
+// attrs (one instance of each attr token; the caller has established
+// a's SKU token set is a subset of those tokens) leaves fewer instances
+// of some SKU token than a single SKU occurrence needs — i.e. every SKU
+// occurrence is entirely consumed by that one attr match. Counts are
+// the message token frequencies.
+func skuEntirelyConsumed(a matchCandidate, counts map[string]int) bool {
+	for t, freq := range tokenCountsOf(a.skuTokens) {
+		if counts[t]-1 >= freq {
+			return false
+		}
+	}
+	return true
+}
+
+// attrSubsumedBy reports whether a's attr match is strictly contained
+// in b: a strict subset of b's attr tokens, or of b's named-SKU tokens
+// (an incidental {size:"M"} inside "PJB-BLU-M").
+func attrSubsumedBy(a, b matchCandidate) bool {
+	if b.attrNeed != nil && everyTokenIn(b.attrNeed, a.attrNeed) && len(a.attrNeed) < len(b.attrNeed) {
+		return true
+	}
+	if b.skuTokens != nil && everyTokenIn(b.skuTokens, a.attrNeed) && len(a.attrNeed) < len(b.skuSet) {
+		return true
+	}
+	return false
+}
+
+func tokenSetOf(tokens []string) map[string]bool {
+	set := make(map[string]bool, len(tokens))
+	for _, t := range tokens {
+		set[t] = true
+	}
+	return set
+}
+
+func tokenCountsOf(tokens []string) map[string]int {
+	counts := make(map[string]int, len(tokens))
+	for _, t := range tokens {
+		counts[t]++
+	}
+	return counts
+}
+
+// matchVariant applies the T9 variant-answer heuristic to the message.
+// Tokens are digit-normalised first (Bangla digits → ASCII on the message,
+// SKU and attrs alike). Evidence per variant:
+//
+//   - SKU: the SKU's tokens occur in the message as a run of consecutive
+//     whole tokens (never a raw substring, so "SB-1" cannot match inside
+//     "SB-12" or "XPJB-BLU-M"); every occurrence's span is recorded, so
+//     a separately typed short SKU beside the long one ("BLU-M ar
+//     PJB-BLU-M") is not hidden behind its contained first occurrence.
+//   - Attrs: EVERY distinct attr-value token is present (e.g. "blue m").
+//     Matching is never partial — a partial pick would narrow the price
+//     snapshot to a guessed variant.
+//
+// Both kinds are collected together (no tier wins by fiat). A candidate
+// is dropped only when every evidence it has is strictly contained in
+// another candidate's evidence (see candidateSubsumedBy): "off-white xl"
+// drops white {white,xl} (attr and any SKU evidence) in favour of
+// off-white {off,white,xl}, and a contained "BLU-M" span drops in favour
+// of "PJB-BLU-M" — but only when every "BLU-M" occurrence is contained,
+// and a SKU under another's attrs drops only when one attr match
+// consumes every instance of its tokens (a separately typed "WHITE-XL
+// ar off-white XL" survives). Disjoint or merely overlapping matches —
+// two SKUs, two disjoint attr sets, or one variant's SKU against
+// another's attrs — subsume nothing and stay ambiguous. Exactly one
+// maximal candidate →
+// variant_selected (its id is returned for the price-snapshot
+// narrowing); zero or several → no event, the agent's reply asks which
+// one.
+//
+// No transliteration: romanised "lal" does not match the Bangla-script
+// token "লাল", so such a message simply has no full match and fails safe
+// to an LLM turn.
 func matchVariant(text string, list catalogVariants) (matched string, ok bool) {
 	if len(list) == 0 {
 		return "", false
 	}
-	lower := strings.ToLower(text)
-	tokens := tokenize(lower)
-	var found []string
+	tokens := normalizeTokens(tokenize(strings.ToLower(text)))
+	counts := tokenCountsOf(tokens)
+
+	var candidates []matchCandidate
 	for _, v := range list {
-		switch {
-		case v.SKU != "" && strings.Contains(lower, strings.ToLower(v.SKU)):
-			found = append(found, v.ID)
-		case len(v.attrTokens()) > 0 && everyTokenIn(tokens, v.attrTokens()):
-			found = append(found, v.ID)
+		c := matchCandidate{id: v.ID}
+		if skuTokens := normalizeTokens(tokenize(strings.ToLower(v.SKU))); len(skuTokens) > 0 {
+			if starts := findRuns(tokens, skuTokens); len(starts) > 0 {
+				c.skuTokens, c.skuStarts, c.skuSet = skuTokens, starts, tokenSetOf(skuTokens)
+			}
+		}
+		if need := v.attrTokens(); len(need) > 0 && everyTokenIn(tokens, need) {
+			c.attrNeed = need
+		}
+		if c.skuTokens != nil || c.attrNeed != nil {
+			candidates = append(candidates, c)
 		}
 	}
-	if len(found) == 1 {
-		return found[0], true
+
+	var maximal []matchCandidate
+	for i, a := range candidates {
+		subsumed := false
+		for j, b := range candidates {
+			if i != j && candidateSubsumedBy(a, b, counts) {
+				subsumed = true
+				break
+			}
+		}
+		if !subsumed {
+			maximal = append(maximal, a)
+		}
+	}
+	if len(maximal) == 1 {
+		return maximal[0].id, true
 	}
 	return "", false
 }
