@@ -421,46 +421,120 @@ type catalogVariantRef struct {
 type catalogVariants []catalogVariantRef
 
 // attrTokens flattens one variant's attrs JSON values ({"color":"blue",
-// "size":"M"} → ["blue", "m"]) into lowercase tokens.
+// "size":"M"} → ["blue", "m"]) into distinct lowercase tokens, with Bangla
+// digits normalised to ASCII (see normalizeBanglaDigits).
 func (v catalogVariantRef) attrTokens() []string {
 	var m map[string]any
 	if err := json.Unmarshal(v.Attrs, &m); err != nil {
 		return nil
 	}
+	seen := map[string]bool{}
 	var out []string
 	for _, val := range m {
 		s, ok := val.(string)
 		if !ok || s == "" {
 			continue
 		}
-		out = append(out, tokenize(strings.ToLower(s))...)
+		for _, tok := range tokenize(strings.ToLower(s)) {
+			tok = normalizeBanglaDigits(tok)
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
 	}
 	return out
 }
 
-// matchVariant applies the T9 variant-answer heuristic to the message: the
-// text names the variant by its SKU (substring, case-insensitive) or by
-// EVERY attr-value token (e.g. "blue m"). Exactly one matching catalog
-// variant → variant_selected (the matched id is returned for the price-
-// snapshot narrowing); zero or several stays ambiguous → no event, the
-// agent's reply asks which one.
+// normalizeBanglaDigits maps Bengali digits ০-৯ (U+09E6–U+09EF) to ASCII
+// 0-9, leaving every other rune unchanged ("৪২" → "42"), so a size typed
+// in Bangla digits matches the same size stored in ASCII — and reverse.
+// Local to variant matching: T20's guardrail/phone normalisation should
+// subsume this copy when it lands, not duplicate it.
+func normalizeBanglaDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '\u09e6' && r <= '\u09ef' {
+			return '0' + (r - '\u09e6')
+		}
+		return r
+	}, s)
+}
+
+// normalizeTokens applies normalizeBanglaDigits to every token.
+func normalizeTokens(tokens []string) []string {
+	out := make([]string, len(tokens))
+	for i, t := range tokens {
+		out[i] = normalizeBanglaDigits(t)
+	}
+	return out
+}
+
+// matchVariant applies the T9 variant-answer heuristic to the message.
+// Tokens are digit-normalised first (Bangla digits → ASCII on the message,
+// SKU and attrs alike). Two tiers, most specific match first within each:
+//
+//   - SKU: the SKU's tokens must occur in the message as a run of
+//     consecutive whole tokens (never a raw substring, so "SB-1" cannot
+//     match inside "SB-12" or "XPJB-BLU-M"). Among matching SKUs the one
+//     with the most tokens wins ("PJB-BLU-M" over a contained "BLU-M");
+//     an equal-length tie stays ambiguous. A named SKU outranks attr
+//     inference for a different variant.
+//   - Attrs: a variant matches only when EVERY distinct attr-value token
+//     is present (e.g. "blue m"). Matching is never partial — a partial
+//     pick would narrow the price snapshot to a guessed variant. Among
+//     full matches the most specific (most distinct attr tokens) wins:
+//     "off-white xl" fully matches both white {white,xl} and off-white
+//     {off,white,xl}, and off-white wins. An equal-specificity tie stays
+//     ambiguous.
+//
+// No transliteration: romanised "lal" does not match the Bangla-script
+// token "লাল", so such a message simply has no full match and fails safe
+// to an LLM turn. A unique winner → variant_selected (its id is returned
+// for the price-snapshot narrowing); zero or tied → no event, the agent's
+// reply asks which one.
 func matchVariant(text string, list catalogVariants) (matched string, ok bool) {
 	if len(list) == 0 {
 		return "", false
 	}
-	lower := strings.ToLower(text)
-	tokens := tokenize(lower)
-	var found []string
+	tokens := normalizeTokens(tokenize(strings.ToLower(text)))
+
+	// SKU tier: longest (most tokens) whole-token run wins.
+	bestSKU, bestSKUScore, skuAny, skuTie := "", 0, false, false
 	for _, v := range list {
+		skuTokens := normalizeTokens(tokenize(strings.ToLower(v.SKU)))
+		if len(skuTokens) == 0 || !hasRun(tokens, skuTokens) {
+			continue
+		}
 		switch {
-		case v.SKU != "" && strings.Contains(lower, strings.ToLower(v.SKU)):
-			found = append(found, v.ID)
-		case len(v.attrTokens()) > 0 && everyTokenIn(tokens, v.attrTokens()):
-			found = append(found, v.ID)
+		case !skuAny || len(skuTokens) > bestSKUScore:
+			bestSKU, bestSKUScore, skuAny, skuTie = v.ID, len(skuTokens), true, false
+		case len(skuTokens) == bestSKUScore:
+			skuTie = true
 		}
 	}
-	if len(found) == 1 {
-		return found[0], true
+	if skuAny {
+		if skuTie {
+			return "", false
+		}
+		return bestSKU, true
+	}
+
+	// Attr tier: most specific full match wins.
+	best, bestScore, any, tie := "", 0, false, false
+	for _, v := range list {
+		need := v.attrTokens()
+		if len(need) == 0 || !everyTokenIn(tokens, need) {
+			continue
+		}
+		switch {
+		case !any || len(need) > bestScore:
+			best, bestScore, any, tie = v.ID, len(need), true, false
+		case len(need) == bestScore:
+			tie = true
+		}
+	}
+	if any && !tie {
+		return best, true
 	}
 	return "", false
 }

@@ -92,6 +92,89 @@ func TestMatchVariant(t *testing.T) {
 	}
 }
 
+// TestMatchVariantSpecificitySKUAndDigits pins issue #64: among full attr
+// matches the most specific (most attr tokens) wins; the SKU path matches
+// whole token runs (not a raw substring) with the longest SKU winning; and
+// Bangla digits are normalised to ASCII on both sides. Every case that
+// cannot be decided uniquely must stay ambiguous (no match → LLM turn).
+func TestMatchVariantSpecificitySKUAndDigits(t *testing.T) {
+	blueList := catalogVariants{
+		{ID: "v-m", SKU: "PJB-BLU-M", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+		{ID: "v-l", SKU: "PJB-BLU-L", Attrs: json.RawMessage(`{"color":"blue","size":"L"}`)},
+	}
+	// "white" is a subset of "off-white" at token level, so off-white's
+	// tokens are a superset of white's for the same size.
+	offWhiteList := catalogVariants{
+		{ID: "v-white", SKU: "TEE-WHT-XL", Attrs: json.RawMessage(`{"color":"white","size":"XL"}`)},
+		{ID: "v-off", SKU: "TEE-OFF-XL", Attrs: json.RawMessage(`{"color":"off-white","size":"XL"}`)},
+	}
+	offWhiteReversed := catalogVariants{offWhiteList[1], offWhiteList[0]}
+	tieList := catalogVariants{
+		{ID: "v-a", SKU: "A-1", Attrs: json.RawMessage(`{"color":"blue","size":"M"}`)},
+		{ID: "v-b", SKU: "B-1", Attrs: json.RawMessage(`{"color":"cotton","size":"M"}`)},
+	}
+	sbList := catalogVariants{
+		{ID: "v-sb1", SKU: "SB-1"},
+		{ID: "v-sb12", SKU: "SB-12"},
+	}
+	shortLongSKUList := catalogVariants{
+		{ID: "v-blu", SKU: "BLU-M"},
+		{ID: "v-pjb", SKU: "PJB-BLU-M"},
+	}
+	digitList := catalogVariants{
+		{ID: "v42", SKU: "SZ-42", Attrs: json.RawMessage(`{"size":"42","color":"লাল"}`)},
+		{ID: "v43", SKU: "SZ-43", Attrs: json.RawMessage(`{"size":"43","color":"লাল"}`)},
+	}
+	digitAttrList := catalogVariants{
+		{ID: "v42", SKU: "SZ-42", Attrs: json.RawMessage(`{"size":"৪২","color":"লাল"}`)},
+	}
+	cases := []struct {
+		name string
+		text string
+		list catalogVariants
+		want string
+		ok   bool
+	}{
+		// Specificity: both variants fully match "off-white xl"; the one
+		// needing more tokens (off-white) is the most specific.
+		{"off-white picks off-white", "off-white XL kinbo", offWhiteList, "v-off", true},
+		{"off-white picks off-white (reversed list)", "off-white XL kinbo", offWhiteReversed, "v-off", true},
+		{"spaced off white picks off-white", "off white xl", offWhiteList, "v-off", true},
+		// Without "off", only white fully matches.
+		{"white picks white", "white XL kinbo", offWhiteList, "v-white", true},
+		// Equal-specificity full matches stay ambiguous.
+		{"equal specificity stays ambiguous", "blue M cotton", tieList, "", false},
+		// SKU path: whole tokens, so SB-1 does not match inside SB-12.
+		{"longer SKU wins over its prefix", "SB-12 kinbo", sbList, "v-sb12", true},
+		{"short SKU alone does not match inside longer SKU", "SB-12 kinbo", sbList[:1], "", false},
+		{"SKU glued before does not match", "XPJB-BLU-M kinbo", blueList, "", false},
+		{"SKU glued after does not match", "PJB-BLU-MX kinbo", blueList, "", false},
+		{"spaced SKU token run matches", "pjb blu m kinbo", blueList, "v-m", true},
+		{"two SKUs named stay ambiguous", "PJB-BLU-M PJB-BLU-L", blueList, "", false},
+		// A short SKU that is a token run inside a longer named SKU loses
+		// to the longer (more specific) SKU.
+		{"long SKU wins over contained short SKU", "PJB-BLU-M kinbo", shortLongSKUList, "v-pjb", true},
+		// An explicit SKU outranks an attr inference for another variant.
+		{"named SKU outranks other variant attrs", "PJB-BLU-M blue L", blueList, "v-m", true},
+		// Bangla digits normalise to ASCII on either side.
+		{"bangla digits in message", "৪২ লাল", digitList, "v42", true},
+		{"bangla digits in attrs", "42 লাল", digitAttrList, "v42", true},
+		{"bangla digits in named SKU", "SZ-৪২ kinbo", digitList, "v42", true},
+		// Issue #64 bullet 4: romanised "lal" is not the Bangla-script
+		// token "লাল" — transliteration is not digit normalisation, so
+		// this stays unmatched and fails safe to an LLM turn.
+		{"romanised colour does not match bangla script colour", "42 lal", digitList, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			id, ok := matchVariant(c.text, c.list)
+			if ok != c.ok || id != c.want {
+				t.Errorf("matchVariant(%q) = (%q, %v), want (%q, %v)", c.text, id, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
 // call builds one parsed tool call for the resolver the way parseTurnCalls
 // leaves it after the tool's JSON result.
 func call(name, result string) turnCall {
