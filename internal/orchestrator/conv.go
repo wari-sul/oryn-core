@@ -92,7 +92,9 @@ func ensureConversation(ctx context.Context, tx pgx.Tx, tenantID, channelAccount
 		return ensured{}, errors.New("orchestrator: empty external_id")
 	}
 	identity := channelAccountID.String() + ":" + externalID
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1::text))", identity); err != nil {
+	// 64-bit hashtextextended key (not the 32-bit hashtext): unrelated
+	// identities colliding at 32 bits would otherwise block each other.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", identity); err != nil {
 		return ensured{}, fmt.Errorf("orchestrator: customer identity lock: %w", err)
 	}
 
@@ -239,9 +241,11 @@ func upsertCustomer(ctx context.Context, tx pgx.Tx, tenantID, channelAccountID u
 // TryLock takes the conversation's transaction-scoped advisory lock without
 // waiting: pg_try_advisory_xact_lock releases it automatically at COMMIT or
 // ROLLBACK, so a snoozed turn both yields quickly and never holds the lock.
+// The key is the 64-bit hashtextextended (not the 32-bit hashtext): at scale
+// unrelated conversations would otherwise collide and snooze each other.
 func TryLock(ctx context.Context, tx pgx.Tx, conversationID uuid.UUID) (bool, error) {
 	var ok bool
-	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtext($1::text))", conversationID.String()).Scan(&ok); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))", conversationID.String()).Scan(&ok); err != nil {
 		return false, fmt.Errorf("orchestrator: advisory lock: %w", err)
 	}
 	return ok, nil
