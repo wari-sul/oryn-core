@@ -2,6 +2,7 @@ package orchestrator_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -74,7 +75,7 @@ func holdExtendedLock(t *testing.T, e env, key string) {
 func TestTryLockKeyIs64Bit(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		a, b := hashtextCollisionPair(t, e,
-			`format('00000000-0000-4000-8000-%012s', lpad(i::text, 12, '0'))`)
+			`format('00000000-0000-4000-8000-%s', lpad(i::text, 12, '0'))`)
 		idA, idB := uuid.MustParse(a), uuid.MustParse(b)
 
 		holdExtendedLock(t, e, a)
@@ -147,13 +148,17 @@ func TestCustomerIdentityLockKeyIs64Bit(t *testing.T) {
 		}
 
 		// The held identity itself must wait: with a short deadline the
-		// blocking advisory lock surfaces as an error, not a success.
+		// blocking advisory lock surfaces as that deadline expiring — only
+		// DeadlineExceeded passes, so an unrelated DB error cannot satisfy
+		// this assertion by accident.
 		ctxA, cancelA := context.WithTimeout(e.ctx, 2*time.Second)
 		_, _, err = o.EnsureCustomerAndConversation(ctxA, scopedTx(t, e, tenantA),
 			tenantA, chanA, extA, nil, time.Now())
 		cancelA()
 		if err == nil {
 			t.Errorf("ensure held identity %q succeeded while its lock is held elsewhere, want it to wait", extA)
+		} else if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("ensure held identity %q: err = %v, want context.DeadlineExceeded from waiting on its held lock", extA, err)
 		}
 	})
 }
