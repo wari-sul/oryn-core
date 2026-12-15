@@ -169,6 +169,7 @@ func (s *Server) BuildMux() (*http.ServeMux, error) {
 	mux.HandleFunc("GET /api/tenants/{tenant}/config/versions", s.guard(s.listConfigVersions))
 	registerInventoryRoutes(mux, s)
 	registerInboxRoutes(mux, s)
+	registerPaymentRoutes(mux, s)
 	registerPageRoutes(mux, s)
 	return mux, nil
 }

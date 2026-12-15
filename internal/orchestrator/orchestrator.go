@@ -56,6 +56,7 @@ const (
 	EventPaymentRouteNone         = "payment_route_none"   // plain COD → confirmed
 	EventPaymentRoutePrepay       = "payment_route_prepay" // prepay (or COD with prepaid charge) → awaiting_verification
 	EventPaymentConfirmed         = "payment_confirmed"
+	EventPaymentRejected          = "payment_rejected" // T10: staff reject / expiry → closed_timeout (stock released by the caller)
 	EventEscalate                 = "escalate"
 	EventTimeout                  = "timeout" // TTL timer (§7.3 closed_timeout; the waitlist offer too)
 	EventWaitlistJoined           = "waitlist_joined"
@@ -86,7 +87,10 @@ var transitions = map[State]map[Event]State{
 		EventPaymentRouteNone:   StateConfirmed,
 		EventPaymentRoutePrepay: StateAwaitingVerification,
 	},
-	StateAwaitingVerification: {EventPaymentConfirmed: StateConfirmed},
+	StateAwaitingVerification: {
+		EventPaymentConfirmed: StateConfirmed,
+		EventPaymentRejected:  StateClosedTimeout, // T10: rejected/expired verification closes the conversation; the order fails and stock releases beside it
+	},
 
 	// Sold-out branch: sold_out → waitlist_offer → closed_soldout.
 	StateSoldOut:       {EventWaitlistJoined: StateWaitlistOffer},

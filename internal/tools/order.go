@@ -38,10 +38,11 @@ var ErrSoldOut = errors.New("tools: order_commit: sold out")
 //
 //  1. the atomic conditional decrement (UPDATE ... WHERE qty >= n → 0-or-1 row);
 //  2. the append-only stock_movements row (reason 'sell', ref_id = order id);
-//  3. the orders + order_items rows (prices from conversations.state ONLY);
-//  4. the follow-up job enqueue (kind order.followup, dedupe_key per
-//     conversation) — atomic with the order write, so a crash can never
-//     leave an order without its follow-up or vice versa.
+//  3. the orders + order_items rows (prices from conversations.state ONLY).
+//
+// (T10 removed the order.followup enqueue that used to ride this
+// micro-transaction: nothing consumed it — follow-ups are the payment
+// verification expiry job and pending_news, both owned by the orchestrator.)
 //
 // Prices: from conversations.state.price_snapshot[variant_id] only (A3-6).
 // The request carries NO prices, so the model can never corrupt one.
@@ -242,20 +243,6 @@ func orderCommit(ctx context.Context, tx pgx.Tx, tenantID, convID uuid.UUID, arg
 		UnitPrice: numFor(unit),
 	}); err != nil {
 		return "", fmt.Errorf("tools: order_commit: insert order item: %w", err)
-	}
-
-	// The follow-up enqueue (kind order.followup; payload {order_id, order_no};
-	// dedupe_key "order:<conversation_id>:followup" so a replayed turn never
-	// double-enqueues). A consumer lands in T9/T10; until then rows wait at
-	// run_at=now. Enqueued in THIS transaction — the point of the contract:
-	// the order and its job commit together.
-	followPayload, _ := json.Marshal(map[string]any{"order_id": order.String(), "order_no": orderNo})
-	if _, err := q.EnqueueJob(ctx, db.EnqueueJobParams{
-		TenantID: tenantID, Kind: "order.followup", Payload: followPayload,
-		DedupeKey: pgtype.Text{Valid: true, String: idem + ":followup"},
-		RunAt:     pgtype.Timestamptz{}, // → now(), the SQL's coalesce
-	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("tools: order_commit: enqueue follow-up job: %w", err)
 	}
 
 	env, err := json.Marshal(map[string]any{

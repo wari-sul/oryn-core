@@ -18,12 +18,34 @@ import (
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/obs"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/queue"
 	"github.com/wari-sul/orphis-agent-v2-backend/internal/tools"
+	"github.com/wari-sul/orphis-agent-v2-backend/internal/window"
 )
 
 // LockRetryDelay is the snooze a turn takes when the conversation's advisory
 // lock is held by another run: a short wait that ends (a serialize-once wait,
 // never a spin on a persistent error).
 const LockRetryDelay = 20 * time.Millisecond
+
+// DefaultPaymentTTL is the sprint payment-verification TTL (§8 T10): an
+// awaiting_verification order expires 30 minutes after its verification
+// opens unless staff decide it first.
+const DefaultPaymentTTL = 30 * time.Minute
+
+// paymentTTL resolves the configured TTL (zero → the sprint default).
+func (h *Handler) paymentTTL() time.Duration {
+	if h.PaymentTTL > 0 {
+		return h.PaymentTTL
+	}
+	return DefaultPaymentTTL
+}
+
+// windowDuration resolves the configured messaging window (zero → 24 h).
+func (h *Handler) windowDuration() time.Duration {
+	if h.Window > 0 {
+		return h.Window
+	}
+	return window.Default
+}
 
 // Handler is the message.in consumer's handler (T6/T7/T9): it serializes and
 // debounces per conversation and runs the turn — T9's flow mapping (deterministic
@@ -54,6 +76,19 @@ type Handler struct {
 	// TranscriptDir is the T9 transcript root: one <conversation_id>.jsonl
 	// per conversation, one best-effort line per turn. Empty disables.
 	TranscriptDir string
+
+	// PaymentTTL is how long an awaiting_verification order may sit before
+	// its expiry job releases the committed stock (T10; sprint default
+	// DefaultPaymentTTL). Zero takes the default. The tenant's own TTL
+	// would be an additive §7.4 field (human gate) — until then the core
+	// env (PAYMENT_TTL_MINUTES) supplies the one sprint value.
+	PaymentTTL time.Duration
+
+	// Window is the messaging window a reply must fall inside (T10; the
+	// shared internal/window rule, last inbound + Window — Messenger 24 h).
+	// Zero takes window.Default. Tests shorten it; cmd/core reads
+	// MESSAGE_WINDOW_HOURS.
+	Window time.Duration
 
 	// FailBeforeCommit injects a failure AFTER the turn's outcome writes but
 	// before it completes (the queue's commit) — the acceptance test's hook:

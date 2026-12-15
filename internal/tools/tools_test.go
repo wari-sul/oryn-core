@@ -53,9 +53,9 @@ type checkoutEnvelope struct {
 }
 
 // TestOrderCommitFlow (acceptance 2/4/8): a happy commit — prices from the
-// A3-6 snapshot only, the receipt's math, the DB rows (order, item, movement,
-// follow-up job) — and a replay inside the SAME conversation: same order ids,
-// same order_no, NO second decrement.
+// A3-6 snapshot only, the receipt's math, the DB rows (order, item, movement;
+// no order.followup job — T10 removed the producer) — and a replay inside
+// the SAME conversation: same order ids, same order_no, NO second decrement.
 func TestOrderCommitFlow(t *testing.T) {
 	eachOwner(t, func(t *testing.T, e env) {
 		convID, _ := seedConversation(t, e, tenantA, chanA, "oc",
@@ -87,8 +87,9 @@ func TestOrderCommitFlow(t *testing.T) {
 		}
 
 		// DB checks: the decremented stock, the movement (reason 'sell',
-		// ref_id = order), the order row with the snapshot-priced totals and
-		// the follow-up job (exactly one).
+		// ref_id = order), the order row with the snapshot-priced totals —
+		// and NO order.followup job (T10 removed the producer; the
+		// follow-ups are verification expiry + pending_news).
 		qty := scalar[int](t, e, tenantA,
 			`SELECT qty FROM stock_levels WHERE tenant_id = $1 AND variant_id = $2`, tenantA, varMM)
 		if qty != 18 {
@@ -136,13 +137,8 @@ func TestOrderCommitFlow(t *testing.T) {
 			t.Errorf("orders.address: %v", address)
 		}
 		if n := scalar[int64](t, e, tenantA,
-			`SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'order.followup'`, tenantA); n != 1 {
-			t.Errorf("follow-up jobs = %d, want 1", n)
-		}
-		dedupe := scalar[any](t, e, tenantA,
-			`SELECT dedupe_key FROM jobs WHERE tenant_id = $1 AND kind = 'order.followup'`, tenantA)
-		if got, _ := dedupe.(string); got != "order:"+convID.String()+":followup" {
-			t.Errorf("follow-up dedupe_key = %v", dedupe)
+			`SELECT count(*) FROM jobs WHERE tenant_id = $1 AND kind = 'order.followup'`, tenantA); n != 0 {
+			t.Errorf("order.followup jobs = %d, want 0 (T10 removed the producer)", n)
 		}
 
 		// The replay of the SAME conversation: same ids, no touch of stock.

@@ -21,7 +21,11 @@
 <div class="datagrid-item"><div class="datagrid-title">Fulfillment</div><div class="datagrid-content"><code>{{.Order.FulfillmentState}}</code></div></div>
 <div class="datagrid-item"><div class="datagrid-title">Payment</div><div class="datagrid-content"><code>{{.Order.PaymentState}}</code> via {{.Order.PaymentMethod}}</div></div>
 <div class="datagrid-item"><div class="datagrid-title">Totals</div><div class="datagrid-content"><code>{{.Order.Totals}}</code></div></div>
-</div>{{end}}
+</div>
+{{if .Order.PendingVerificationID}}<form class="mb-3" hx-post="/t/{{.TenantID}}/c/{{.ConvID}}/orders/{{.Order.ID}}/payment-action" hx-target="#debug" hx-swap="innerHTML">
+<button class="btn btn-sm btn-success" type="submit" name="action" value="confirm">Confirm payment</button>
+<button class="btn btn-sm btn-danger" type="submit" name="action" value="reject">Reject payment</button>
+</form>{{end}}{{end}}
 {{range .Turns}}<div class="card mb-3"><div class="card-body">
 <h4 class="mb-3">Turn <span class="text-secondary fw-normal">{{.CreatedAt | fmtFull}}</span></h4>
 <div class="datagrid mb-3">
